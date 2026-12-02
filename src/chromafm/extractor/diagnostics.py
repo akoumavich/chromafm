@@ -12,9 +12,10 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from chromafm.benchmarks.metrics import compute_dilution_linearity, compute_pooled_qc_rsd
-from chromafm.corpus.schema import InjectionRole
+from chromafm.corpus.schema import InjectionRole, RunMetadata, runs_to_dataframe
 from chromafm.extractor.consensus import ConsensusFeature, ConsensusResult
 from chromafm.extractor.grouping import PseudospectrumGroup
+from chromafm.extractor.io import MS2Spectrum
 from chromafm.extractor.massgrid import RTWarp
 
 
@@ -83,12 +84,57 @@ def build_feature_dataframe(
     return pd.DataFrame(rows)
 
 
+def export_paired_ms2(
+    features: list[ConsensusFeature],
+    paired_ms2: dict[str, MS2Spectrum],
+    output_path: Path,
+) -> Path:
+    """Write linked representative DDA MS2 spectra to Parquet for downstream GPU DreaMS encoding."""
+    feat_map = {f.feature_id: f for f in features}
+    rows: list[dict[str, object]] = []
+    for fid, spec in sorted(paired_ms2.items()):
+        feat = feat_map.get(fid)
+        rows.append(
+            {
+                "feature_id": fid,
+                "consensus_mz": float(feat.consensus_mz) if feat else float(spec.precursor_mz),
+                "apex_rt_sec": float(feat.apex_rt_sec) if feat else float(spec.rt_sec),
+                "precursor_mz": float(spec.precursor_mz),
+                "ms2_rt_sec": float(spec.rt_sec),
+                "collision_energy": float(spec.collision_energy) if spec.collision_energy is not None else None,
+                "n_fragments": int(spec.mz.size),
+                "fragment_mzs": spec.mz.astype(np.float64).tolist(),
+                "fragment_intensities": spec.intensity.astype(np.float32).tolist(),
+            }
+        )
+    if rows:
+        df = pd.DataFrame(rows)
+    else:
+        df = pd.DataFrame(
+            {
+                "feature_id": pd.Series(dtype="string"),
+                "consensus_mz": pd.Series(dtype="float64"),
+                "apex_rt_sec": pd.Series(dtype="float64"),
+                "precursor_mz": pd.Series(dtype="float64"),
+                "ms2_rt_sec": pd.Series(dtype="float64"),
+                "collision_energy": pd.Series(dtype="float64"),
+                "n_fragments": pd.Series(dtype="int64"),
+                "fragment_mzs": pd.Series(dtype="object"),
+                "fragment_intensities": pd.Series(dtype="object"),
+            }
+        )
+    df.to_parquet(output_path, index=False)
+    return output_path
+
+
 def export_feature_outputs(
     result: ConsensusResult,
     output_dir: Path | str,
     *,
     groups: list[PseudospectrumGroup] | None = None,
     paired_ms2_ids: set[str] | None = None,
+    paired_ms2: dict[str, MS2Spectrum] | None = None,
+    run_metadata: list[RunMetadata] | None = None,
     timings_sec: dict[str, float] | None = None,
     dilution_factors: list[float | None] | None = None,
 ) -> dict[str, Path]:
@@ -195,12 +241,19 @@ def export_feature_outputs(
     summary_path = out / "summary.json"
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
-    return {
+    outputs: dict[str, Path] = {
         "csv": csv_path,
         "parquet": parquet_path,
         "patches": patches_path,
         "summary": summary_path,
     }
+    if paired_ms2 is not None:
+        outputs["paired_ms2"] = export_paired_ms2(result.features, paired_ms2, out / "paired_ms2.parquet")
+    if run_metadata is not None:
+        meta_path = out / "runs_metadata.parquet"
+        runs_to_dataframe(run_metadata).to_parquet(meta_path, index=False)
+        outputs["runs_metadata"] = meta_path
+    return outputs
 
 
 def _select_audit_features(features: list[ConsensusFeature], max_features: int) -> list[ConsensusFeature]:

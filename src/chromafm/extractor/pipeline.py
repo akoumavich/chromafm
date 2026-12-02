@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from chromafm.corpus.schema import InjectionRole
+from chromafm.corpus.schema import InjectionRole, ModalityTag, RunMetadata
 from chromafm.extractor.consensus import (
     ConsensusFeature,
     ConsensusResult,
@@ -237,24 +237,99 @@ def extract_study(
     )
 
 
+def _build_enriched_run_metadata(
+    runs: list[MS1Run],
+    study_id: str,
+    assay_id: str = "default",
+    repository: str = "local",
+    catalog_metadata: dict[str, RunMetadata] | None = None,
+) -> list[RunMetadata]:
+    """Merge Layer 1 mzML PSI-MS headers with Layer 3/4 repository RunMetadata (ISA-Tab/mwTab/Pan-ReDU)."""
+    enriched: list[RunMetadata] = []
+    for run in runs:
+        fname = run.filepath.name if run.filepath is not None else f"{run.run_id}.mzML"
+        base = None
+        if catalog_metadata:
+            base = catalog_metadata.get(fname) or catalog_metadata.get(run.run_id)
+
+        if base is not None:
+            meta = base.model_copy(deep=True)
+            meta.injection_order = run.injection_order
+            meta.was_profile = run.was_profile
+            meta.n_ms1_scans = run.n_scans
+            meta.n_ms2_scans = len(run.ms2_spectra)
+            if run.start_timestamp is not None:
+                meta.injection_timestamp = run.start_timestamp
+            if run.instrument_model != "unknown":
+                meta.modality.instrument_model = run.instrument_model
+            if run.mass_analyzer != "unknown":
+                meta.modality.mass_analyzer = run.mass_analyzer
+            if run.polarity != "unknown":
+                meta.modality.polarity = run.polarity
+            if len(run.ms2_spectra) > 0:
+                meta.modality.has_dda_ms2 = True
+            if meta.role == InjectionRole.UNKNOWN:
+                meta.role = run.role
+            if meta.dilution_factor is None:
+                meta.dilution_factor = run.dilution_factor
+            enriched.append(meta)
+        else:
+            enriched.append(
+                RunMetadata(
+                    run_id=run.run_id,
+                    study_id=study_id,
+                    assay_id=assay_id,
+                    repository=repository,
+                    filename=fname,
+                    was_profile=run.was_profile,
+                    role=run.role,
+                    dilution_factor=run.dilution_factor,
+                    injection_timestamp=run.start_timestamp,
+                    injection_order=run.injection_order,
+                    n_ms1_scans=run.n_scans,
+                    n_ms2_scans=len(run.ms2_spectra),
+                    modality=ModalityTag(
+                        instrument_model=run.instrument_model,
+                        mass_analyzer=run.mass_analyzer,
+                        polarity=run.polarity,
+                        has_dda_ms2=len(run.ms2_spectra) > 0,
+                    ),
+                )
+            )
+    return enriched
+
+
 def extract_directory(
     input_dir: Path | str,
     output_dir: Path | str,
     *,
     study_id: str | None = None,
+    assay_id: str = "default",
+    repository: str = "local",
+    catalog_metadata: dict[str, RunMetadata] | None = None,
     min_dqs: float = 0.20,
     max_workers: int = 4,
     audit_max_features: int = 24,
     load_ms2: bool = True,
     force_role: InjectionRole | None = None,
 ) -> tuple[StudyExtraction, dict[str, Path]]:
-    """Load an mzML study directory, execute Phase 1 extraction, and export tables + HTML audit."""
+    """Load an mzML study directory, execute Phase 1 extraction, and export tables + metadata + HTML audit."""
     in_path = Path(input_dir)
     out_path = Path(output_dir)
     sid = study_id or in_path.name
 
     t0 = time.perf_counter()
     runs = load_study(in_path, load_ms2=load_ms2, max_workers=max_workers)
+    # Apply authoritative roles & dilution factors from repository catalog (ISA-Tab / mwTab / Pan-ReDU) if supplied.
+    if catalog_metadata:
+        for r in runs:
+            fname = r.filepath.name if r.filepath is not None else f"{r.run_id}.mzML"
+            cm = catalog_metadata.get(fname) or catalog_metadata.get(r.run_id)
+            if cm is not None:
+                if cm.role != InjectionRole.UNKNOWN:
+                    r.role = cm.role
+                if cm.dilution_factor is not None:
+                    r.dilution_factor = cm.dilution_factor
     if force_role is not None:
         for r in runs:
             r.role = force_role
@@ -264,11 +339,20 @@ def extract_directory(
     extraction.timings_sec["io_read"] = io_sec
     extraction.timings_sec["wall_total"] = round(io_sec + extraction.timings_sec["total"], 3)
 
+    enriched_meta = _build_enriched_run_metadata(
+        runs,
+        study_id=sid,
+        assay_id=assay_id,
+        repository=repository,
+        catalog_metadata=catalog_metadata,
+    )
     paths = export_feature_outputs(
         extraction.result,
         out_path,
         groups=extraction.groups,
         paired_ms2_ids=set(extraction.paired_ms2.keys()),
+        paired_ms2=extraction.paired_ms2,
+        run_metadata=enriched_meta,
         timings_sec=extraction.timings_sec,
         dilution_factors=[r.dilution_factor for r in runs],
     )

@@ -1,0 +1,371 @@
+"""Idempotent streaming study extraction worker: download -> Phase 1 -> S3 -> cleanup."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pandas as pd
+from lxml import etree
+
+from chromafm.corpus.schema import InjectionRole, RunMetadata, dataframe_to_runs
+
+_USER_AGENT = "ChromaFM/0.1 (+https://github.com/akoumavich/chromafm)"
+
+
+def _parse_s3_uri(uri: str) -> tuple[str, str]:
+    if not uri.startswith("s3://"):
+        raise ValueError(f"Invalid S3 URI: {uri}")
+    body = uri[5:]
+    bucket, _, key = body.partition("/")
+    return bucket, key.rstrip("/")
+
+
+def s3_object_exists(s3_uri: str) -> bool:
+    """Return True if an S3 object exists (uses boto3 when available, else aws cli)."""
+    bucket, key = _parse_s3_uri(s3_uri)
+    try:
+        import boto3  # type: ignore[import-not-found]
+        from botocore.exceptions import ClientError  # type: ignore[import-not-found]
+
+        try:
+            boto3.client("s3").head_object(Bucket=bucket, Key=key)
+            return True
+        except ClientError:
+            return False
+    except ImportError:
+        res = subprocess.run(
+            ["aws", "s3api", "head-object", "--bucket", bucket, "--key", key],
+            capture_output=True,
+            text=True,
+        )
+        return res.returncode == 0
+
+
+def s3_download_file(s3_uri: str, local_path: Path) -> Path:
+    """Download a single S3 object to local_path."""
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    bucket, key = _parse_s3_uri(s3_uri)
+    try:
+        import boto3  # type: ignore[import-not-found]
+
+        boto3.client("s3").download_file(bucket, key, str(local_path))
+    except ImportError:
+        subprocess.run(["aws", "s3", "cp", s3_uri, str(local_path)], check=True)
+    return local_path
+
+
+def s3_upload_file(local_path: Path, s3_uri: str) -> str:
+    """Upload a single local file to S3."""
+    bucket, key = _parse_s3_uri(s3_uri)
+    try:
+        import boto3  # type: ignore[import-not-found]
+
+        boto3.client("s3").upload_file(str(local_path), bucket, key)
+    except ImportError:
+        subprocess.run(["aws", "s3", "cp", str(local_path), s3_uri], check=True)
+    return s3_uri
+
+
+def s3_upload_dir(local_dir: Path, s3_prefix: str) -> str:
+    """Upload all files inside local_dir to an S3 prefix."""
+    prefix = s3_prefix.rstrip("/")
+    try:
+        import boto3  # type: ignore[import-not-found]
+
+        bucket, base_key = _parse_s3_uri(prefix)
+        client = boto3.client("s3")
+        for fpath in sorted(local_dir.rglob("*")):
+            if not fpath.is_file():
+                continue
+            rel = fpath.relative_to(local_dir).as_posix()
+            key = f"{base_key}/{rel}" if base_key else rel
+            client.upload_file(str(fpath), bucket, key)
+    except ImportError:
+        subprocess.run(["aws", "s3", "sync", str(local_dir), prefix], check=True)
+    return prefix
+
+
+def _quick_check_is_profile(mzml_path: Path) -> bool:
+    """Inspect the first 3 spectra of a local mzML to determine if it is profile-mode (MS:1000128)."""
+    import gzip
+
+    opener = gzip.open if mzml_path.suffix.lower() == ".gz" else open
+    seen = 0
+    try:
+        with opener(mzml_path, "rb") as fh:
+            for _, elem in etree.iterparse(fh, events=("end",)):
+                if elem.tag.endswith("}spectrum") or elem.tag == "spectrum":
+                    for child in elem:
+                        if child.tag.endswith("}cvParam") or child.tag == "cvParam":
+                            acc = child.attrib.get("accession")
+                            if acc == "MS:1000128":
+                                return True
+                            if acc == "MS:1000127":
+                                return False
+                    elem.clear()
+                    seen += 1
+                    if seen >= 3:
+                        break
+    except Exception:
+        return False
+    return False
+
+
+def _download_run_file(
+    run_meta: RunMetadata,
+    dest_dir: Path,
+    max_file_mb: float,
+) -> Path | None:
+    """Download one mzML file with retry/backoff, atomic .part writes, and size guard."""
+    url = run_meta.download_url
+    if not url:
+        return None
+    out_f = dest_dir / run_meta.filename
+    if out_f.exists() and out_f.stat().st_size > 0:
+        return out_f
+
+    if url.startswith("s3://"):
+        return s3_download_file(url, out_f)
+
+    part = out_f.with_suffix(out_f.suffix + ".part")
+    for attempt in range(4):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                cl = resp.headers.get("Content-Length")
+                if cl and (int(cl) / (1024 * 1024)) > max_file_mb:
+                    return None
+                with open(part, "wb") as dst:
+                    shutil.copyfileobj(resp, dst, length=1024 * 1024)
+            part.replace(out_f)
+            return out_f
+        except Exception:
+            part.unlink(missing_ok=True)
+            if attempt + 1 < 4:
+                time.sleep(2.0 * (2**attempt))
+    return None
+
+
+def _select_capped_runs(runs_meta: list[RunMetadata], max_runs: int) -> list[RunMetadata]:
+    """When capping a large study for pilot runs, retain QCs + dilutions + blanks + biologicals."""
+    if len(runs_meta) <= max_runs:
+        return list(runs_meta)
+    dils = [r for r in runs_meta if r.role == InjectionRole.DILUTION_QC]
+    qcs = [r for r in runs_meta if r.role == InjectionRole.POOLED_QC]
+    blks = [r for r in runs_meta if r.role == InjectionRole.BLANK]
+    bios = [r for r in runs_meta if r.role not in (InjectionRole.DILUTION_QC, InjectionRole.POOLED_QC, InjectionRole.BLANK)]
+
+    chosen: list[RunMetadata] = []
+    chosen.extend(dils[: min(len(dils), max_runs // 4)])
+    rem = max_runs - len(chosen)
+    if rem > 0 and qcs:
+        take = min(len(qcs), max(4, rem // 3))
+        chosen.extend(qcs[:take])
+    rem = max_runs - len(chosen)
+    if rem > 0 and blks:
+        chosen.extend(blks[: min(2, rem)])
+    rem = max_runs - len(chosen)
+    if rem > 0 and bios:
+        chosen.extend(bios[:rem])
+    return chosen[:max_runs]
+
+
+def process_study_assay(
+    runs_meta: list[RunMetadata],
+    *,
+    work_dir: Path | str = "/tmp/chromafm_corpus_work",
+    s3_corpus_prefix: str | None = None,
+    local_corpus_dir: Path | str | None = None,
+    max_runs: int | None = None,
+    min_runs: int = 3,
+    max_file_mb: float = 150.0,
+    allow_profile: bool = True,
+    workers: int = 4,
+    download_workers: int = 3,
+    min_dqs: float = 0.20,
+    skip_existing: bool = True,
+    keep_raw: bool = False,
+) -> dict[str, object]:
+    """Stream one (study_id, assay_id) cohort: download -> Phase 1 -> S3/local export -> cleanup."""
+    if not runs_meta:
+        return {"status": "empty"}
+
+    study_id = runs_meta[0].study_id
+    assay_id = runs_meta[0].assay_id
+    repository = runs_meta[0].repository
+    unit_id = f"{study_id}__{assay_id}"
+
+    # 1. Idempotent resume check
+    if skip_existing and s3_corpus_prefix:
+        marker = f"{s3_corpus_prefix.rstrip('/')}/{unit_id}/summary.json"
+        if s3_object_exists(marker):
+            return {"unit_id": unit_id, "status": "skipped_exists", "s3_prefix": f"{s3_corpus_prefix.rstrip('/')}/{unit_id}"}
+    if skip_existing and local_corpus_dir:
+        local_marker = Path(local_corpus_dir) / unit_id / "summary.json"
+        if local_marker.exists():
+            return {"unit_id": unit_id, "status": "skipped_exists", "output_dir": str(local_marker.parent)}
+
+    # 2. Pre-download file-size guard
+    known_sizes = [r.file_size_mb for r in runs_meta if r.file_size_mb is not None]
+    if known_sizes and float(pd.Series(known_sizes).median()) > max_file_mb:
+        return {
+            "unit_id": unit_id,
+            "status": "skipped_too_large",
+            "median_file_size_mb": float(pd.Series(known_sizes).median()),
+        }
+
+    selected = _select_capped_runs(runs_meta, max_runs) if max_runs is not None else list(runs_meta)
+    if len(selected) < min_runs:
+        return {"unit_id": unit_id, "status": "skipped_too_few_runs", "n_runs": len(selected)}
+
+    wroot = Path(work_dir)
+    raw_dir = wroot / "tmp_raw" / unit_id
+    out_dir = Path(local_corpus_dir) / unit_id if local_corpus_dir else (wroot / "tmp_out" / unit_id)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    t0 = time.perf_counter()
+    try:
+        # Probe first file to check profile-mode policy & size before downloading whole cohort.
+        first_file = _download_run_file(selected[0], raw_dir, max_file_mb=max_file_mb)
+        if first_file is None:
+            return {"unit_id": unit_id, "status": "skipped_download_or_size_limit"}
+        is_profile = _quick_check_is_profile(first_file)
+        if is_profile and not allow_profile:
+            return {"unit_id": unit_id, "status": "skipped_profile_mode"}
+
+        downloaded = [first_file]
+        remaining = selected[1:]
+        if remaining:
+            with ThreadPoolExecutor(max_workers=max(1, download_workers)) as pool:
+                results = list(pool.map(lambda r: _download_run_file(r, raw_dir, max_file_mb), remaining))
+            downloaded.extend(p for p in results if p is not None)
+
+        if len(downloaded) < min_runs:
+            return {"unit_id": unit_id, "status": "failed_incomplete_download", "n_downloaded": len(downloaded)}
+
+        dl_sec = round(time.perf_counter() - t0, 2)
+
+        # Lazy import avoids circular extractor <-> corpus imports under multiprocessing spawn.
+        from chromafm.extractor.pipeline import extract_directory
+
+        # Build lookup map filename / run_id -> RunMetadata so Phase 1 enriches & exports runs_metadata.parquet.
+        meta_lookup: dict[str, RunMetadata] = {}
+        for rm in selected:
+            meta_lookup[rm.filename] = rm
+            meta_lookup[rm.run_id] = rm
+
+        ext, paths = extract_directory(
+            raw_dir,
+            out_dir,
+            study_id=study_id,
+            assay_id=assay_id,
+            repository=repository,
+            catalog_metadata=meta_lookup,
+            min_dqs=min_dqs,
+            max_workers=workers,
+        )
+
+        # Inject corpus provenance into summary.json
+        summary_data = json.loads(paths["summary"].read_text(encoding="utf-8"))
+        summary_data["unit_id"] = unit_id
+        summary_data["assay_id"] = assay_id
+        summary_data["repository"] = repository
+        summary_data["was_profile"] = is_profile
+        summary_data["timings_sec"]["download"] = dl_sec
+        paths["summary"].write_text(json.dumps(summary_data, indent=2), encoding="utf-8")
+
+        s3_dst = None
+        if s3_corpus_prefix:
+            s3_dst = s3_upload_dir(out_dir, f"{s3_corpus_prefix.rstrip('/')}/{unit_id}")
+
+        return {
+            "unit_id": unit_id,
+            "status": "ok",
+            "n_runs": len(ext.result.sample_ids),
+            "n_features": len(ext.result.features),
+            "n_paired_ms2": len(ext.paired_ms2),
+            "was_profile": is_profile,
+            "download_sec": dl_sec,
+            "extract_sec": ext.timings_sec.get("wall_total", ext.timings_sec["total"]),
+            "s3_prefix": s3_dst,
+        }
+    except Exception as exc:
+        return {"unit_id": unit_id, "status": "error", "error": f"{type(exc).__name__}: {exc}"}
+    finally:
+        if not keep_raw:
+            shutil.rmtree(raw_dir, ignore_errors=True)
+        if s3_corpus_prefix and local_corpus_dir is None:
+            shutil.rmtree(out_dir, ignore_errors=True)
+
+
+def process_catalog_shard(
+    runs_catalog_path: str | Path,
+    *,
+    s3_corpus_prefix: str | None = None,
+    local_corpus_dir: Path | str | None = None,
+    work_dir: Path | str = "/tmp/chromafm_corpus_work",
+    shard_index: int = 0,
+    num_shards: int = 1,
+    max_units: int | None = None,
+    max_runs_per_unit: int | None = None,
+    max_file_mb: float = 150.0,
+    allow_profile: bool = True,
+    workers: int = 4,
+    download_workers: int = 3,
+    skip_existing: bool = True,
+) -> list[dict[str, object]]:
+    """Process one deterministic shard of (study_id, assay_id) units from a runs.parquet catalog."""
+    wroot = Path(work_dir)
+    wroot.mkdir(parents=True, exist_ok=True)
+
+    cat_str = str(runs_catalog_path)
+    if cat_str.startswith("s3://"):
+        local_cat = wroot / "runs_catalog.parquet"
+        s3_download_file(cat_str, local_cat)
+        df = pd.read_parquet(local_cat)
+    else:
+        df = pd.read_parquet(cat_str)
+
+    all_runs = dataframe_to_runs(df)
+    grouped: dict[tuple[str, str], list[RunMetadata]] = {}
+    for r in all_runs:
+        if r.download_url:
+            grouped.setdefault((r.study_id, r.assay_id), []).append(r)
+
+    units = sorted(grouped.items(), key=lambda kv: kv[0])
+    shard_units = [u for idx, u in enumerate(units) if idx % max(num_shards, 1) == shard_index]
+    if max_units is not None:
+        shard_units = shard_units[:max_units]
+
+    ledger_path = wroot / f"shard_{shard_index:03d}_ledger.jsonl"
+    results: list[dict[str, object]] = []
+
+    for u_idx, ((sid, aid), r_list) in enumerate(shard_units, start=1):
+        print(f"[shard {shard_index}/{num_shards}] ({u_idx}/{len(shard_units)}) Processing {sid}__{aid} ({len(r_list)} runs)...", flush=True)
+        rec = process_study_assay(
+            r_list,
+            work_dir=wroot,
+            s3_corpus_prefix=s3_corpus_prefix,
+            local_corpus_dir=local_corpus_dir,
+            max_runs=max_runs_per_unit,
+            max_file_mb=max_file_mb,
+            allow_profile=allow_profile,
+            workers=workers,
+            download_workers=download_workers,
+            skip_existing=skip_existing,
+        )
+        results.append(rec)
+        print(f"  -> {json.dumps(rec)}", flush=True)
+        with open(ledger_path, "a", encoding="utf-8") as lf:
+            lf.write(json.dumps(rec) + "\n")
+
+    if s3_corpus_prefix and ledger_path.exists():
+        s3_upload_file(ledger_path, f"{s3_corpus_prefix.rstrip('/')}/_ledgers/{ledger_path.name}")
+    return results

@@ -3,11 +3,15 @@
 from pathlib import Path
 from typing import Annotated
 
+import pandas as pd
 import typer
 from rich.console import Console
 from rich.table import Table
 
 from chromafm import __version__
+from chromafm.corpus.metabolights import harvest_metabolights_study, list_public_metabolights_studies
+from chromafm.corpus.schema import RunMetadata, dataframe_to_runs, runs_to_dataframe, summarize_study_assays
+from chromafm.corpus.worker import process_catalog_shard, s3_download_file, s3_upload_file
 from chromafm.extractor.pipeline import extract_directory
 
 app = typer.Typer(
@@ -28,11 +32,11 @@ def version() -> None:
 def extract(
     input_dir: Annotated[
         Path,
-        typer.Argument(help="Directory containing centroided mzML / mzML.gz files for a study."),
+        typer.Argument(help="Directory containing centroided or profile mzML / mzML.gz files for a study."),
     ],
     output_dir: Annotated[
         Path,
-        typer.Argument(help="Directory to write consensus features, EIC patches, and HTML audit."),
+        typer.Argument(help="Directory to write consensus features, EIC patches, metadata, and HTML audit."),
     ],
     study_id: Annotated[
         str | None,
@@ -44,7 +48,7 @@ def extract(
     ] = 0.20,
     workers: Annotated[
         int,
-        typer.Option(help="Parallel worker threads for mzML file loading."),
+        typer.Option(help="Parallel worker processes for mzML loading and consensus extraction."),
     ] = 4,
     audit_max_features: Annotated[
         int,
@@ -91,16 +95,157 @@ def extract(
         console.print(f"  - {k}: {p}")
 
 
-@app.command()
+@app.command("harvest-mtbls")
+def harvest_mtbls(
+    output_dir: Annotated[
+        Path,
+        typer.Argument(help="Local directory to write harvested runs.parquet and studies.parquet."),
+    ],
+    studies: Annotated[
+        str | None,
+        typer.Option(help="Comma-separated MetaboLights IDs (e.g. MTBLS404,MTBLS1129,MTBLS315). If omitted, queries EBI REST API."),
+    ] = None,
+    limit: Annotated[
+        int,
+        typer.Option(help="Max public MetaboLights studies to scan when --studies is omitted."),
+    ] = 50,
+    s3_catalog_prefix: Annotated[
+        str | None,
+        typer.Option(help="Optional s3://.../catalog prefix to upload runs.parquet and studies.parquet."),
+    ] = None,
+    skip_size_probe: Annotated[
+        bool,
+        typer.Option(help="Skip HTTP HEAD file-size probing for faster metadata harvesting."),
+    ] = False,
+) -> None:
+    """Harvest 4-layer ISA-Tab metadata + verified mzML URLs from MetaboLights."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if studies:
+        study_ids = [s.strip() for s in studies.split(",") if s.strip()]
+    else:
+        console.print(f"[cyan]Fetching public MetaboLights study index (limit={limit})...[/cyan]")
+        study_ids = list_public_metabolights_studies(limit=limit)
+
+    all_runs: list[RunMetadata] = []
+    for idx, sid in enumerate(study_ids, start=1):
+        cat = harvest_metabolights_study(sid, probe_file_size=not skip_size_probe)
+        console.print(f"[{idx}/{len(study_ids)}] {sid}: {len(cat.runs)} LC-HRMS mzML runs (title={cat.title or '-'})")
+        all_runs.extend(cat.runs)
+
+    runs_df = runs_to_dataframe(all_runs)
+    studies_df = summarize_study_assays(all_runs)
+    runs_path = output_dir / "runs.parquet"
+    studies_path = output_dir / "studies.parquet"
+    runs_df.to_parquet(runs_path, index=False)
+    studies_df.to_parquet(studies_path, index=False)
+
+    console.print(f"[bold green]Saved {len(runs_df)} runs across {len(studies_df)} study-assays to {output_dir}[/bold green]")
+    if s3_catalog_prefix:
+        prefix = s3_catalog_prefix.rstrip("/")
+        s3_upload_file(runs_path, f"{prefix}/runs.parquet")
+        s3_upload_file(studies_path, f"{prefix}/studies.parquet")
+        console.print(f"[bold cyan]Uploaded catalog to {prefix}/[/bold cyan]")
+
+
+@app.command("audit-corpus")
 def audit_corpus(
     catalog_path: Annotated[
-        Path,
-        typer.Argument(help="Path to harvested Pan-ReDU / ISA-Tab / mwTab metadata catalog."),
+        str,
+        typer.Argument(help="Local path or s3:// URI to harvested runs.parquet metadata catalog."),
     ],
 ) -> None:
-    """Summarize Phase 0 corpus metadata (modalities, multi-method twins, QCs, paired MS2)."""
-    console.print(f"[yellow]Phase 0 corpus auditor scaffold ready.[/yellow] Catalog: {catalog_path}")
-    raise typer.Exit(code=0)
+    """Summarize Phase 0 corpus metadata (modalities, multi-method twins, QCs, phenotypes, sizes)."""
+    if catalog_path.startswith("s3://"):
+        tmp_p = Path("/tmp/chromafm_audit_runs.parquet")
+        s3_download_file(catalog_path, tmp_p)
+        df = pd.read_parquet(tmp_p)
+    else:
+        df = pd.read_parquet(catalog_path)
+
+    runs = dataframe_to_runs(df)
+    summary_df = summarize_study_assays(runs)
+
+    tbl = Table(title="ChromaFM Phase 0 Corpus Metadata Audit")
+    tbl.add_column("Metric", style="cyan")
+    tbl.add_column("Value", style="bold")
+    tbl.add_row("Total runs", str(len(runs)))
+    tbl.add_row("Distinct studies", str(df["study_id"].nunique() if not df.empty else 0))
+    tbl.add_row("Distinct single-method assays", str(len(summary_df)))
+    tbl.add_row("Biological runs", str(int((df["role"] == "biological").sum()) if not df.empty else 0))
+    tbl.add_row("Pooled QC runs", str(int((df["role"] == "pooled_qc").sum()) if not df.empty else 0))
+    tbl.add_row("Dilution QC runs", str(int((df["role"] == "dilution_qc").sum()) if not df.empty else 0))
+    tbl.add_row("Blank runs", str(int((df["role"] == "blank").sum()) if not df.empty else 0))
+    tbl.add_row(
+        "Multi-method twin runs",
+        str(int(summary_df["n_multi_method_twins"].sum()) if not summary_df.empty else 0),
+    )
+    tbl.add_row(
+        "Assays with phenotype/disease labels",
+        str(int((summary_df["n_distinct_phenotypes"] >= 2).sum()) if not summary_df.empty else 0),
+    )
+    if not df.empty:
+        tbl.add_row("Analyzers", str(df["mass_analyzer"].value_counts().to_dict()))
+        tbl.add_row("Polarities", str(df["polarity"].value_counts().to_dict()))
+        tbl.add_row("Chromatographies", str(df["chromatography"].value_counts().to_dict()))
+    console.print(tbl)
+
+    if not summary_df.empty:
+        st_tbl = Table(title="Study-Assay Breakdown (top 20)")
+        for col in ("unit_id", "n_runs", "n_pooled_qc", "n_blank", "n_multi_method_twins", "polarity", "chromatography", "median_file_size_mb"):
+            st_tbl.add_column(col)
+        for rec in summary_df.head(20).to_dict(orient="records"):
+            sz = f"{rec['median_file_size_mb']:.1f}" if pd.notna(rec["median_file_size_mb"]) else "-"
+            st_tbl.add_row(
+                str(rec["unit_id"]),
+                str(rec["n_runs"]),
+                str(rec["n_pooled_qc"]),
+                str(rec["n_blank"]),
+                str(rec["n_multi_method_twins"]),
+                str(rec["polarity"]),
+                str(rec["chromatography"]),
+                sz,
+            )
+        console.print(st_tbl)
+
+
+@app.command("stream-corpus")
+def stream_corpus(
+    runs_catalog: Annotated[
+        str,
+        typer.Argument(help="Local path or s3:// URI to runs.parquet catalog."),
+    ],
+    s3_corpus_prefix: Annotated[
+        str,
+        typer.Option(help="Destination s3://.../corpus prefix for compact extracted study shards."),
+    ] = "s3://sagemaker-eu-central-2-302263068870/mohsen_folder/chromafm/corpus",
+    shard_index: Annotated[int, typer.Option(help="Zero-based shard index.")] = 0,
+    num_shards: Annotated[int, typer.Option(help="Total parallel shards.")] = 1,
+    max_units: Annotated[int | None, typer.Option(help="Optional cap on number of study-assays to process.")] = None,
+    max_runs_per_unit: Annotated[int | None, typer.Option(help="Optional cap on runs per study-assay for pilot tests.")] = None,
+    max_file_mb: Annotated[float, typer.Option(help="Skip studies whose median mzML exceeds this MB limit.")] = 150.0,
+    skip_profile: Annotated[bool, typer.Option(help="Skip profile-mode studies instead of auto-centroiding.")] = False,
+    workers: Annotated[int, typer.Option(help="CPU worker processes for Phase 1 extraction.")] = 4,
+    download_workers: Annotated[int, typer.Option(help="Concurrent HTTP download threads.")] = 3,
+    work_dir: Annotated[Path, typer.Option(help="Ephemeral scratch directory (cleaned after every study).")] = Path("/tmp/chromafm_corpus_work"),
+) -> None:
+    """Stream studies from catalog -> download -> Phase 1 -> S3 corpus -> delete raw mzMLs."""
+    results = process_catalog_shard(
+        runs_catalog,
+        s3_corpus_prefix=s3_corpus_prefix,
+        work_dir=work_dir,
+        shard_index=shard_index,
+        num_shards=num_shards,
+        max_units=max_units,
+        max_runs_per_unit=max_runs_per_unit,
+        max_file_mb=max_file_mb,
+        allow_profile=not skip_profile,
+        workers=workers,
+        download_workers=download_workers,
+    )
+    ok = sum(1 for r in results if r.get("status") == "ok")
+    skipped = sum(1 for r in results if str(r.get("status", "")).startswith("skipped"))
+    err = sum(1 for r in results if r.get("status") == "error")
+    console.print(f"[bold green]Shard {shard_index}/{num_shards} finished: ok={ok}, skipped={skipped}, error={err}[/bold green]")
 
 
 if __name__ == "__main__":
