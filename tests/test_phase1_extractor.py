@@ -16,7 +16,7 @@ from chromafm.benchmarks.metrics import (
 )
 from chromafm.benchmarks.synthetic import generate_synthetic_cohort
 from chromafm.corpus.schema import InjectionRole
-from chromafm.extractor.io import infer_injection_role, read_mzml, write_mzml
+from chromafm.extractor.io import _centroid_profile_scan, infer_injection_role, read_mzml, write_mzml
 from chromafm.extractor.metrology import estimate_study_metrology
 from chromafm.extractor.pipeline import extract_directory, extract_study
 
@@ -30,6 +30,8 @@ from chromafm.extractor.pipeline import extract_directory, extract_study
         ("MeOH_Blank_02.mzML", InjectionRole.BLANK, None),
         ("Solvent_Wash_01.mzML", InjectionRole.BLANK, None),
         ("NIST_SRM1950_01.mzML", InjectionRole.REFERENCE_STANDARD, None),
+        ("QC1_002.mzML", InjectionRole.POOLED_QC, None),
+        ("Blanc04.mzML", InjectionRole.BLANK, None),
         ("QC_dil_1_4.mzML", InjectionRole.DILUTION_QC, 0.25),
         ("QC_dil_50pct.mzML", InjectionRole.DILUTION_QC, 0.50),
         ("Dilution_0.125x.mzML", InjectionRole.DILUTION_QC, 0.125),
@@ -248,3 +250,17 @@ def test_extract_directory_exports_and_html_audit(tmp_path: Path) -> None:
     html = paths["audit_html"].read_text(encoding="utf-8")
     assert "ChromaFM Phase 1" in html
     assert "Consensus EIC Visual Audit" in html
+
+
+def test_profile_scan_auto_centroiding() -> None:
+    mz_grid = np.linspace(299.9, 300.3, 401, dtype=np.float64)
+    profile_int = (
+        50_000.0 * np.exp(-0.5 * ((mz_grid - 300.12345) / 0.004) ** 2)
+        + 12_000.0 * np.exp(-0.5 * ((mz_grid - 300.25000) / 0.004) ** 2)
+    ).astype(np.float32)
+    c_mz, c_int = _centroid_profile_scan(mz_grid, profile_int, min_intensity=100.0)
+    assert c_mz.size == 2
+    assert c_mz[0] == pytest.approx(300.12345, abs=5e-4)
+    assert c_mz[1] == pytest.approx(300.25000, abs=5e-4)
+    assert c_int[0] > 45_000.0
+    assert c_int[1] > 10_000.0

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 
 import numpy as np
 from scipy.interpolate import PchipInterpolator
 
 from chromafm.corpus.schema import InjectionRole
+from chromafm.extractor._kernels import HAS_NUMBA, materialize_run_track_jit
 from chromafm.extractor.io import MS1Run
 from chromafm.extractor.metrology import StudyMetrology
 
@@ -125,8 +126,12 @@ def _split_wide_cluster(
     metrology: StudyMetrology,
     n_sigma: float,
 ) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    """Split an overly wide m/z cluster via intensity-seeded greedy partitioning."""
-    remaining = np.ones(mzs.size, dtype=bool)
+    """Split an overly wide sorted m/z cluster in O(K log K) using searchsorted windowing."""
+    # Input `mzs` is already sorted ascending (from extract_run_mass_tracks).
+    n = mzs.size
+    if n == 0:
+        return []
+    remaining = np.ones(n, dtype=bool)
     order_int = np.argsort(ints)[::-1]
     subclusters: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
 
@@ -135,9 +140,14 @@ def _split_wide_cluster(
             continue
         seed_mz = float(mzs[seed])
         tol = float(metrology.mz_tolerance_da(seed_mz, n_sigma=n_sigma))
-        members = remaining & (np.abs(mzs - seed_mz) <= tol)
-        remaining[members] = False
-        subclusters.append((scans[members], mzs[members], ints[members]))
+        lo = int(np.searchsorted(mzs, seed_mz - tol, side="left"))
+        hi = int(np.searchsorted(mzs, seed_mz + tol, side="right"))
+        sub_rem = remaining[lo:hi]
+        if not np.any(sub_rem):
+            continue
+        local_idx = lo + np.flatnonzero(sub_rem)
+        remaining[local_idx] = False
+        subclusters.append((scans[local_idx], mzs[local_idx], ints[local_idx]))
     return subclusters
 
 
@@ -170,13 +180,18 @@ def extract_run_mass_tracks(
     starts = np.concatenate(([0], breaks))
     ends = np.concatenate((breaks, [mz_s.size]))
 
+    # Vectorized pre-filter: drop 1-3 point noise clusters in C before entering Python loop!
+    keep_len = (ends - starts) >= eff_min_scans
+    starts = starts[keep_len]
+    ends = ends[keep_len]
+    if starts.size == 0:
+        return []
+
     # Align upstream admission floor with consensus detection threshold to avoid dead noise tracks.
     min_peak_int = max(4.0 * metrology.noise_floor_mad, 1.0)
     tracks: list[RunMassTrack] = []
 
     for st, en in zip(starts, ends, strict=True):
-        if en - st < eff_min_scans:
-            continue
         c_ints = int_s[st:en]
         if float(np.max(c_ints)) < min_peak_int:
             continue
@@ -233,6 +248,13 @@ def _merge_two_tracks(a: RunMassTrack, b: RunMassTrack) -> RunMassTrack:
     )
 
 
+def _extract_run_tracks_worker(
+    args: tuple[MS1Run, StudyMetrology, int | None, float],
+) -> list[RunMassTrack]:
+    run, metrology, min_scans, n_sigma_within = args
+    return extract_run_mass_tracks(run, metrology, min_scans=min_scans, n_sigma_within=n_sigma_within)
+
+
 def build_mass_grid(
     runs: list[MS1Run],
     metrology: StudyMetrology,
@@ -243,16 +265,11 @@ def build_mass_grid(
     max_workers: int = 4,
 ) -> list[MassGridRow]:
     """Perform m/z-first cohort alignment across all runs to create the MassGrid."""
-    if len(runs) > 1 and max_workers > 1:
-        with ThreadPoolExecutor(max_workers=min(max_workers, len(runs))) as pool:
-            per_run_tracks = list(
-                pool.map(
-                    lambda r: extract_run_mass_tracks(
-                        r, metrology, min_scans=min_scans, n_sigma_within=n_sigma_within
-                    ),
-                    runs,
-                )
-            )
+    total_centroids = sum(r.n_centroids for r in runs)
+    if len(runs) > 1 and max_workers > 1 and total_centroids >= 100_000:
+        tasks = [(r, metrology, min_scans, n_sigma_within) for r in runs]
+        with ProcessPoolExecutor(max_workers=min(max_workers, len(runs))) as pool:
+            per_run_tracks = list(pool.map(_extract_run_tracks_worker, tasks))
     else:
         per_run_tracks = [
             extract_run_mass_tracks(run, metrology, min_scans=min_scans, n_sigma_within=n_sigma_within)
@@ -302,7 +319,7 @@ def build_mass_grid(
         med_mz = float(np.median(c_mz))
         tol_c = float(metrology.mz_tolerance_da(med_mz, n_sigma=n_sigma_cohort))
 
-        # Split wide chained clusters around highest-intensity seeds.
+        # Split wide chained clusters in O(K log K) via binary search around highest-intensity seeds.
         if float(c_mz[-1] - c_mz[0]) > 2.5 * tol_c:
             rem = np.ones(c_mz.size, dtype=bool)
             seed_order = np.argsort(c_max)[::-1]
@@ -312,7 +329,12 @@ def build_mass_grid(
                     continue
                 s_mz = float(c_mz[s_i])
                 s_tol = float(metrology.mz_tolerance_da(s_mz, n_sigma=n_sigma_cohort))
-                members = np.flatnonzero(rem & (np.abs(c_mz - s_mz) <= s_tol))
+                lo = int(np.searchsorted(c_mz, s_mz - s_tol, side="left"))
+                hi = int(np.searchsorted(c_mz, s_mz + s_tol, side="right"))
+                sub_rem = rem[lo:hi]
+                if not np.any(sub_rem):
+                    continue
+                members = lo + np.flatnonzero(sub_rem)
                 rem[members] = False
                 groups.append(members)
         else:
@@ -635,6 +657,33 @@ def materialize_cohort_tensor_fast(
     dt_scan = 1.0 / max(metrology.scan_rate_hz, 0.1)
     max_gap_sec = max(2.5 * dt_scan, 0.45 * metrology.median_fwhm_sec)
     eps_rt = 0.5 * dt_scan
+
+    if HAS_NUMBA and n_t >= 2:
+        aligned_t0 = float(aligned_rt_sec[0])
+        aligned_dt = float(aligned_rt_sec[1] - aligned_rt_sec[0])
+        for r_idx, tr in row.run_tracks.items():
+            w_rts = warped_scan_rts[r_idx][tr.scan_indices]
+            materialize_run_track_jit(
+                w_rts,
+                tr.intensities.astype(np.float64, copy=False),
+                tr.mzs,
+                aligned_t0,
+                aligned_dt,
+                n_t,
+                row.consensus_mz,
+                max_gap_sec,
+                eps_rt,
+                intensities[r_idx],
+                mz_residuals_ppm[r_idx],
+            )
+        return CohortEICTensor(
+            track_id=row.track_id,
+            consensus_mz=row.consensus_mz,
+            aligned_rt_sec=aligned_rt_sec,
+            normalized_time_u=aligned_rt_sec / max(metrology.median_fwhm_sec, 1e-3),
+            intensities=intensities,
+            mz_residuals_ppm=mz_residuals_ppm,
+        )
 
     for r_idx, tr in row.run_tracks.items():
         w_rts = warped_scan_rts[r_idx][tr.scan_indices]

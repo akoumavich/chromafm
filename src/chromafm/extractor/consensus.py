@@ -17,6 +17,12 @@ from scipy.optimize import nnls
 from scipy.signal import find_peaks, savgol_filter
 
 from chromafm.corpus.schema import InjectionRole
+from chromafm.extractor._kernels import (
+    HAS_NUMBA,
+    integrate_isolated_peak_jit,
+    mcr_als_k2_jit,
+    project_unimodal_jit,
+)
 from chromafm.extractor.massgrid import CohortEICTensor
 from chromafm.extractor.metrology import StudyMetrology
 
@@ -83,7 +89,10 @@ def _pava_nondecreasing(y: np.ndarray) -> np.ndarray:
 
 def project_unimodal_nonnegative(y: np.ndarray, apex_idx: int | None = None) -> np.ndarray:
     """Exact L2 projection onto non-negative unimodal curves (completely shape-agnostic)."""
-    arr = np.maximum(np.asarray(y, dtype=np.float64), 0.0)
+    arr = np.asarray(y, dtype=np.float64)
+    if HAS_NUMBA:
+        return project_unimodal_jit(arr, -1 if apex_idx is None else int(apex_idx))
+    arr = np.maximum(arr, 0.0)
     if arr.size <= 2:
         return arr
     if apex_idx is None:
@@ -381,6 +390,76 @@ def _integrate_isolated_peak(
     X_act = X_win[active_rows]
     w_act = row_max[active_rows]
     max_shift_pts = float(0.5 * metrology.median_fwhm_sec / max(dt, 1e-6))
+
+    if HAS_NUMBA:
+        (
+            h,
+            b_start,
+            b_end,
+            shifts_sec,
+            active_cos,
+            sample_areas,
+            sample_heights,
+            patches,
+        ) = integrate_isolated_peak_jit(
+            X_full,
+            X_win,
+            active_rows.astype(np.int64),
+            int(w_start),
+            float(rt_full[0]),
+            dt,
+            max_shift_pts,
+        )
+        h_sub = h[b_start : b_end + 1].copy()
+        rt_sub = rt_win[b_start : b_end + 1]
+        area_h = float(_trapezoid(h_sub, rt_sub))
+        if area_h <= 1e-12:
+            return None
+        h_sub_norm = h_sub / area_h
+        rt_start = float(rt_sub[0])
+        rt_end = float(rt_sub[-1])
+        apex_rt = float(rt_sub[int(np.argmax(h_sub))])
+
+        max_height = float(np.max(sample_heights[active_rows]))
+        snr = max_height / max(local_noise, 1e-6)
+        if snr < 3.5:
+            return None
+        mz_stab = _compute_mz_stability(
+            mz_res_full[:, w_start + b_start : w_start + b_end + 1],
+            active_rows,
+            metrology,
+            consensus_mz,
+        )
+        n_active_scans = int(np.sum(h_sub > 0.05 * float(np.max(h_sub))))
+        dqs = _compute_dqs(
+            active_cos,
+            snr=snr,
+            mz_stability=mz_stab,
+            n_active_scans=n_active_scans,
+            n_active_samples=int(active_rows.size),
+            n_total_samples=int(np.sum(active_sample_mask)),
+        )
+        asym = compute_asymmetry_factor(rt_sub, h_sub)
+        return ConsensusFeature(
+            feature_id=feature_id,
+            consensus_mz=consensus_mz,
+            apex_rt_sec=apex_rt,
+            rt_start_sec=rt_start,
+            rt_end_sec=rt_end,
+            dqs_score=dqs,
+            asymmetry_factor=asym,
+            consensus_profile=h_sub_norm.astype(np.float32),
+            sample_areas=sample_areas.astype(np.float64),
+            sample_micro_shifts_sec=shifts_sec.astype(np.float32),
+            eic_patches=patches,
+            track_id=track_id,
+            is_deconvolved=False,
+            profile_rt_sec=rt_sub.astype(np.float64),
+            snr=float(snr),
+            mz_stability=float(mz_stab),
+            sample_heights=sample_heights.astype(np.float64),
+        )
+
     shifts_pts = np.zeros(n_samples, dtype=np.float64)
 
     h = project_unimodal_nonnegative(np.mean(X_act, axis=0))
@@ -630,118 +709,139 @@ def _deconvolve_mcr_als(
     W = np.zeros((n_samples, K), dtype=np.float64)
     shifts_pts = np.zeros((n_samples, K), dtype=np.float64)
     max_shift_pts = min(float(0.45 * fwhm_pts), max(1.0, 0.25 * win_len))
-    n_coarse = int(np.floor(max_shift_pts))
-    coarse_shifts = np.linspace(-n_coarse, n_coarse, 2 * n_coarse + 1, dtype=np.float64) if n_coarse >= 1 else np.array([0.0])
-    zero_s_idx = int(np.argmin(np.abs(coarse_shifts)))
-
-    grid = np.arange(win_len, dtype=np.float64)
-    y_sq_norms = np.sum(X_win * X_win, axis=1)
     active_thr = max(2.0 * local_noise, 1.0)
-    prev_loss = np.inf
 
-    for _it in range(7):
-        # Precompute shifted basis bank ONCE per iteration: shape (S, K, L).
-        n_s = coarse_shifts.size
-        H_banks = np.empty((n_s, K, win_len), dtype=np.float64)
-        for s_i, s_val in enumerate(coarse_shifts):
-            if abs(s_val) < 1e-9:
-                H_banks[s_i] = H
+    if HAS_NUMBA and K == 2:
+        H, W, shifts_pts, sample_recon_cos = mcr_als_k2_jit(
+            X_win,
+            dt,
+            H,
+            active_rows.astype(np.int64),
+            max_shift_pts,
+            active_thr,
+        )
+    else:
+        n_coarse = int(np.floor(max_shift_pts))
+        coarse_shifts = (
+            np.linspace(-n_coarse, n_coarse, 2 * n_coarse + 1, dtype=np.float64)
+            if n_coarse >= 1
+            else np.array([0.0])
+        )
+        zero_s_idx = int(np.argmin(np.abs(coarse_shifts)))
+
+        grid = np.arange(win_len, dtype=np.float64)
+        y_sq_norms = np.sum(X_win * X_win, axis=1)
+        prev_loss = np.inf
+
+        for _it in range(7):
+            n_s = coarse_shifts.size
+            H_banks = np.empty((n_s, K, win_len), dtype=np.float64)
+            for s_i, s_val in enumerate(coarse_shifts):
+                if abs(s_val) < 1e-9:
+                    H_banks[s_i] = H
+                else:
+                    for k in range(K):
+                        H_banks[s_i, k] = np.interp(grid - s_val, grid, H[k], left=0.0, right=0.0)
+
+            if K == 2:
+                W0_all, W1_all, red_all = _nnls_k2_vectorized(X_win, H_banks[:, 0, :], H_banks[:, 1, :])
+                base_red = red_all[:, zero_s_idx]
+                best_s_idx = np.argmax(red_all, axis=1)
+                best_red = red_all[np.arange(n_samples), best_s_idx]
+                use_shift = (row_max >= active_thr) & (
+                    best_red > base_red + 0.01 * np.maximum(y_sq_norms - base_red, 0.0)
+                )
+                chosen_idx = np.where(use_shift, best_s_idx, zero_s_idx)
+                chosen_s = coarse_shifts[chosen_idx]
+                shifts_pts[:, 0] = chosen_s
+                shifts_pts[:, 1] = chosen_s
+                row_arange = np.arange(n_samples)
+                W[:, 0] = W0_all[row_arange, chosen_idx]
+                W[:, 1] = W1_all[row_arange, chosen_idx]
+                total_loss = float(np.sum(np.maximum(y_sq_norms - red_all[row_arange, chosen_idx], 0.0)))
             else:
-                for k in range(K):
-                    H_banks[s_i, k] = np.interp(grid - s_val, grid, H[k], left=0.0, right=0.0)
-
-        # Step 1: W-step + bounded shift selection.
-        if K == 2:
-            # Ultra-fast closed-form vectorized 2-component NNLS over ALL N samples x S shifts!
-            W0_all, W1_all, red_all = _nnls_k2_vectorized(X_win, H_banks[:, 0, :], H_banks[:, 1, :])
-            base_red = red_all[:, zero_s_idx]
-            best_s_idx = np.argmax(red_all, axis=1)
-            best_red = red_all[np.arange(n_samples), best_s_idx]
-            # Only shift when residual drops by >= 1% and sample has signal above noise.
-            use_shift = (row_max >= active_thr) & (best_red > base_red + 0.01 * np.maximum(y_sq_norms - base_red, 0.0))
-            chosen_idx = np.where(use_shift, best_s_idx, zero_s_idx)
-            chosen_s = coarse_shifts[chosen_idx]
-            shifts_pts[:, 0] = chosen_s
-            shifts_pts[:, 1] = chosen_s
-            row_arange = np.arange(n_samples)
-            W[:, 0] = W0_all[row_arange, chosen_idx]
-            W[:, 1] = W1_all[row_arange, chosen_idx]
-            total_loss = float(np.sum(np.maximum(y_sq_norms - red_all[row_arange, chosen_idx], 0.0)))
-        else:
-            total_loss = 0.0
-            for i in range(n_samples):
-                y_i = X_win[i]
-                if row_max[i] < active_thr:
-                    shifts_pts[i, :] = 0.0
-                    W[i], res = nnls(H.T, y_i)
-                    total_loss += res * res
-                    continue
-                best_s = 0.0
-                best_w, best_res = nnls(H.T, y_i)
-                for s_i, s_val in enumerate(coarse_shifts):
-                    if s_i == zero_s_idx:
+                total_loss = 0.0
+                for i in range(n_samples):
+                    y_i = X_win[i]
+                    if row_max[i] < active_thr:
+                        shifts_pts[i, :] = 0.0
+                        W[i], res = nnls(H.T, y_i)
+                        total_loss += res * res
                         continue
-                    w_try, res_try = nnls(H_banks[s_i].T, y_i)
-                    if res_try < best_res * 0.992:
-                        best_res = res_try
-                        best_w = w_try
-                        best_s = float(s_val)
-                shifts_pts[i, :] = best_s
-                W[i] = best_w
-                total_loss += best_res * best_res
+                    best_s = 0.0
+                    best_w, best_res = nnls(H.T, y_i)
+                    for s_i, s_val in enumerate(coarse_shifts):
+                        if s_i == zero_s_idx:
+                            continue
+                        w_try, res_try = nnls(H_banks[s_i].T, y_i)
+                        if res_try < best_res * 0.992:
+                            best_res = res_try
+                            best_w = w_try
+                            best_s = float(s_val)
+                    shifts_pts[i, :] = best_s
+                    W[i] = best_w
+                    total_loss += best_res * best_res
 
-        # Step 2: H-step (shift-aligned unimodal consensus profile update for each component).
-        for k in range(K):
-            num = np.zeros(win_len, dtype=np.float64)
-            den = 0.0
-            for i in active_rows:
-                w_ik = float(W[i, k])
-                if w_ik <= 1e-9:
-                    continue
-                s_ik = float(shifts_pts[i, k])
-                other = np.zeros(win_len, dtype=np.float64)
-                for j in range(K):
-                    if j != k and W[i, j] > 0.0:
-                        s_ij = float(shifts_pts[i, j])
-                        hj = H[j] if abs(s_ij) < 1e-6 else np.interp(grid - s_ij, grid, H[j], left=0.0, right=0.0)
-                        other += W[i, j] * hj
-                resid_k = np.maximum(X_win[i] - other, 0.0)
-                resid_al = resid_k if abs(s_ik) < 1e-6 else np.interp(grid + s_ik, grid, resid_k, left=0.0, right=0.0)
-                num += w_ik * resid_al
-                den += w_ik * w_ik
+            for k in range(K):
+                num = np.zeros(win_len, dtype=np.float64)
+                den = 0.0
+                for i in active_rows:
+                    w_ik = float(W[i, k])
+                    if w_ik <= 1e-9:
+                        continue
+                    s_ik = float(shifts_pts[i, k])
+                    other = np.zeros(win_len, dtype=np.float64)
+                    for j in range(K):
+                        if j != k and W[i, j] > 0.0:
+                            s_ij = float(shifts_pts[i, j])
+                            hj = (
+                                H[j]
+                                if abs(s_ij) < 1e-6
+                                else np.interp(grid - s_ij, grid, H[j], left=0.0, right=0.0)
+                            )
+                            other += W[i, j] * hj
+                    resid_k = np.maximum(X_win[i] - other, 0.0)
+                    resid_al = (
+                        resid_k
+                        if abs(s_ik) < 1e-6
+                        else np.interp(grid + s_ik, grid, resid_k, left=0.0, right=0.0)
+                    )
+                    num += w_ik * resid_al
+                    den += w_ik * w_ik
 
-            if den > 1e-12:
-                h_new = num / den
-                apex_k = int(np.argmax(h_new))
-                h_new = project_unimodal_nonnegative(h_new, apex_idx=apex_k)
-                area_k = float(_trapezoid(h_new, rt_win))
-                if area_k > 1e-12:
-                    H[k] = h_new / area_k
-                    W[:, k] *= area_k
+                if den > 1e-12:
+                    h_new = num / den
+                    apex_k = int(np.argmax(h_new))
+                    h_new = project_unimodal_nonnegative(h_new, apex_idx=apex_k)
+                    area_k = float(_trapezoid(h_new, rt_win))
+                    if area_k > 1e-12:
+                        H[k] = h_new / area_k
+                        W[:, k] *= area_k
 
-        rel_change = abs(prev_loss - total_loss) / max(prev_loss, 1e-12)
-        prev_loss = total_loss
-        if rel_change < 2e-3:
-            break
+            rel_change = abs(prev_loss - total_loss) / max(prev_loss, 1e-12)
+            prev_loss = total_loss
+            if rel_change < 2e-3:
+                break
 
-    # Final reconstruction quality & exact W pass with converged normalized H.
-    sample_recon_cos = np.zeros(active_rows.size, dtype=np.float64)
-    active_set = set(active_rows.tolist())
-    for i in range(n_samples):
-        s_i = float(shifts_pts[i, 0])
-        H_cur = H if abs(s_i) < 1e-6 else np.vstack([_shift_1d(H[k], s_i) for k in range(K)])
-        if K == 2:
-            w0, w1, _ = _nnls_k2_vectorized(X_win[i : i + 1], H_cur[0:1], H_cur[1:2])
-            W[i, 0] = w0[0, 0]
-            W[i, 1] = w1[0, 0]
-        else:
-            W[i], _ = nnls(H_cur.T, X_win[i])
-        if i in active_set:
-            recon = W[i] @ H_cur
-            rn = float(np.linalg.norm(recon))
-            yn = float(np.linalg.norm(X_win[i]))
-            pos_idx = int(np.searchsorted(active_rows, i))
-            sample_recon_cos[pos_idx] = float(np.dot(recon, X_win[i]) / (rn * yn)) if (rn > 0 and yn > 0) else 0.0
+        sample_recon_cos = np.zeros(active_rows.size, dtype=np.float64)
+        active_set = set(active_rows.tolist())
+        for i in range(n_samples):
+            s_i = float(shifts_pts[i, 0])
+            H_cur = H if abs(s_i) < 1e-6 else np.vstack([_shift_1d(H[k], s_i) for k in range(K)])
+            if K == 2:
+                w0, w1, _ = _nnls_k2_vectorized(X_win[i : i + 1], H_cur[0:1], H_cur[1:2])
+                W[i, 0] = w0[0, 0]
+                W[i, 1] = w1[0, 0]
+            else:
+                W[i], _ = nnls(H_cur.T, X_win[i])
+            if i in active_set:
+                recon = W[i] @ H_cur
+                rn = float(np.linalg.norm(recon))
+                yn = float(np.linalg.norm(X_win[i]))
+                pos_idx = int(np.searchsorted(active_rows, i))
+                sample_recon_cos[pos_idx] = (
+                    float(np.dot(recon, X_win[i]) / (rn * yn)) if (rn > 0 and yn > 0) else 0.0
+                )
 
     features: list[ConsensusFeature] = []
     for k in range(K):

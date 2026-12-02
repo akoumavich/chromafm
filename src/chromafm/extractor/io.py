@@ -6,7 +6,7 @@ import base64
 import gzip
 import re
 import zlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -17,8 +17,11 @@ from lxml import etree
 from chromafm.corpus.schema import InjectionRole
 
 # Token-bounded regex patterns for automatic injection role detection from filenames.
+# Require explicit `dil`/`dilution` (or explicit ratio/pct markers) so `QC1_002`
+# (QC level 1, injection #002) is classified as POOLED_QC, not 1/2 dilution.
 _DILUTION_FRAC_RE = re.compile(
-    r"(?:^|[_\-\s.])(?:dil(?:ution)?|qc)[_\-\s.]*(?:1[_\-/to]+(?P<denom>\d+)|(?P<pct>\d{1,2})pct|(?P<dec>0\.\d+)x?)(?:$|[_\-\s.])",
+    r"(?:^|[_\-\s.])(?:dil(?:ution)?[_\-\s.]*(?:1[_\-/to]+(?P<denom>\d+)|(?P<pct>\d{1,2})pct|(?P<dec>0\.\d+)x?)"
+    r"|qc[_\-\s.]*(?:1(?:to|/)(?P<qc_denom>\d+)|(?P<qc_pct>\d{1,2})pct|(?P<qc_dec>0\.\d+)x?))(?:$|[_\-\s.])",
     re.IGNORECASE,
 )
 _DILUTION_X_RE = re.compile(
@@ -76,6 +79,7 @@ class MS1Run:
     injection_order: int | None = None
     role: InjectionRole = InjectionRole.BIOLOGICAL
     dilution_factor: float | None = None
+    was_profile: bool = False
     ms2_spectra: list[MS2Spectrum] = field(default_factory=list)
 
     @property
@@ -109,14 +113,17 @@ def infer_injection_role(filename: str) -> tuple[InjectionRole, float | None]:
     # Check dilution patterns first (more specific than generic QC).
     m = _DILUTION_FRAC_RE.search(stem)
     if m:
-        if m.group("denom"):
-            denom = float(m.group("denom"))
+        denom_s = m.group("denom") or m.group("qc_denom")
+        if denom_s:
+            denom = float(denom_s)
             if denom > 0:
                 return InjectionRole.DILUTION_QC, 1.0 / denom
-        if m.group("pct"):
-            return InjectionRole.DILUTION_QC, float(m.group("pct")) / 100.0
-        if m.group("dec"):
-            return InjectionRole.DILUTION_QC, float(m.group("dec"))
+        pct_s = m.group("pct") or m.group("qc_pct")
+        if pct_s:
+            return InjectionRole.DILUTION_QC, float(pct_s) / 100.0
+        dec_s = m.group("dec") or m.group("qc_dec")
+        if dec_s:
+            return InjectionRole.DILUTION_QC, float(dec_s)
 
     m = _DILUTION_X_RE.search(stem)
     if m:
@@ -233,6 +240,39 @@ def _collect_cv_params(
     return params
 
 
+def _centroid_profile_scan(
+    mz: np.ndarray,
+    intensity: np.ndarray,
+    min_intensity: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fast vectorized 3-point intensity-weighted centroider for profile-mode MS spectra."""
+    n = mz.size
+    if n < 3:
+        return mz, intensity
+    # Strict local maxima above min_intensity.
+    mid = intensity[1:-1]
+    left = intensity[:-2]
+    right = intensity[2:]
+    is_peak = (mid > left) & (mid >= right) & (mid > min_intensity)
+    idx = np.flatnonzero(is_peak) + 1
+    if idx.size == 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float32)
+
+    i_l = intensity[idx - 1].astype(np.float64)
+    i_c = intensity[idx].astype(np.float64)
+    i_r = intensity[idx + 1].astype(np.float64)
+    # Only include neighbors that belong to the same local spectral peak (within 0.05 Da).
+    dm_l = (mz[idx] - mz[idx - 1]) <= 0.05
+    dm_r = (mz[idx + 1] - mz[idx]) <= 0.05
+    w_l = np.where(dm_l, i_l, 0.0)
+    w_r = np.where(dm_r, i_r, 0.0)
+    w_sum = w_l + i_c + w_r
+    c_mz = (w_l * mz[idx - 1] + i_c * mz[idx] + w_r * mz[idx + 1]) / np.maximum(w_sum, 1e-12)
+    # Preserve peak apex intensity (matching Thermo/ProteoWizard peak-picking convention).
+    c_int = i_c.astype(np.float32)
+    return c_mz, c_int
+
+
 def read_mzml(
     path: Path | str,
     *,
@@ -253,6 +293,7 @@ def read_mzml(
     int_chunks: list[np.ndarray] = []
     ms2_spectra: list[MS2Spectrum] = []
     polarity = "unknown"
+    was_profile = False
     spec_counter = 0
 
     opener = gzip.open if p.suffix.lower() == ".gz" else open
@@ -325,9 +366,13 @@ def read_mzml(
                 spec_counter += 1
 
                 ms_level = 1
+                is_profile_spec = False
                 for acc, _name, val, _unit in _collect_cv_params(elem, param_groups):
                     if acc == "MS:1000511" and val:
                         ms_level = int(float(val))
+                    elif acc == "MS:1000128":
+                        is_profile_spec = True
+                        was_profile = True
                     elif acc == "MS:1000130" and polarity == "unknown":
                         polarity = "positive"
                     elif acc == "MS:1000129" and polarity == "unknown":
@@ -413,6 +458,8 @@ def read_mzml(
                             order = np.argsort(mz_np, kind="mergesort")
                             mz_np = mz_np[order]
                             int_np = int_np[order]
+                        if is_profile_spec and mz_np.size >= 3:
+                            mz_np, int_np = _centroid_profile_scan(mz_np, int_np, min_intensity=min_intensity)
 
                         if ms_level == 1:
                             scan_rts.append(rt_sec)
@@ -489,8 +536,14 @@ def read_mzml(
         start_timestamp=start_ts,
         role=role,
         dilution_factor=dilution,
+        was_profile=was_profile,
         ms2_spectra=ms2_spectra,
     )
+
+
+def _read_mzml_worker(args: tuple[Path, bool, float]) -> MS1Run:
+    path, load_ms2, min_intensity = args
+    return read_mzml(path, load_ms2=load_ms2, min_intensity=min_intensity)
 
 
 def load_study(
@@ -500,7 +553,7 @@ def load_study(
     min_intensity: float = 0.0,
     max_workers: int = 4,
 ) -> list[MS1Run]:
-    """Discover and load all centroided mzML / mzML.gz runs in a directory."""
+    """Discover and load all mzML / mzML.gz runs in a directory (auto-centroiding profile scans)."""
     root = Path(input_dir)
     if not root.exists():
         raise FileNotFoundError(f"Study directory not found: {root}")
@@ -517,10 +570,9 @@ def load_study(
     if len(files) == 1 or max_workers <= 1:
         runs = [read_mzml(f, load_ms2=load_ms2, min_intensity=min_intensity) for f in files]
     else:
-        with ThreadPoolExecutor(max_workers=min(max_workers, len(files))) as pool:
-            runs = list(
-                pool.map(lambda f: read_mzml(f, load_ms2=load_ms2, min_intensity=min_intensity), files)
-            )
+        tasks = [(f, load_ms2, min_intensity) for f in files]
+        with ProcessPoolExecutor(max_workers=min(max_workers, len(files))) as pool:
+            runs = list(pool.map(_read_mzml_worker, tasks))
 
     # Sort runs by acquisition timestamp if all runs have one, otherwise by filename.
     if all(r.start_timestamp is not None for r in runs):
