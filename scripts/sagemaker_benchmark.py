@@ -58,43 +58,65 @@ def _sync_s3(src: str, dst: str, *, exclude_pickles: bool = True) -> None:
     _run_cmd(cmd)
 
 
+def _http_get_text(url: str, *, retries: int = 4, timeout: int = 30) -> str | None:
+    """Fetch text URL with polite User-Agent and exponential backoff against EBI rate limits."""
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "ChromaFM/0.1 (+https://github.com/akoumavich/chromafm)"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", errors="ignore")
+        except Exception:
+            if attempt + 1 < retries:
+                time.sleep(1.5 * (2**attempt))
+    return None
+
+
 def _discover_mtbls_mzmls(url: str, depth: int = 0, max_depth: int = 2) -> list[tuple[str, str]]:
     """Recursively list .mzML / .mzML.gz files from EBI MetaboLights HTTPS directory indexes."""
+    # Try FILES/ directly at depth 0 to avoid extra round-trips on EBI.
+    urls_to_try = [url.rstrip("/") + "/FILES/", url] if depth == 0 else [url]
     found: list[tuple[str, str]] = []
-    try:
-        with urllib.request.urlopen(url, timeout=30) as resp:
-            body = resp.read().decode("utf-8", errors="ignore")
-    except Exception:
-        return found
-
-    parser = _HrefParser()
-    parser.feed(body)
-    subdirs: list[str] = []
-    for href in parser.hrefs:
-        if href.startswith("?") or href.startswith("/") or href in ("../", "./"):
+    for target_url in urls_to_try:
+        body = _http_get_text(target_url)
+        if not body:
             continue
-        low = href.lower()
-        if low.endswith(".mzml") or low.endswith(".mzml.gz"):
-            found.append((Path(href).name, url.rstrip("/") + "/" + href))
-        elif href.endswith("/") and depth < max_depth:
-            if any(k in low for k in ("files", "raw", "derived", "mzml", "pos", "neg", "hilic", "rp")):
-                subdirs.append(url.rstrip("/") + "/" + href)
-
-    if not found:
+        parser = _HrefParser()
+        parser.feed(body)
+        subdirs: list[str] = []
+        for href in parser.hrefs:
+            if href.startswith("?") or href.startswith("/") or href in ("../", "./"):
+                continue
+            low = href.lower()
+            if low.endswith(".mzml") or low.endswith(".mzml.gz"):
+                found.append((Path(href).name, target_url.rstrip("/") + "/" + href))
+            elif href.endswith("/") and depth < max_depth:
+                if any(k in low for k in ("files", "raw", "derived", "mzml", "pos", "neg", "hilic", "rp")):
+                    subdirs.append(target_url.rstrip("/") + "/" + href)
+        if found:
+            return found
         for sd in subdirs:
             found.extend(_discover_mtbls_mzmls(sd, depth=depth + 1, max_depth=max_depth))
+        if found:
+            return found
     return found
 
 
 def _head_size_mb(url: str) -> float | None:
-    """Return remote file size in MB via HTTP HEAD without downloading."""
-    try:
-        req = urllib.request.Request(url, method="HEAD")
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            cl = resp.headers.get("Content-Length")
-            return round(int(cl) / (1024 * 1024), 1) if cl else None
-    except Exception:
-        return None
+    """Return remote file size in MB via HTTP HEAD with retry."""
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(
+                url,
+                method="HEAD",
+                headers={"User-Agent": "ChromaFM/0.1"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                cl = resp.headers.get("Content-Length")
+                return round(int(cl) / (1024 * 1024), 1) if cl else None
+        except Exception:
+            if attempt + 1 < 3:
+                time.sleep(1.0 * (attempt + 1))
+    return None
 
 
 def _download_one(url: str, out_f: Path, idx: int, total: int, role_label: str) -> Path:
@@ -103,15 +125,28 @@ def _download_one(url: str, out_f: Path, idx: int, total: int, role_label: str) 
         print(f"[{idx}/{total}] Cached: {out_f.name} ({mb:.1f} MB, {role_label})", flush=True)
         return out_f
     part = out_f.with_suffix(out_f.suffix + ".part")
-    t0 = time.perf_counter()
-    size_mb = _head_size_mb(url)
-    size_str = f"{size_mb:.1f} MB" if size_mb is not None else "? MB"
-    print(f"[{idx}/{total}] Downloading {out_f.name} ({size_str}, {role_label}) ...", flush=True)
-    urllib.request.urlretrieve(url, part)
-    part.replace(out_f)
-    dt = max(time.perf_counter() - t0, 1e-3)
-    got_mb = out_f.stat().st_size / (1024 * 1024)
-    print(f"[{idx}/{total}] Done: {out_f.name} ({got_mb:.1f} MB in {dt:.1f}s = {got_mb / dt:.1f} MB/s)", flush=True)
+    for attempt in range(4):
+        try:
+            t0 = time.perf_counter()
+            req = urllib.request.Request(url, headers={"User-Agent": "ChromaFM/0.1"})
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                cl = resp.headers.get("Content-Length")
+                size_str = f"{int(cl) / (1024 * 1024):.1f} MB" if cl else "? MB"
+                print(f"[{idx}/{total}] Downloading {out_f.name} ({size_str}, {role_label}) ...", flush=True)
+                with open(part, "wb") as dst:
+                    shutil.copyfileobj(resp, dst, length=1024 * 1024)
+            part.replace(out_f)
+            dt = max(time.perf_counter() - t0, 1e-3)
+            got_mb = out_f.stat().st_size / (1024 * 1024)
+            print(f"[{idx}/{total}] Done: {out_f.name} ({got_mb:.1f} MB in {dt:.1f}s = {got_mb / dt:.1f} MB/s)", flush=True)
+            return out_f
+        except Exception as exc:
+            part.unlink(missing_ok=True)
+            if attempt + 1 == 4:
+                raise
+            wait = 2.0 * (2**attempt)
+            print(f"[{idx}/{total}] Retry {out_f.name} in {wait:.0f}s ({exc})", flush=True)
+            time.sleep(wait)
     return out_f
 
 
