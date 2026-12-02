@@ -45,6 +45,7 @@ aws = [
 ]
 benchmark = [
     "asari-metabolomics>=1.13",
+    "masscube>=1.0",
 ]
 dev = [
     "pytest>=8.2",

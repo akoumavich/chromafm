@@ -314,6 +314,116 @@ def _maybe_run_asari(
     return res
 
 
+def _maybe_run_masscube(
+    input_dir: Path,
+    out_dir: Path,
+    polarity: str,
+    sample_ids: list[str],
+    sample_roles: list[InjectionRole],
+    dilution_factors: list[float | None] | None = None,
+    synthetic_cohort: SyntheticCohort | None = None,
+) -> dict[str, object]:
+    """Run MassCube untargeted workflow side-by-side if installed and score with identical metrics."""
+    try:
+        from masscube.workflows import untargeted_metabolomics_workflow  # type: ignore[import-not-found]
+    except Exception:
+        return {"status": "not_installed"}
+
+    mc_dir = out_dir / "masscube_baseline"
+    if mc_dir.exists():
+        shutil.rmtree(mc_dir)
+    data_dir = mc_dir / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    # Symlink mzML files into MassCube's expected `data/` directory.
+    mzmls = sorted(p for p in input_dir.iterdir() if p.name.lower().endswith((".mzml", ".mzml.gz")))
+    for src in mzmls:
+        dst = data_dir / src.name
+        if not dst.exists():
+            dst.symlink_to(src.resolve())
+
+    t0 = time.perf_counter()
+    ion_mode = "negative" if polarity == "negative" else "positive"
+    try:
+        untargeted_metabolomics_workflow(str(mc_dir), ion_mode=ion_mode)
+        elapsed = round(time.perf_counter() - t0, 2)
+    except TypeError:
+        try:
+            untargeted_metabolomics_workflow(str(mc_dir))
+            elapsed = round(time.perf_counter() - t0, 2)
+        except Exception as exc:
+            return {"status": f"failed ({exc})"}
+    except Exception as exc:
+        return {"status": f"failed ({exc})"}
+
+    # Locate MassCube aligned feature table.
+    tables = [
+        p
+        for p in mc_dir.rglob("*.txt")
+        if "aligned" in p.name.lower() or "feature" in p.name.lower()
+    ] + [
+        p
+        for p in mc_dir.rglob("*.csv")
+        if "aligned" in p.name.lower() or "feature" in p.name.lower()
+    ]
+    if not tables:
+        return {"status": "ok_no_table_found", "wall_sec": elapsed}
+
+    table_path = tables[0]
+    sep = "\t" if table_path.suffix.lower() in (".txt", ".tsv") else ","
+    df = pd.read_csv(table_path, sep=sep)
+    res: dict[str, object] = {"status": "ok", "wall_sec": elapsed, "n_features": len(df), "table": str(table_path)}
+
+    col_map: dict[int, str] = {}
+    for idx, sid in enumerate(sample_ids):
+        if sid in df.columns:
+            col_map[idx] = sid
+        else:
+            hits = [c for c in df.columns if c.startswith(sid) or sid.startswith(c)]
+            if hits:
+                col_map[idx] = hits[0]
+
+    if col_map and len(df) > 0:
+        areas = np.zeros((len(sample_ids), len(df)), dtype=np.float64)
+        for idx, col in col_map.items():
+            areas[idx] = pd.to_numeric(df[col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+
+        qc_idx = [i for i, r in enumerate(sample_roles) if r == InjectionRole.POOLED_QC]
+        if len(qc_idx) >= 2:
+            rsd = compute_pooled_qc_rsd(areas[qc_idx])
+            fin = rsd[np.isfinite(rsd)]
+            res["pooled_qc_median_rsd"] = round(float(np.median(fin)), 4) if fin.size > 0 else None
+            res["pooled_qc_frac_rsd_lt_20pct"] = round(float(np.mean(fin < 0.20)), 4) if fin.size > 0 else None
+
+        if dilution_factors is not None:
+            dil_pairs = [(i, d) for i, d in enumerate(dilution_factors) if d is not None and d > 0]
+            if len(dil_pairs) >= 3:
+                d_idx = [p[0] for p in dil_pairs]
+                d_fac = np.array([p[1] for p in dil_pairs], dtype=np.float64)
+                if np.std(d_fac) > 0:
+                    r2 = compute_dilution_linearity(areas[d_idx], d_fac)
+                    fin_r2 = r2[np.isfinite(r2)]
+                    res["dilution_median_r2"] = round(float(np.median(fin_r2)), 4) if fin_r2.size > 0 else None
+    return res
+
+
+def cmd_discover_mtbls(args: argparse.Namespace) -> None:
+    """Scan candidate MetaboLights accessions for ready-to-download .mzML files with QCs/dilutions."""
+    candidates = [s.strip() for s in args.studies.split(",") if s.strip()]
+    for sid in candidates:
+        root_url = f"https://ftp.ebi.ac.uk/pub/databases/metabolights/studies/public/{sid}/"
+        hits = _discover_mtbls_mzmls(root_url, depth=0, max_depth=2)
+        names = [h[0] for h in hits]
+        n_qc = sum(1 for n in names if infer_injection_role(n)[0] == InjectionRole.POOLED_QC)
+        n_dil = sum(1 for n in names if infer_injection_role(n)[0] == InjectionRole.DILUTION_QC)
+        n_blk = sum(1 for n in names if infer_injection_role(n)[0] == InjectionRole.BLANK)
+        print(
+            f"{sid:12s} | mzML={len(names):4d} | QC={n_qc:3d} | Dil={n_dil:3d} | Blank={n_blk:3d} "
+            f"| sample={names[:3]}",
+            flush=True,
+        )
+
+
 def cmd_synthetic(args: argparse.Namespace) -> None:
     work_dir = Path(args.work_dir)
     mzml_dir = work_dir / f"raw_synth_{args.analyzer}"
@@ -443,6 +553,21 @@ def cmd_run(args: argparse.Namespace) -> None:
         )
         paths["summary"].write_text(json.dumps(summary_data, indent=2), encoding="utf-8")
 
+    if args.compare_masscube:
+        pol = args.polarity
+        if pol == "auto":
+            pol = "negative" if any("neg" in s.lower() for s in ext.result.sample_ids) else "positive"
+        dil_factors = [infer_injection_role(sid)[1] for sid in ext.result.sample_ids]
+        summary_data["masscube"] = _maybe_run_masscube(
+            mzml_dir,
+            out_dir,
+            polarity=pol,
+            sample_ids=ext.result.sample_ids,
+            sample_roles=ext.result.sample_roles,
+            dilution_factors=dil_factors,
+        )
+        paths["summary"].write_text(json.dumps(summary_data, indent=2), encoding="utf-8")
+
     print(json.dumps(summary_data, indent=2), flush=True)
     if args.upload_s3:
         s3_dst = f"{args.s3_prefix.rstrip('/')}/results/{study_id}"
@@ -503,8 +628,17 @@ def main() -> None:
     p_run.add_argument("--workers", type=int, default=4)
     p_run.add_argument("--all-qc", action="store_true", help="Treat all runs as technical QC replicates (e.g. MT02).")
     p_run.add_argument("--compare-asari", action="store_true")
+    p_run.add_argument("--compare-masscube", action="store_true")
     p_run.add_argument("--upload-s3", action="store_true")
     p_run.set_defaults(func=cmd_run)
+
+    p_disc = sub.add_parser("discover-mtbls", parents=[common], help="Check MetaboLights studies for mzML + QC/dilution files.")
+    p_disc.add_argument(
+        "--studies",
+        default="MTBLS558,MTBLS733,MTBLS749,MTBLS1129,MTBLS1358,MTBLS1465,MTBLS4303",
+        help="Comma-separated MetaboLights accessions.",
+    )
+    p_disc.set_defaults(func=cmd_discover_mtbls)
 
     p_fetch = sub.add_parser("fetch-mtbls", parents=[common], help="Download public mzML study from MetaboLights HTTPS.")
     p_fetch.add_argument("--study-id", required=True, help="MetaboLights study accession (e.g. MTBLS1358).")

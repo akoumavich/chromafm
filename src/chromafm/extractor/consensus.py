@@ -427,13 +427,24 @@ def _integrate_isolated_peak(
     shifts_sec = shifts_pts * dt
     sample_areas = np.zeros(n_samples, dtype=np.float64)
     sample_heights = np.zeros(n_samples, dtype=np.float64)
+    k_edge = min(3, max(1, rt_sub.size // 5))
     for i in range(n_samples):
         if abs(shifts_sec[i]) < 1e-6:
             y_raw = X_full[i, w_start + b_start : w_start + b_end + 1].astype(np.float64)
         else:
             y_raw = np.interp(rt_sub + shifts_sec[i], rt_full, X_full[i], left=0.0, right=0.0)
-        b_line = np.linspace(float(y_raw[0]), float(y_raw[-1]), rt_sub.size)
-        y_corr = np.maximum(y_raw - b_line, 0.0)
+        y_max = float(np.max(y_raw))
+        if y_max <= 0.0:
+            continue
+        # Robust edge baseline: use minimum of edge guard points, capped at 12% of apex
+        # so an adjacent peak touching one boundary can never slice a diagonal ramp through the peak.
+        b_left = min(float(np.min(y_raw[:k_edge])), 0.12 * y_max)
+        b_right = min(float(np.min(y_raw[-k_edge:])), 0.12 * y_max)
+        if b_left == 0.0 and b_right == 0.0:
+            y_corr = y_raw
+        else:
+            b_line = np.linspace(b_left, b_right, rt_sub.size)
+            y_corr = np.maximum(y_raw - b_line, 0.0)
         sample_areas[i] = float(np.trapezoid(y_corr, rt_sub))
         sample_heights[i] = float(np.max(y_corr))
 
