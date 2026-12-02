@@ -51,7 +51,7 @@ def _run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
 
 
 def _sync_s3(src: str, dst: str, *, exclude_pickles: bool = True) -> None:
-    cmd = ["aws", "s3", "sync", src, dst]
+    cmd = ["aws", "s3", "sync", src, dst, "--exclude", "masscube_baseline/data/*"]
     if exclude_pickles:
         cmd.extend(["--exclude", "*.pickle"])
     _run_cmd(cmd)
@@ -104,24 +104,40 @@ def _fetch_metabolights_mzmls(
             "Check the accession or pass a local/S3 directory with `run`."
         )
 
-    def _priority(item: tuple[str, str]) -> tuple[int, str]:
-        name_l = item[0].lower()
-        if any(k in name_l for k in ("qc", "pool", "dil")):
-            return (0, name_l)
-        if any(k in name_l for k in ("blank", "blk")):
-            return (1, name_l)
-        return (2, name_l)
+    # Balanced selection: all dilution runs first, then up to 8 QCs, 2 blanks, and biologicals.
+    dils = [u for u in found_urls if infer_injection_role(u[0])[0] == InjectionRole.DILUTION_QC]
+    qcs = [u for u in found_urls if infer_injection_role(u[0])[0] == InjectionRole.POOLED_QC]
+    blks = [u for u in found_urls if infer_injection_role(u[0])[0] == InjectionRole.BLANK]
+    bios = [
+        u
+        for u in found_urls
+        if infer_injection_role(u[0])[0]
+        not in (InjectionRole.DILUTION_QC, InjectionRole.POOLED_QC, InjectionRole.BLANK)
+    ]
 
-    found_urls.sort(key=_priority)
-    selected = found_urls[:max_files]
+    selected: list[tuple[str, str]] = []
+    selected.extend(dils[:max_files])
+    rem = max_files - len(selected)
+    if rem > 0 and qcs:
+        qc_take = min(len(qcs), max(6, rem // 2))
+        qc_idx = np.linspace(0, len(qcs) - 1, qc_take, dtype=int)
+        selected.extend(qcs[i] for i in qc_idx)
+    rem = max_files - len(selected)
+    if rem > 0 and blks:
+        selected.extend(blks[: min(2, rem)])
+    rem = max_files - len(selected)
+    if rem > 0 and bios:
+        selected.extend(bios[:rem])
+
     downloaded: list[Path] = []
     for i, (fname, url) in enumerate(selected, start=1):
+        role, df = infer_injection_role(fname)
         out_f = dest_dir / fname
         if out_f.exists() and out_f.stat().st_size > 0:
-            print(f"[{i}/{len(selected)}] Cached: {fname}", flush=True)
+            print(f"[{i}/{len(selected)}] Cached: {fname} ({role.value}, dil={df})", flush=True)
             downloaded.append(out_f)
             continue
-        print(f"[{i}/{len(selected)}] Downloading {fname} ...", flush=True)
+        print(f"[{i}/{len(selected)}] Downloading {fname} ({role.value}, dil={df}) ...", flush=True)
         urllib.request.urlretrieve(url, out_f)
         downloaded.append(out_f)
     return downloaded
