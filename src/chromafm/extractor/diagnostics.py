@@ -128,12 +128,29 @@ def export_feature_outputs(
         area_mat = np.stack([f.sample_areas for f in result.features], axis=1)  # (N, F)
         qc_idx = [i for i, r in enumerate(result.sample_roles) if r == InjectionRole.POOLED_QC]
         if len(qc_idx) >= 2:
-            rsd = compute_pooled_qc_rsd(area_mat[qc_idx])
+            qc_mat = area_mat[qc_idx]
+            rsd = compute_pooled_qc_rsd(qc_mat)
             fin_rsd = rsd[np.isfinite(rsd)]
             qc_summary["n_pooled_qcs"] = len(qc_idx)
             qc_summary["pooled_qc_median_rsd"] = float(np.median(fin_rsd)) if fin_rsd.size > 0 else None
             qc_summary["pooled_qc_frac_rsd_lt_20pct"] = (
                 float(np.mean(fin_rsd < 0.20)) if fin_rsd.size > 0 else None
+            )
+            # Standard metabolomics reporting: features detected in >= 80% of pooled QCs.
+            pres_frac = np.mean(qc_mat > 0.0, axis=0)
+            pres_mask = (pres_frac >= 0.80) & np.isfinite(rsd)
+            dqs_arr = np.array([f.dqs_score for f in result.features], dtype=np.float64)
+            hq_mask = pres_mask & (dqs_arr >= 0.70)
+            qc_summary["pooled_qc_n_present_80pct"] = int(np.sum(pres_mask))
+            qc_summary["pooled_qc_median_rsd_present"] = (
+                float(np.median(rsd[pres_mask])) if np.any(pres_mask) else None
+            )
+            qc_summary["pooled_qc_frac_rsd_lt_20pct_present"] = (
+                float(np.mean(rsd[pres_mask] < 0.20)) if np.any(pres_mask) else None
+            )
+            qc_summary["pooled_qc_n_hq_present"] = int(np.sum(hq_mask))
+            qc_summary["pooled_qc_median_rsd_hq"] = (
+                float(np.median(rsd[hq_mask])) if np.any(hq_mask) else None
             )
         if dilution_factors is not None:
             dil_pairs = [(i, d) for i, d in enumerate(dilution_factors) if d is not None and d > 0]
