@@ -10,6 +10,7 @@ import subprocess
 import time
 import urllib.request
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -85,13 +86,44 @@ def _discover_mtbls_mzmls(url: str, depth: int = 0, max_depth: int = 2) -> list[
     return found
 
 
+def _head_size_mb(url: str) -> float | None:
+    """Return remote file size in MB via HTTP HEAD without downloading."""
+    try:
+        req = urllib.request.Request(url, method="HEAD")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            cl = resp.headers.get("Content-Length")
+            return round(int(cl) / (1024 * 1024), 1) if cl else None
+    except Exception:
+        return None
+
+
+def _download_one(url: str, out_f: Path, idx: int, total: int, role_label: str) -> Path:
+    if out_f.exists() and out_f.stat().st_size > 0:
+        mb = out_f.stat().st_size / (1024 * 1024)
+        print(f"[{idx}/{total}] Cached: {out_f.name} ({mb:.1f} MB, {role_label})", flush=True)
+        return out_f
+    part = out_f.with_suffix(out_f.suffix + ".part")
+    t0 = time.perf_counter()
+    size_mb = _head_size_mb(url)
+    size_str = f"{size_mb:.1f} MB" if size_mb is not None else "? MB"
+    print(f"[{idx}/{total}] Downloading {out_f.name} ({size_str}, {role_label}) ...", flush=True)
+    urllib.request.urlretrieve(url, part)
+    part.replace(out_f)
+    dt = max(time.perf_counter() - t0, 1e-3)
+    got_mb = out_f.stat().st_size / (1024 * 1024)
+    print(f"[{idx}/{total}] Done: {out_f.name} ({got_mb:.1f} MB in {dt:.1f}s = {got_mb / dt:.1f} MB/s)", flush=True)
+    return out_f
+
+
 def _fetch_metabolights_mzmls(
     study_id: str,
     dest_dir: Path,
     max_files: int = 24,
     pattern_filter: str | None = None,
+    max_file_mb: float = 150.0,
+    download_workers: int = 4,
 ) -> list[Path]:
-    """Download centroided .mzML / .mzML.gz files from EBI MetaboLights public HTTPS archive."""
+    """Download centroided .mzML / .mzML.gz files in parallel from EBI MetaboLights HTTPS."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     root_url = f"https://ftp.ebi.ac.uk/pub/databases/metabolights/studies/public/{study_id}/"
     found_urls = _discover_mtbls_mzmls(root_url, depth=0, max_depth=2)
@@ -102,6 +134,14 @@ def _fetch_metabolights_mzmls(
         raise RuntimeError(
             f"No .mzML files found on MetaboLights HTTPS for {study_id}. "
             "Check the accession or pass a local/S3 directory with `run`."
+        )
+
+    # Probe file size before downloading so we never pull 800 MB profile-mode files by accident.
+    probe_mb = _head_size_mb(found_urls[0][1])
+    if probe_mb is not None and probe_mb > max_file_mb:
+        raise RuntimeError(
+            f"{study_id} files are ~{probe_mb:.0f} MB each (likely profile-mode, > --max-file-mb {max_file_mb:.0f}). "
+            "Pick a centroided study via `discover-mtbls` or raise --max-file-mb."
         )
 
     # Balanced selection: all dilution runs first, then up to 8 QCs, 2 blanks, and biologicals.
@@ -129,17 +169,14 @@ def _fetch_metabolights_mzmls(
     if rem > 0 and bios:
         selected.extend(bios[:rem])
 
-    downloaded: list[Path] = []
+    tasks = []
     for i, (fname, url) in enumerate(selected, start=1):
         role, df = infer_injection_role(fname)
-        out_f = dest_dir / fname
-        if out_f.exists() and out_f.stat().st_size > 0:
-            print(f"[{i}/{len(selected)}] Cached: {fname} ({role.value}, dil={df})", flush=True)
-            downloaded.append(out_f)
-            continue
-        print(f"[{i}/{len(selected)}] Downloading {fname} ({role.value}, dil={df}) ...", flush=True)
-        urllib.request.urlretrieve(url, out_f)
-        downloaded.append(out_f)
+        label = f"{role.value}, dil={df}" if df is not None else role.value
+        tasks.append((url, dest_dir / fname, i, len(selected), label))
+
+    with ThreadPoolExecutor(max_workers=max(1, download_workers)) as pool:
+        downloaded = list(pool.map(lambda t: _download_one(*t), tasks))
     return downloaded
 
 
@@ -424,17 +461,19 @@ def _maybe_run_masscube(
 
 
 def cmd_discover_mtbls(args: argparse.Namespace) -> None:
-    """Scan candidate MetaboLights accessions for ready-to-download .mzML files with QCs/dilutions."""
+    """Scan candidate MetaboLights accessions for compact centroided .mzML files with QCs/dilutions."""
     candidates = [s.strip() for s in args.studies.split(",") if s.strip()]
     for sid in candidates:
         root_url = f"https://ftp.ebi.ac.uk/pub/databases/metabolights/studies/public/{sid}/"
         hits = _discover_mtbls_mzmls(root_url, depth=0, max_depth=2)
         names = [h[0] for h in hits]
+        size_mb = _head_size_mb(hits[0][1]) if hits else None
+        sz = f"{size_mb:5.1f}MB" if size_mb is not None else "    -  "
         n_qc = sum(1 for n in names if infer_injection_role(n)[0] == InjectionRole.POOLED_QC)
         n_dil = sum(1 for n in names if infer_injection_role(n)[0] == InjectionRole.DILUTION_QC)
         n_blk = sum(1 for n in names if infer_injection_role(n)[0] == InjectionRole.BLANK)
         print(
-            f"{sid:12s} | mzML={len(names):4d} | QC={n_qc:3d} | Dil={n_dil:3d} | Blank={n_blk:3d} "
+            f"{sid:10s} | mzML={len(names):4d} | ~{sz}/file | QC={n_qc:3d} | Dil={n_dil:3d} | Blank={n_blk:3d} "
             f"| sample={names[:3]}",
             flush=True,
         )
@@ -598,6 +637,8 @@ def cmd_fetch_mtbls(args: argparse.Namespace) -> None:
         raw_dir,
         max_files=args.max_files,
         pattern_filter=args.filter,
+        max_file_mb=args.max_file_mb,
+        download_workers=args.download_workers,
     )
     print(f"Downloaded {len(files)} mzML files to {raw_dir}", flush=True)
     if args.upload_s3:
@@ -651,15 +692,17 @@ def main() -> None:
     p_disc = sub.add_parser("discover-mtbls", parents=[common], help="Check MetaboLights studies for mzML + QC/dilution files.")
     p_disc.add_argument(
         "--studies",
-        default="MTBLS558,MTBLS733,MTBLS749,MTBLS1129,MTBLS1358,MTBLS1465,MTBLS4303",
+        default="MTBLS558,MTBLS749,MTBLS1129,MTBLS1465,MTBLS315,MTBLS200,MTBLS404,MTBLS1033",
         help="Comma-separated MetaboLights accessions.",
     )
     p_disc.set_defaults(func=cmd_discover_mtbls)
 
     p_fetch = sub.add_parser("fetch-mtbls", parents=[common], help="Download public mzML study from MetaboLights HTTPS.")
-    p_fetch.add_argument("--study-id", required=True, help="MetaboLights study accession (e.g. MTBLS1358).")
-    p_fetch.add_argument("--max-files", type=int, default=24)
+    p_fetch.add_argument("--study-id", required=True, help="MetaboLights study accession (e.g. MTBLS1129).")
+    p_fetch.add_argument("--max-files", type=int, default=16)
     p_fetch.add_argument("--filter", default=None, help="Optional filename substring filter (e.g. POS or HILIC).")
+    p_fetch.add_argument("--max-file-mb", type=float, default=150.0, help="Guard against downloading huge profile files.")
+    p_fetch.add_argument("--download-workers", type=int, default=4)
     p_fetch.add_argument("--upload-s3", action="store_true")
     p_fetch.set_defaults(func=cmd_fetch_mtbls)
 
