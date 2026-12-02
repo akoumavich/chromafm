@@ -259,10 +259,13 @@ def _maybe_run_asari(
     sample_roles: list[InjectionRole],
     dilution_factors: list[float | None] | None = None,
     synthetic_cohort: SyntheticCohort | None = None,
-    workers: int = 4,
+    workers: int = 1,
     timeout_sec: int = 180,
 ) -> dict[str, object]:
-    """Run asari side-by-side if installed and score its output with identical metrics."""
+    """Run asari side-by-side if installed and score its output with identical metrics.
+
+    Note: defaults to `-c 1` because asari 2.1.x multiprocessing can hang under Python 3.13.
+    """
     if shutil.which("asari") is None:
         return {"status": "not_installed"}
     mode = "neg" if polarity == "negative" else "pos"
@@ -389,7 +392,7 @@ def cmd_synthetic(args: argparse.Namespace) -> None:
             sample_roles=ext.result.sample_roles,
             dilution_factors=[r.dilution_factor for r in cohort.runs],
             synthetic_cohort=cohort,
-            workers=args.workers,
+            workers=1,
         )
 
     report_path = out_dir / "benchmark_report.json"
@@ -436,7 +439,7 @@ def cmd_run(args: argparse.Namespace) -> None:
             sample_ids=ext.result.sample_ids,
             sample_roles=ext.result.sample_roles,
             dilution_factors=dil_factors,
-            workers=args.workers,
+            workers=1,
         )
         paths["summary"].write_text(json.dumps(summary_data, indent=2), encoding="utf-8")
 

@@ -145,11 +145,15 @@ def extract_run_mass_tracks(
     run: MS1Run,
     metrology: StudyMetrology,
     *,
-    min_scans: int = 3,
+    min_scans: int | None = None,
     n_sigma_within: float = 3.5,
 ) -> list[RunMassTrack]:
     """Extract m/z mass tracks from a single run using calibrated self-scaling tolerance."""
-    if run.n_centroids == 0 or run.n_scans < min_scans:
+    fwhm_scans = metrology.median_fwhm_sec * metrology.scan_rate_hz
+    eff_min_scans = (
+        min_scans if min_scans is not None else int(np.clip(round(0.65 * fwhm_scans), 3, 6))
+    )
+    if run.n_centroids == 0 or run.n_scans < eff_min_scans:
         return []
 
     counts = np.diff(run.scan_offsets)
@@ -166,18 +170,19 @@ def extract_run_mass_tracks(
     starts = np.concatenate(([0], breaks))
     ends = np.concatenate((breaks, [mz_s.size]))
 
-    min_peak_int = max(2.5 * metrology.noise_floor_mad, 1.0)
+    # Align upstream admission floor with consensus detection threshold to avoid dead noise tracks.
+    min_peak_int = max(4.0 * metrology.noise_floor_mad, 1.0)
     tracks: list[RunMassTrack] = []
 
     for st, en in zip(starts, ends, strict=True):
-        if en - st < min_scans:
+        if en - st < eff_min_scans:
             continue
-        c_scans = scan_s[st:en]
-        c_mzs = mz_s[st:en]
         c_ints = int_s[st:en]
-
         if float(np.max(c_ints)) < min_peak_int:
             continue
+
+        c_scans = scan_s[st:en]
+        c_mzs = mz_s[st:en]
 
         med_mz = float(np.median(c_mzs))
         tol_c = float(metrology.mz_tolerance_da(med_mz, n_sigma=n_sigma_within))
@@ -187,10 +192,10 @@ def extract_run_mass_tracks(
             parts = [(c_scans, c_mzs, c_ints)]
 
         for p_scans, p_mzs, p_ints in parts:
-            if p_scans.size < min_scans:
+            if p_scans.size < eff_min_scans:
                 continue
             u_scans, u_mzs, u_ints = _merge_same_scan_points(p_scans, p_mzs, p_ints)
-            if u_scans.size < min_scans:
+            if u_scans.size < eff_min_scans:
                 continue
             max_i = float(np.max(u_ints))
             if max_i < min_peak_int:
@@ -232,7 +237,7 @@ def build_mass_grid(
     runs: list[MS1Run],
     metrology: StudyMetrology,
     *,
-    min_scans: int = 3,
+    min_scans: int | None = None,
     n_sigma_within: float = 3.5,
     n_sigma_cohort: float = 4.5,
     max_workers: int = 4,

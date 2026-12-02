@@ -170,15 +170,29 @@ def _compute_dqs(
     snr: float,
     mz_stability: float,
     n_active_scans: int,
+    n_active_samples: int = 1,
+    n_total_samples: int = 1,
 ) -> float:
-    """Compute bounded Data Quality Score in [0, 1]."""
+    """Compute calibrated Data Quality Score in [0, 1].
+
+    Combines raw-vs-unimodal shape coherence, log-SNR, m/z stability, scan coverage, and
+    a mild penalty for jagged/noisy single-sample blips without discarding genuine unique analytes.
+    """
     coherence = float(np.median(cos_sims)) if cos_sims.size > 0 else 0.0
-    coherence = float(np.clip(coherence, 0.0, 1.0))
+    # Stretch high-end coherence [0.5, 1.0] -> [0.0, 1.0] so jagged peaks separate cleanly from crisp ones.
+    coherence_cal = float(np.clip((coherence - 0.50) / 0.50, 0.0, 1.0))
+
+    # Map SNR smoothly: SNR=4 -> ~0.27, SNR=10 -> ~0.50, SNR=30 -> ~0.78, SNR=100 -> ~0.92
     log_snr = np.log10(max(snr, 1e-3))
-    snr_score = float(1.0 / (1.0 + np.exp(-2.2 * (log_snr - 0.6))))
-    scan_score = float(np.clip((n_active_scans - 2.0) / 6.0, 0.0, 1.0))
+    snr_score = float(1.0 / (1.0 + np.exp(-2.4 * (log_snr - 1.0))))
+
+    scan_score = float(np.clip((n_active_scans - 3.0) / 7.0, 0.0, 1.0))
     mz_score = float(np.clip(mz_stability, 0.0, 1.0))
-    dqs = 0.40 * coherence + 0.25 * snr_score + 0.20 * mz_score + 0.15 * scan_score
+
+    # Multi-sample consistency bonus (0.0 for single-run blip up to 1.0 when >= 2 runs agree).
+    rep_score = 1.0 if n_total_samples <= 1 else float(np.clip((n_active_samples - 1) / min(3, n_total_samples - 1), 0.25, 1.0))
+
+    dqs = 0.35 * coherence_cal + 0.30 * snr_score + 0.15 * mz_score + 0.12 * scan_score + 0.08 * rep_score
     return float(np.clip(dqs, 0.0, 1.0))
 
 
@@ -435,7 +449,14 @@ def _integrate_isolated_peak(
         consensus_mz,
     )
     n_active_scans = int(np.sum(h_sub > 0.05 * float(np.max(h_sub))))
-    dqs = _compute_dqs(active_cos, snr=snr, mz_stability=mz_stab, n_active_scans=n_active_scans)
+    dqs = _compute_dqs(
+        active_cos,
+        snr=snr,
+        mz_stability=mz_stab,
+        n_active_scans=n_active_scans,
+        n_active_samples=int(active_rows.size),
+        n_total_samples=int(np.sum(active_sample_mask)),
+    )
     asym = compute_asymmetry_factor(rt_sub, h_sub)
     patches = _extract_eic_patches(X_full, rt_full, rt_start, rt_end, shifts_sec)
 
@@ -749,7 +770,15 @@ def _deconvolve_mcr_als(
             consensus_mz,
         )
         n_active_scans = int(np.sum(h_sub > 0.05 * float(np.max(h_sub))))
-        dqs = _compute_dqs(sample_recon_cos, snr=snr, mz_stability=mz_stab, n_active_scans=n_active_scans)
+        n_comp_active = int(np.sum(heights_k[active_rows] >= max(3.5 * local_noise, 1.0)))
+        dqs = _compute_dqs(
+            sample_recon_cos,
+            snr=snr,
+            mz_stability=mz_stab,
+            n_active_scans=n_active_scans,
+            n_active_samples=max(1, n_comp_active),
+            n_total_samples=int(np.sum(active_sample_mask)),
+        )
         asym = compute_asymmetry_factor(rt_sub, h_sub)
 
         features.append(
@@ -862,7 +891,7 @@ def extract_features_from_tensor(
     starts = np.flatnonzero(~padded[:-1] & padded[1:])
     ends = np.flatnonzero(padded[:-1] & ~padded[1:])
 
-    min_island_pts = max(3, int(round(0.30 * fwhm_pts)))
+    min_island_pts = max(4, int(round(0.55 * fwhm_pts)))
     pad_pts = max(2, int(round(0.60 * fwhm_pts)))
     features: list[ConsensusFeature] = []
     island_counter = 0
