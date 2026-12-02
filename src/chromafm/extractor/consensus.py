@@ -1128,7 +1128,7 @@ def extract_features_from_tensor(
             # Only run SVD hidden-shoulder test on clean, sufficiently wide high-SNR islands.
             has_shoulder = False
             shoulder_apices: list[int] = []
-            if act_rows.size >= 4 and y_sm_max >= 10.0 * local_noise:
+            if act_rows.size >= 4 and y_sm_max >= 12.0 * local_noise and win_len >= max(10, int(round(2.2 * fwhm_pts))):
                 has_shoulder, shoulder_apices = _detect_hidden_shoulder_svd(X_win[act_rows], fwhm_pts=fwhm_pts)
 
             if has_shoulder and len(shoulder_apices) >= 2:

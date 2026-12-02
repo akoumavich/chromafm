@@ -193,6 +193,15 @@ def _estimate_mass_error_and_scaling(
         p95 = max(float(np.percentile(all_ppm, 95.0)) / np.sqrt(2.0), sig * 1.8)
         return sig, p95, fallback_exp
 
+    # First-pass robust median sigma to reject accidental random-neighbor pairings (up to 35 ppm)
+    # that otherwise inflate p95 and distort the analyzer scaling regression on noisy/profile runs.
+    prelim_sigma = max(float(np.median(all_ppm)) / _HALF_DIFF_SIGMA_FACTOR, 0.5)
+    inlier_cap_ppm = max(6.0 * prelim_sigma, 15.0)
+    inlier_mask = all_ppm <= inlier_cap_ppm
+    if int(np.sum(inlier_mask)) >= 20:
+        all_mz = all_mz[inlier_mask]
+        all_ppm = all_ppm[inlier_mask]
+
     # Try empirical regression of log(sigma_ppm) vs log(m/z / 400) across m/z quantile bins.
     mz_min, mz_max = float(np.percentile(all_mz, 5.0)), float(np.percentile(all_mz, 95.0))
     exponent = fallback_exp
@@ -228,7 +237,9 @@ def _estimate_mass_error_and_scaling(
     norm_ppm = all_ppm / np.maximum(scale, 1e-6)
 
     sigma_med = max(float(np.median(norm_ppm)) / _HALF_DIFF_SIGMA_FACTOR, 0.5)
-    sigma_p95 = max(float(np.percentile(norm_ppm, 95.0)) / np.sqrt(2.0), sigma_med * 1.5)
+    raw_p95 = float(np.percentile(norm_ppm, 95.0)) / np.sqrt(2.0)
+    # Guard p95 against residual outlier mixtures so tolerance never explodes to >4x sigma_med.
+    sigma_p95 = float(np.clip(raw_p95, sigma_med * 1.5, sigma_med * 4.0))
     return sigma_med, sigma_p95, exponent
 
 

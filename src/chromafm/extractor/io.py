@@ -249,11 +249,21 @@ def _centroid_profile_scan(
     n = mz.size
     if n < 3:
         return mz, intensity
-    # Strict local maxima above min_intensity.
+
+    # Estimate per-scan thermal/baseline floor from lower 30% of positive profile points
+    # so flat profile noise ripples don't generate thousands of spurious centroids.
+    pos = intensity[intensity > 0.0]
+    if pos.size >= 20:
+        q30 = float(np.percentile(pos, 30.0))
+        scan_floor = max(min_intensity, 2.5 * q30)
+    else:
+        scan_floor = min_intensity
+
+    # Strict local maxima above scan_floor.
     mid = intensity[1:-1]
     left = intensity[:-2]
     right = intensity[2:]
-    is_peak = (mid > left) & (mid >= right) & (mid > min_intensity)
+    is_peak = (mid > left) & (mid >= right) & (mid > scan_floor)
     idx = np.flatnonzero(is_peak) + 1
     if idx.size == 0:
         return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float32)
@@ -261,14 +271,12 @@ def _centroid_profile_scan(
     i_l = intensity[idx - 1].astype(np.float64)
     i_c = intensity[idx].astype(np.float64)
     i_r = intensity[idx + 1].astype(np.float64)
-    # Only include neighbors that belong to the same local spectral peak (within 0.05 Da).
     dm_l = (mz[idx] - mz[idx - 1]) <= 0.05
     dm_r = (mz[idx + 1] - mz[idx]) <= 0.05
     w_l = np.where(dm_l, i_l, 0.0)
     w_r = np.where(dm_r, i_r, 0.0)
     w_sum = w_l + i_c + w_r
     c_mz = (w_l * mz[idx - 1] + i_c * mz[idx] + w_r * mz[idx + 1]) / np.maximum(w_sum, 1e-12)
-    # Preserve peak apex intensity (matching Thermo/ProteoWizard peak-picking convention).
     c_int = i_c.astype(np.float32)
     return c_mz, c_int
 

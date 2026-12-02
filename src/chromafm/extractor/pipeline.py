@@ -150,6 +150,19 @@ def extract_study(
 
     # Only pay ProcessPool startup overhead when grid is large enough (>= 250 mass tracks).
     if n_workers > 1 and len(grid) >= 250:
+        # Warm up cached Numba JIT kernels once in the parent process before spawning workers.
+        _process_track_chunk(
+            (
+                grid[:1],
+                warped_scan_rts,
+                aligned_rt,
+                metrology,
+                roles,
+                min_dqs,
+                False,
+                0,
+            )
+        )
         n_chunks = min(len(grid), n_workers * 4)
         chunk_size = int(np.ceil(len(grid) / n_chunks))
         per_chunk_overlays = max(8, (max_overlay_features * 4) // n_chunks)
