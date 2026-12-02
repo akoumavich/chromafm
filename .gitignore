@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Data & Large Artifacts (never commit raw mzML or shards)
+data/
+*.mzML
+*.mzXML
+*.raw
+*.d/
+*.parquet
+*.zarr/
+*.h5
+*.hdf5
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Reports & Notebooks
+.ipynb_checkpoints/
+outputs/
+wandb/
+mlruns/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
