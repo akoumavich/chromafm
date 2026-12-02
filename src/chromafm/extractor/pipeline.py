@@ -1,0 +1,199 @@
+"""End-to-end Phase 1 orchestration: mzML study -> metrology -> MassGrid -> consensus features -> audit."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from chromafm.extractor.consensus import (
+    ConsensusFeature,
+    ConsensusResult,
+    extract_features_from_tensor,
+)
+from chromafm.extractor.diagnostics import (
+    AuditEICOverlay,
+    export_feature_outputs,
+    export_html_audit,
+)
+from chromafm.extractor.grouping import (
+    PseudospectrumGroup,
+    group_degenerate_features,
+    link_paired_ms2,
+)
+from chromafm.extractor.io import MS1Run, MS2Spectrum, load_study
+from chromafm.extractor.massgrid import (
+    RTWarp,
+    build_aligned_rt_grid,
+    build_mass_grid,
+    fit_cohort_rt_warps,
+    materialize_cohort_tensor,
+)
+from chromafm.extractor.metrology import StudyMetrology, estimate_study_metrology
+
+
+@dataclass
+class StudyExtraction:
+    """Complete output of running the Phase 1 extractor on a cohort of LC-MS1 runs."""
+
+    result: ConsensusResult
+    metrology: StudyMetrology
+    warps: list[RTWarp]
+    groups: list[PseudospectrumGroup]
+    paired_ms2: dict[str, MS2Spectrum] = field(default_factory=dict)
+    audit_overlays: dict[str, AuditEICOverlay] = field(default_factory=dict)
+    timings_sec: dict[str, float] = field(default_factory=dict)
+
+
+def _dominant_polarity(runs: list[MS1Run]) -> str:
+    counts: dict[str, int] = {}
+    for r in runs:
+        if r.polarity in ("positive", "negative"):
+            counts[r.polarity] = counts.get(r.polarity, 0) + 1
+    if not counts:
+        return "positive"
+    return max(counts, key=counts.__getitem__)
+
+
+def extract_study(
+    runs: list[MS1Run],
+    study_id: str = "study",
+    *,
+    min_dqs: float = 0.20,
+    keep_audit_overlays: bool = True,
+    max_overlay_features: int = 80,
+) -> StudyExtraction:
+    """Run the full parameter-free Phase 1 consensus extraction pipeline on in-memory MS1Runs."""
+    if not runs:
+        raise ValueError("extract_study requires at least one MS1Run.")
+
+    t_total_start = time.perf_counter()
+    timings: dict[str, float] = {}
+
+    # 1. Self-calibrating metrology
+    t0 = time.perf_counter()
+    metrology = estimate_study_metrology(runs)
+    timings["metrology"] = round(time.perf_counter() - t0, 3)
+
+    # 2. m/z-first MassGrid
+    t0 = time.perf_counter()
+    grid = build_mass_grid(runs, metrology)
+    timings["massgrid"] = round(time.perf_counter() - t0, 3)
+
+    # 3. Global monotonic nonlinear RT warping
+    t0 = time.perf_counter()
+    warps = fit_cohort_rt_warps(runs, grid, metrology)
+    aligned_rt = build_aligned_rt_grid(runs, warps, metrology)
+    timings["rt_warp"] = round(time.perf_counter() - t0, 3)
+
+    # 4. Streaming track-by-track non-Gaussian consensus segmentation & MCR-ALS
+    t0 = time.perf_counter()
+    roles = [r.role for r in runs]
+    all_features: list[ConsensusFeature] = []
+    temp_overlays: dict[str, AuditEICOverlay] = {}
+    pad_sec = 1.5 * metrology.median_fwhm_sec
+
+    for row in grid:
+        tensor = materialize_cohort_tensor(row, runs, warps, aligned_rt, metrology)
+        track_feats = extract_features_from_tensor(
+            tensor,
+            metrology,
+            sample_roles=roles,
+            min_dqs=min_dqs,
+        )
+        if not track_feats:
+            continue
+        all_features.extend(track_feats)
+
+        # Retain lightweight local raw EIC slices for visual HTML auditing.
+        if keep_audit_overlays and len(temp_overlays) < max_overlay_features * 4:
+            for feat in track_feats:
+                lo = int(np.searchsorted(aligned_rt, feat.rt_start_sec - pad_sec, side="left"))
+                hi = int(np.searchsorted(aligned_rt, feat.rt_end_sec + pad_sec, side="right"))
+                lo = max(0, lo)
+                hi = min(aligned_rt.size, max(lo + 2, hi))
+                temp_overlays[feat.feature_id] = AuditEICOverlay(
+                    rt_sec=aligned_rt[lo:hi].copy(),
+                    intensities=tensor.intensities[:, lo:hi].copy(),
+                )
+
+    # Assign clean deterministic feature IDs sorted by (m/z, apex_rt).
+    all_features.sort(key=lambda f: (f.consensus_mz, f.apex_rt_sec))
+    audit_overlays: dict[str, AuditEICOverlay] = {}
+    for idx, feat in enumerate(all_features, start=1):
+        old_id = feat.feature_id
+        new_id = f"F{idx:05d}"
+        feat.feature_id = new_id
+        if old_id in temp_overlays:
+            audit_overlays[new_id] = temp_overlays[old_id]
+
+    timings["consensus"] = round(time.perf_counter() - t0, 3)
+
+    # 5. Isotope/adduct degeneracy grouping & paired DDA MS2 linking
+    t0 = time.perf_counter()
+    polarity = _dominant_polarity(runs)
+    groups = group_degenerate_features(all_features, metrology, polarity=polarity)
+    paired_ms2 = link_paired_ms2(runs, warps, all_features, metrology)
+    timings["grouping_and_ms2"] = round(time.perf_counter() - t0, 3)
+    timings["total"] = round(time.perf_counter() - t_total_start, 3)
+
+    result = ConsensusResult(
+        study_id=study_id,
+        sample_ids=[r.run_id for r in runs],
+        features=all_features,
+        sample_roles=roles,
+        metrology=metrology,
+    )
+    return StudyExtraction(
+        result=result,
+        metrology=metrology,
+        warps=warps,
+        groups=groups,
+        paired_ms2=paired_ms2,
+        audit_overlays=audit_overlays,
+        timings_sec=timings,
+    )
+
+
+def extract_directory(
+    input_dir: Path | str,
+    output_dir: Path | str,
+    *,
+    study_id: str | None = None,
+    min_dqs: float = 0.20,
+    max_workers: int = 4,
+    audit_max_features: int = 24,
+    load_ms2: bool = True,
+) -> tuple[StudyExtraction, dict[str, Path]]:
+    """Load an mzML study directory, execute Phase 1 extraction, and export tables + HTML audit."""
+    in_path = Path(input_dir)
+    out_path = Path(output_dir)
+    sid = study_id or in_path.name
+
+    t0 = time.perf_counter()
+    runs = load_study(in_path, load_ms2=load_ms2, max_workers=max_workers)
+    io_sec = round(time.perf_counter() - t0, 3)
+
+    extraction = extract_study(runs, study_id=sid, min_dqs=min_dqs)
+    extraction.timings_sec["io_read"] = io_sec
+    extraction.timings_sec["wall_total"] = round(io_sec + extraction.timings_sec["total"], 3)
+
+    paths = export_feature_outputs(
+        extraction.result,
+        out_path,
+        groups=extraction.groups,
+        paired_ms2_ids=set(extraction.paired_ms2.keys()),
+        timings_sec=extraction.timings_sec,
+        dilution_factors=[r.dilution_factor for r in runs],
+    )
+    html_path = export_html_audit(
+        extraction.result,
+        out_path / "audit.html",
+        max_features=audit_max_features,
+        warps=extraction.warps,
+        raw_eic_overlays=extraction.audit_overlays,
+    )
+    paths["audit_html"] = html_path
+    return extraction, paths

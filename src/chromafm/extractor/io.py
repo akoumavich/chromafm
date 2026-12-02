@@ -1,0 +1,675 @@
+"""Fast centroided mzML ingestion, PSI-MS header parsing, and injection role detection."""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import re
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+from lxml import etree
+
+from chromafm.corpus.schema import InjectionRole
+
+# Token-bounded regex patterns for automatic injection role detection from filenames.
+_DILUTION_FRAC_RE = re.compile(
+    r"(?:^|[_\-\s.])(?:dil(?:ution)?|qc)[_\-\s.]*(?:1[_\-/to]+(?P<denom>\d+)|(?P<pct>\d{1,2})pct|(?P<dec>0\.\d+)x?)(?:$|[_\-\s.])",
+    re.IGNORECASE,
+)
+_DILUTION_X_RE = re.compile(
+    r"(?:^|[_\-\s.])(?P<num>\d+(?:\.\d+)?)x[_\-\s.]*(?:dil|qc|pool)",
+    re.IGNORECASE,
+)
+_DILUTION_PCT_RE = re.compile(
+    r"(?:^|[_\-\s.])(?:dil|qc|pool)[_\-\s.]*(?P<pct>100|75|50|25|12\.5|10|5)(?:%|pct)?(?:$|[_\-\s.])",
+    re.IGNORECASE,
+)
+_REF_STD_RE = re.compile(
+    r"(?:^|[_\-\s.])(?:srm[_\-\s]?1950|nist[_\-\s]?1950|nist|std|standard|calmix|mix[_\-]?\d*)(?:$|[_\-\s.])",
+    re.IGNORECASE,
+)
+_BLANK_RE = re.compile(
+    r"(?:^|[_\-\s.])(?:blank|blk|wash|solvent|meoh|acn|h2o|water|pbs|extraction[_\-]?blk|process[_\-]?blk|method[_\-]?blk)(?:$|[_\-\s.\d])",
+    re.IGNORECASE,
+)
+_POOLED_QC_RE = re.compile(
+    r"(?:^|[_\-\s.])(?:pooled?[_\-]?qc|pool(?:ed)?|pqc|sqc|qc)(?:$|[_\-\s.\d])",
+    re.IGNORECASE,
+)
+_TECH_REP_RE = re.compile(
+    r"(?:^|[_\-\s.])(?:tech[_\-]?rep|replicate|rep)(?:$|[_\-\s.\d])",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class MS2Spectrum:
+    """Lightweight representation of an embedded DDA MS2 scan."""
+
+    scan_idx: int
+    rt_sec: float
+    precursor_mz: float
+    mz: np.ndarray  # float64
+    intensity: np.ndarray  # float32
+    collision_energy: float | None = None
+
+
+@dataclass
+class MS1Run:
+    """Compact CSR-style representation of all centroided MS1 scans in a single LC-MS run."""
+
+    run_id: str
+    scan_rts_sec: np.ndarray  # shape (S,), strictly ascending
+    scan_offsets: np.ndarray  # shape (S + 1,), int64 CSR offsets
+    mz: np.ndarray  # shape (M,), float64, sorted ascending within each scan
+    intensity: np.ndarray  # shape (M,), float32, positive
+    filepath: Path | None = None
+    polarity: str = "unknown"  # positive | negative | unknown
+    instrument_model: str = "unknown"
+    mass_analyzer: str = "unknown"  # orbitrap | qtof | timstof | fticr | unknown
+    start_timestamp: datetime | None = None
+    injection_order: int | None = None
+    role: InjectionRole = InjectionRole.BIOLOGICAL
+    dilution_factor: float | None = None
+    ms2_spectra: list[MS2Spectrum] = field(default_factory=list)
+
+    @property
+    def n_scans(self) -> int:
+        return int(self.scan_rts_sec.shape[0])
+
+    @property
+    def n_centroids(self) -> int:
+        return int(self.mz.shape[0])
+
+    @property
+    def rt_range(self) -> tuple[float, float]:
+        if self.n_scans == 0:
+            return (0.0, 0.0)
+        return (float(self.scan_rts_sec[0]), float(self.scan_rts_sec[-1]))
+
+    def scan_slice(self, scan_idx: int) -> tuple[np.ndarray, np.ndarray]:
+        """Return (mz, intensity) views for a single MS1 scan."""
+        start = int(self.scan_offsets[scan_idx])
+        end = int(self.scan_offsets[scan_idx + 1])
+        return self.mz[start:end], self.intensity[start:end]
+
+
+def infer_injection_role(filename: str) -> tuple[InjectionRole, float | None]:
+    """Infer injection role and optional dilution factor directly from a run filename."""
+    stem = Path(filename).name
+    for suffix in (".gz", ".mzml", ".mzxml", ".raw"):
+        if stem.lower().endswith(suffix):
+            stem = stem[: -len(suffix)]
+
+    # Check dilution patterns first (more specific than generic QC).
+    m = _DILUTION_FRAC_RE.search(stem)
+    if m:
+        if m.group("denom"):
+            denom = float(m.group("denom"))
+            if denom > 0:
+                return InjectionRole.DILUTION_QC, 1.0 / denom
+        if m.group("pct"):
+            return InjectionRole.DILUTION_QC, float(m.group("pct")) / 100.0
+        if m.group("dec"):
+            return InjectionRole.DILUTION_QC, float(m.group("dec"))
+
+    m = _DILUTION_X_RE.search(stem)
+    if m:
+        val = float(m.group("num"))
+        if 0.0 < val <= 1.0:
+            return InjectionRole.DILUTION_QC, val
+        if val > 1.0:
+            return InjectionRole.DILUTION_QC, 1.0 / val
+
+    m = _DILUTION_PCT_RE.search(stem)
+    if m:
+        return InjectionRole.DILUTION_QC, float(m.group("pct")) / 100.0
+
+    if _REF_STD_RE.search(stem):
+        return InjectionRole.REFERENCE_STANDARD, None
+    if _BLANK_RE.search(stem):
+        return InjectionRole.BLANK, None
+    if _POOLED_QC_RE.search(stem):
+        return InjectionRole.POOLED_QC, None
+    if _TECH_REP_RE.search(stem):
+        return InjectionRole.TECHNICAL_REPLICATE, None
+    return InjectionRole.BIOLOGICAL, None
+
+
+def infer_mass_analyzer(instrument_model: str, analyzer_cv_names: list[str] | None = None) -> str:
+    """Map PSI-MS instrument model / analyzer strings to a canonical mass analyzer tag."""
+    text = " ".join([instrument_model, *(analyzer_cv_names or [])]).lower()
+    if any(k in text for k in ("orbitrap", "q exactive", "exploris", "astral", "lumos", "fusion", "velos")):
+        return "orbitrap"
+    if any(k in text for k in ("timstof", "tims-tof")):
+        return "timstof"
+    if any(k in text for k in ("ft-icr", "fticr", "solarix", "fourier transform ion cyclotron")):
+        return "fticr"
+    if any(k in text for k in ("tof", "synapt", "xevo", "tripletof", "impact", "maXis".lower(), "6545", "6550", "6530")):
+        return "qtof"
+    return "unknown"
+
+
+def _local_tag(tag: str) -> str:
+    """Fast local XML tag extraction without QName object overhead."""
+    if "}" in tag:
+        return tag.rsplit("}", 1)[1]
+    return tag
+
+
+def _decode_binary_array(
+    b64_text: str | None,
+    cv_accessions: set[str],
+) -> np.ndarray:
+    """Decode one mzML <binaryDataArray> payload into a 1D numpy float64 array."""
+    if not b64_text:
+        return np.empty(0, dtype=np.float64)
+    raw = base64.b64decode(b64_text)
+    if not raw:
+        return np.empty(0, dtype=np.float64)
+
+    if "MS:1000574" in cv_accessions:  # zlib compression
+        raw = zlib.decompress(raw)
+    elif any(
+        acc in cv_accessions
+        for acc in ("MS:1002312", "MS:1002313", "MS:1002314", "MS:1002746", "MS:1002747", "MS:1002748")
+    ):
+        # Optional MS-Numpress support if pynumpress is installed.
+        if any(acc in cv_accessions for acc in ("MS:1002746", "MS:1002747", "MS:1002748")):
+            raw = zlib.decompress(raw)
+        try:
+            import pynumpress  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError(
+                "Encountered MS-Numpress compressed mzML array; install `pynumpress` to decode it."
+            ) from exc
+        buf = np.frombuffer(raw, dtype=np.uint8)
+        if "MS:1002312" in cv_accessions or "MS:1002746" in cv_accessions:
+            return np.asarray(pynumpress.decode_linear(buf), dtype=np.float64)
+        if "MS:1002313" in cv_accessions or "MS:1002747" in cv_accessions:
+            return np.asarray(pynumpress.decode_pic(buf), dtype=np.float64)
+        return np.asarray(pynumpress.decode_slof(buf), dtype=np.float64)
+
+    if "MS:1000523" in cv_accessions:
+        dtype = np.dtype("<f8")
+    elif "MS:1000521" in cv_accessions:
+        dtype = np.dtype("<f4")
+    elif "MS:1000522" in cv_accessions:
+        dtype = np.dtype("<i8")
+    elif "MS:1000519" in cv_accessions:
+        dtype = np.dtype("<i4")
+    else:
+        dtype = np.dtype("<f8")
+    return np.frombuffer(raw, dtype=dtype).astype(np.float64, copy=False)
+
+
+def _collect_cv_params(
+    elem: etree._Element,
+    param_groups: dict[str, list[tuple[str, str, str, str]]],
+) -> list[tuple[str, str, str, str]]:
+    """Return direct child cvParams (acc, name, value, unit) including referenceableParamGroupRef."""
+    params: list[tuple[str, str, str, str]] = []
+    for child in elem:
+        ctag = _local_tag(child.tag)
+        if ctag == "cvParam":
+            a = child.attrib
+            params.append(
+                (
+                    a.get("accession", ""),
+                    a.get("name", ""),
+                    a.get("value", ""),
+                    a.get("unitName", "") or a.get("unitAccession", ""),
+                )
+            )
+        elif ctag == "referenceableParamGroupRef":
+            ref = child.attrib.get("ref", "")
+            if ref in param_groups:
+                params.extend(param_groups[ref])
+    return params
+
+
+def read_mzml(
+    path: Path | str,
+    *,
+    load_ms2: bool = True,
+    min_intensity: float = 0.0,
+) -> MS1Run:
+    """Fast single-pass streaming reader for centroided mzML / mzML.gz into a CSR-backed MS1Run."""
+    p = Path(path)
+    role, dilution = infer_injection_role(p.name)
+
+    instrument_parts: list[str] = []
+    analyzer_parts: list[str] = []
+    start_ts: datetime | None = None
+    param_groups: dict[str, list[tuple[str, str, str, str]]] = {}
+
+    scan_rts: list[float] = []
+    mz_chunks: list[np.ndarray] = []
+    int_chunks: list[np.ndarray] = []
+    ms2_spectra: list[MS2Spectrum] = []
+    polarity = "unknown"
+    spec_counter = 0
+
+    opener = gzip.open if p.suffix.lower() == ".gz" else open
+    with opener(p, "rb") as fh:
+        context = etree.iterparse(fh, events=("start", "end"))
+        for event, elem in context:
+            tag = _local_tag(elem.tag)
+
+            if event == "start":
+                if tag == "run":
+                    ts_str = elem.attrib.get("startTimeStamp")
+                    if ts_str:
+                        try:
+                            start_ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+                        except ValueError:
+                            start_ts = None
+                continue
+
+            # event == "end"
+            if tag == "referenceableParamGroup":
+                gid = elem.attrib.get("id", "")
+                if gid:
+                    gparams: list[tuple[str, str, str, str]] = []
+                    for child in elem:
+                        if _local_tag(child.tag) == "cvParam":
+                            a = child.attrib
+                            gparams.append(
+                                (
+                                    a.get("accession", ""),
+                                    a.get("name", ""),
+                                    a.get("value", ""),
+                                    a.get("unitName", "") or a.get("unitAccession", ""),
+                                )
+                            )
+                    param_groups[gid] = gparams
+                elem.clear()
+            elif tag == "instrumentConfiguration":
+                for sub in elem.iter():
+                    if _local_tag(sub.tag) == "cvParam":
+                        acc = sub.attrib.get("accession", "")
+                        name = sub.attrib.get("name", "")
+                        if acc in {"MS:1000484", "MS:1000084", "MS:1000079"}:
+                            analyzer_parts.append(name)
+                        elif name and any(
+                            kw in name.lower()
+                            for kw in (
+                                "orbitrap",
+                                "exactive",
+                                "exploris",
+                                "astral",
+                                "timstof",
+                                "synapt",
+                                "xevo",
+                                "tripletof",
+                                "q-tof",
+                                "qtof",
+                                "tof",
+                                "thermo",
+                                "waters",
+                                "bruker",
+                                "agilent",
+                                "sciex",
+                                "shimadzu",
+                            )
+                        ):
+                            instrument_parts.append(name)
+                elem.clear()
+            elif tag == "spectrum":
+                spec_idx = spec_counter
+                spec_counter += 1
+
+                ms_level = 1
+                for acc, _name, val, _unit in _collect_cv_params(elem, param_groups):
+                    if acc == "MS:1000511" and val:
+                        ms_level = int(float(val))
+                    elif acc == "MS:1000130" and polarity == "unknown":
+                        polarity = "positive"
+                    elif acc == "MS:1000129" and polarity == "unknown":
+                        polarity = "negative"
+
+                if ms_level == 1 or (ms_level == 2 and load_ms2):
+                    rt_sec: float | None = None
+                    prec_mz: float | None = None
+                    ce: float | None = None
+                    mz_np: np.ndarray | None = None
+                    int_np: np.ndarray | None = None
+
+                    for child in elem:
+                        ctag = _local_tag(child.tag)
+                        if ctag == "scanList":
+                            for sc in child:
+                                if _local_tag(sc.tag) == "scan":
+                                    for acc, _name, val, unit in _collect_cv_params(sc, param_groups):
+                                        if acc == "MS:1000016" and val:
+                                            rt_val = float(val)
+                                            u_low = unit.lower()
+                                            if "minute" in u_low or "uo:0000031" in u_low:
+                                                rt_sec = rt_val * 60.0
+                                            elif "milli" in u_low or "uo:0000028" in u_low:
+                                                rt_sec = rt_val * 1e-3
+                                            else:
+                                                rt_sec = rt_val
+                                            break
+                                    break
+                        elif ctag == "precursorList" and ms_level == 2:
+                            for prec in child:
+                                if _local_tag(prec.tag) == "precursor":
+                                    for psub in prec:
+                                        ptag = _local_tag(psub.tag)
+                                        if ptag == "selectedIonList":
+                                            for si in psub:
+                                                for acc, _n, val, _u in _collect_cv_params(si, param_groups):
+                                                    if acc == "MS:1000744" and val:
+                                                        prec_mz = float(val)
+                                                        break
+                                                break
+                                        elif ptag == "activation":
+                                            for acc, _n, val, _u in _collect_cv_params(psub, param_groups):
+                                                if acc == "MS:1000045" and val:
+                                                    ce = float(val)
+                                                    break
+                                    break
+                        elif ctag == "binaryDataArrayList":
+                            for bda in child:
+                                if _local_tag(bda.tag) != "binaryDataArray":
+                                    continue
+                                bparams = _collect_cv_params(bda, param_groups)
+                                accs = {p_[0] for p_ in bparams}
+                                is_mz = "MS:1000514" in accs
+                                is_int = "MS:1000515" in accs
+                                if not (is_mz or is_int):
+                                    continue
+                                bin_text: str | None = None
+                                for bsub in bda:
+                                    if _local_tag(bsub.tag) == "binary":
+                                        bin_text = bsub.text
+                                        break
+                                decoded = _decode_binary_array(bin_text, accs)
+                                if is_mz:
+                                    mz_np = decoded
+                                else:
+                                    int_np = decoded.astype(np.float32, copy=False)
+
+                    if rt_sec is not None and np.isfinite(rt_sec) and mz_np is not None and int_np is not None:
+                        n_pts = min(mz_np.size, int_np.size)
+                        mz_np = mz_np[:n_pts]
+                        int_np = int_np[:n_pts]
+                        mask = (
+                            np.isfinite(mz_np)
+                            & np.isfinite(int_np)
+                            & (int_np > min_intensity)
+                            & (mz_np > 0.0)
+                        )
+                        if not np.all(mask):
+                            mz_np = mz_np[mask]
+                            int_np = int_np[mask]
+                        if mz_np.size > 1 and np.any(mz_np[1:] < mz_np[:-1]):
+                            order = np.argsort(mz_np, kind="mergesort")
+                            mz_np = mz_np[order]
+                            int_np = int_np[order]
+
+                        if ms_level == 1:
+                            scan_rts.append(rt_sec)
+                            mz_chunks.append(mz_np)
+                            int_chunks.append(int_np)
+                        elif ms_level == 2 and mz_np.size > 0 and prec_mz is not None and np.isfinite(prec_mz):
+                            ms2_spectra.append(
+                                MS2Spectrum(
+                                    scan_idx=spec_idx,
+                                    rt_sec=rt_sec,
+                                    precursor_mz=prec_mz,
+                                    mz=mz_np,
+                                    intensity=int_np,
+                                    collision_energy=ce,
+                                )
+                            )
+
+                # Free spectrum subtree immediately to keep peak RAM tiny on multi-GB files.
+                elem.clear()
+                while elem.getprevious() is not None:
+                    del elem.getparent()[0]
+
+    instrument_model = instrument_parts[0] if instrument_parts else "unknown"
+    mass_analyzer = infer_mass_analyzer(instrument_model, analyzer_parts)
+
+    if not scan_rts:
+        return MS1Run(
+            run_id=p.stem.replace(".mzML", "").replace(".mzml", ""),
+            filepath=p,
+            scan_rts_sec=np.empty(0, dtype=np.float64),
+            scan_offsets=np.zeros(1, dtype=np.int64),
+            mz=np.empty(0, dtype=np.float64),
+            intensity=np.empty(0, dtype=np.float32),
+            polarity=polarity,
+            instrument_model=instrument_model,
+            mass_analyzer=mass_analyzer,
+            start_timestamp=start_ts,
+            role=role,
+            dilution_factor=dilution,
+            ms2_spectra=ms2_spectra,
+        )
+
+    rts = np.asarray(scan_rts, dtype=np.float64)
+    # Guarantee monotonic RT order even on malformed files.
+    if rts.size > 1 and np.any(rts[1:] < rts[:-1]):
+        order = np.argsort(rts, kind="mergesort")
+        rts = rts[order]
+        mz_chunks = [mz_chunks[i] for i in order]
+        int_chunks = [int_chunks[i] for i in order]
+
+    lengths = np.fromiter((c.size for c in mz_chunks), dtype=np.int64, count=len(mz_chunks))
+    offsets = np.empty(lengths.size + 1, dtype=np.int64)
+    offsets[0] = 0
+    np.cumsum(lengths, out=offsets[1:])
+
+    mz_flat = np.concatenate(mz_chunks) if offsets[-1] > 0 else np.empty(0, dtype=np.float64)
+    int_flat = np.concatenate(int_chunks) if offsets[-1] > 0 else np.empty(0, dtype=np.float32)
+
+    run_id = p.name
+    for suffix in (".gz", ".mzml", ".mzML"):
+        if run_id.endswith(suffix):
+            run_id = run_id[: -len(suffix)]
+
+    return MS1Run(
+        run_id=run_id,
+        filepath=p,
+        scan_rts_sec=rts,
+        scan_offsets=offsets,
+        mz=mz_flat,
+        intensity=int_flat,
+        polarity=polarity,
+        instrument_model=instrument_model,
+        mass_analyzer=mass_analyzer,
+        start_timestamp=start_ts,
+        role=role,
+        dilution_factor=dilution,
+        ms2_spectra=ms2_spectra,
+    )
+
+
+def load_study(
+    input_dir: Path | str,
+    *,
+    load_ms2: bool = True,
+    min_intensity: float = 0.0,
+    max_workers: int = 4,
+) -> list[MS1Run]:
+    """Discover and load all centroided mzML / mzML.gz runs in a directory."""
+    root = Path(input_dir)
+    if not root.exists():
+        raise FileNotFoundError(f"Study directory not found: {root}")
+
+    files = sorted(
+        p
+        for p in root.iterdir()
+        if p.is_file()
+        and (p.name.lower().endswith(".mzml") or p.name.lower().endswith(".mzml.gz"))
+    )
+    if not files:
+        raise ValueError(f"No .mzML or .mzML.gz files found in {root}")
+
+    if len(files) == 1 or max_workers <= 1:
+        runs = [read_mzml(f, load_ms2=load_ms2, min_intensity=min_intensity) for f in files]
+    else:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(files))) as pool:
+            runs = list(
+                pool.map(lambda f: read_mzml(f, load_ms2=load_ms2, min_intensity=min_intensity), files)
+            )
+
+    # Sort runs by acquisition timestamp if all runs have one, otherwise by filename.
+    if all(r.start_timestamp is not None for r in runs):
+        runs.sort(key=lambda r: (r.start_timestamp, r.run_id))  # type: ignore[arg-type]
+    else:
+        runs.sort(key=lambda r: r.run_id)
+
+    for order_idx, run in enumerate(runs):
+        run.injection_order = order_idx
+    return runs
+
+
+def write_mzml(run: MS1Run, output_path: Path | str, *, compress: bool = True) -> Path:
+    """Write an MS1Run (including optional MS2 spectra) to a valid standard mzML file.
+
+    Useful for synthetic ground-truth benchmarking and round-trip I/O verification.
+    """
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    def _encode_array(arr: np.ndarray) -> str:
+        raw = arr.tobytes()
+        if compress:
+            raw = zlib.compress(raw, level=1)
+        return base64.b64encode(raw).decode("ascii")
+
+    comp_acc = "MS:1000574" if compress else "MS:1000576"
+    comp_name = "zlib compression" if compress else "no compression"
+    pol_acc = "MS:1000130" if run.polarity != "negative" else "MS:1000129"
+    pol_name = "positive scan" if run.polarity != "negative" else "negative scan"
+    analyzer_acc, analyzer_name = {
+        "orbitrap": ("MS:1000484", "orbitrap"),
+        "qtof": ("MS:1000084", "time-of-flight"),
+        "timstof": ("MS:1000084", "time-of-flight"),
+        "fticr": ("MS:1000079", "fourier transform ion cyclotron resonance mass spectrometer"),
+    }.get(run.mass_analyzer, ("MS:1000484", "orbitrap"))
+
+    ts_attr = (
+        f' startTimeStamp="{run.start_timestamp.isoformat()}"' if run.start_timestamp else ""
+    )
+    total_specs = run.n_scans + len(run.ms2_spectra)
+
+    lines: list[str] = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        '<mzML xmlns="http://psi.hupo.org/ms/mzml" version="1.1.0">',
+        '  <cvList count="2">',
+        '    <cv id="MS" fullName="Proteomics Standards Initiative Mass Spectrometry Ontology" URI="https://raw.githubusercontent.com/HUPO-PSI/psi-ms-CV/master/psi-ms.obo"/>',
+        '    <cv id="UO" fullName="Unit Ontology" URI="http://obo.cvs.sourceforge.net/obo/obo/ontology/phenotype/unit.obo"/>',
+        "  </cvList>",
+        '  <instrumentConfigurationList count="1">',
+        '    <instrumentConfiguration id="IC1">',
+        f'      <cvParam cvRef="MS" accession="MS:1000031" name="{run.instrument_model}"/>',
+        '      <componentList count="1">',
+        '        <analyzer order="1">',
+        f'          <cvParam cvRef="MS" accession="{analyzer_acc}" name="{analyzer_name}"/>',
+        "        </analyzer>",
+        "      </componentList>",
+        "    </instrumentConfiguration>",
+        "  </instrumentConfigurationList>",
+        f'  <run id="{run.run_id}" defaultInstrumentConfigurationRef="IC1"{ts_attr}>',
+        f'    <spectrumList count="{total_specs}">',
+    ]
+
+    spec_idx = 0
+    for s in range(run.n_scans):
+        mz_s, int_s = run.scan_slice(s)
+        mz_b64 = _encode_array(np.asarray(mz_s, dtype="<f8"))
+        int_b64 = _encode_array(np.asarray(int_s, dtype="<f4"))
+        rt_s = float(run.scan_rts_sec[s])
+        lines.extend(
+            [
+                f'      <spectrum index="{spec_idx}" id="scan={spec_idx + 1}" defaultArrayLength="{mz_s.size}">',
+                '        <cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="1"/>',
+                '        <cvParam cvRef="MS" accession="MS:1000127" name="centroid spectrum"/>',
+                f'        <cvParam cvRef="MS" accession="{pol_acc}" name="{pol_name}"/>',
+                '        <scanList count="1">',
+                "          <scan>",
+                f'            <cvParam cvRef="MS" accession="MS:1000016" name="scan start time" value="{rt_s:.6f}" unitCvRef="UO" unitAccession="UO:0000010" unitName="second"/>',
+                "          </scan>",
+                "        </scanList>",
+                '        <binaryDataArrayList count="2">',
+                f'          <binaryDataArray encodedLength="{len(mz_b64)}">',
+                '            <cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/>',
+                f'            <cvParam cvRef="MS" accession="{comp_acc}" name="{comp_name}"/>',
+                '            <cvParam cvRef="MS" accession="MS:1000514" name="m/z array" unitCvRef="MS" unitAccession="MS:1000040" unitName="m/z"/>',
+                f"            <binary>{mz_b64}</binary>",
+                "          </binaryDataArray>",
+                f'          <binaryDataArray encodedLength="{len(int_b64)}">',
+                '            <cvParam cvRef="MS" accession="MS:1000521" name="32-bit float"/>',
+                f'            <cvParam cvRef="MS" accession="{comp_acc}" name="{comp_name}"/>',
+                '            <cvParam cvRef="MS" accession="MS:1000515" name="intensity array" unitCvRef="MS" unitAccession="MS:1000131" unitName="number of detector counts"/>',
+                f"            <binary>{int_b64}</binary>",
+                "          </binaryDataArray>",
+                "        </binaryDataArrayList>",
+                "      </spectrum>",
+            ]
+        )
+        spec_idx += 1
+
+    for ms2 in run.ms2_spectra:
+        mz_b64 = _encode_array(np.asarray(ms2.mz, dtype="<f8"))
+        int_b64 = _encode_array(np.asarray(ms2.intensity, dtype="<f4"))
+        ce_line = (
+            f'              <cvParam cvRef="MS" accession="MS:1000045" name="collision energy" value="{ms2.collision_energy:.2f}"/>'
+            if ms2.collision_energy is not None
+            else ""
+        )
+        lines.extend(
+            [
+                f'      <spectrum index="{spec_idx}" id="scan={spec_idx + 1}" defaultArrayLength="{ms2.mz.size}">',
+                '        <cvParam cvRef="MS" accession="MS:1000511" name="ms level" value="2"/>',
+                '        <cvParam cvRef="MS" accession="MS:1000127" name="centroid spectrum"/>',
+                f'        <cvParam cvRef="MS" accession="{pol_acc}" name="{pol_name}"/>',
+                '        <scanList count="1">',
+                "          <scan>",
+                f'            <cvParam cvRef="MS" accession="MS:1000016" name="scan start time" value="{ms2.rt_sec:.6f}" unitCvRef="UO" unitAccession="UO:0000010" unitName="second"/>',
+                "          </scan>",
+                "        </scanList>",
+                '        <precursorList count="1">',
+                "          <precursor>",
+                '            <selectedIonList count="1">',
+                "              <selectedIon>",
+                f'                <cvParam cvRef="MS" accession="MS:1000744" name="selected ion m/z" value="{ms2.precursor_mz:.6f}"/>',
+                "              </selectedIon>",
+                "            </selectedIonList>",
+                "            <activation>",
+                *( [ce_line] if ce_line else [] ),
+                "            </activation>",
+                "          </precursor>",
+                "        </precursorList>",
+                '        <binaryDataArrayList count="2">',
+                f'          <binaryDataArray encodedLength="{len(mz_b64)}">',
+                '            <cvParam cvRef="MS" accession="MS:1000523" name="64-bit float"/>',
+                f'            <cvParam cvRef="MS" accession="{comp_acc}" name="{comp_name}"/>',
+                '            <cvParam cvRef="MS" accession="MS:1000514" name="m/z array" unitCvRef="MS" unitAccession="MS:1000040" unitName="m/z"/>',
+                f"            <binary>{mz_b64}</binary>",
+                "          </binaryDataArray>",
+                f'          <binaryDataArray encodedLength="{len(int_b64)}">',
+                '            <cvParam cvRef="MS" accession="MS:1000521" name="32-bit float"/>',
+                f'            <cvParam cvRef="MS" accession="{comp_acc}" name="{comp_name}"/>',
+                '            <cvParam cvRef="MS" accession="MS:1000515" name="intensity array" unitCvRef="MS" unitAccession="MS:1000131" unitName="number of detector counts"/>',
+                f"            <binary>{int_b64}</binary>",
+                "          </binaryDataArray>",
+                "        </binaryDataArrayList>",
+                "      </spectrum>",
+            ]
+        )
+        spec_idx += 1
+
+    lines.extend(["    </spectrumList>", "  </run>", "</mzML>"])
+    out.write_text("\n".join(lines), encoding="utf-8")
+    return out
