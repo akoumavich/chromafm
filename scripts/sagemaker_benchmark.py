@@ -259,6 +259,8 @@ def _maybe_run_asari(
     sample_roles: list[InjectionRole],
     dilution_factors: list[float | None] | None = None,
     synthetic_cohort: SyntheticCohort | None = None,
+    workers: int = 4,
+    timeout_sec: int = 180,
 ) -> dict[str, object]:
     """Run asari side-by-side if installed and score its output with identical metrics."""
     if shutil.which("asari") is None:
@@ -268,11 +270,31 @@ def _maybe_run_asari(
     if asari_out.exists():
         shutil.rmtree(asari_out)
     t0 = time.perf_counter()
+    cmd = [
+        "asari",
+        "process",
+        "-i",
+        str(input_dir),
+        "-o",
+        str(asari_out),
+        "--mode",
+        mode,
+        "-c",
+        str(max(1, workers)),
+    ]
+    print(f"$ {' '.join(cmd)}", flush=True)
     try:
-        _run_cmd(["asari", "process", "-i", str(input_dir), "-o", str(asari_out), "--mode", mode])
+        proc = subprocess.run(cmd, check=True, text=True, capture_output=True, timeout=timeout_sec)
         elapsed = round(time.perf_counter() - t0, 2)
+        if proc.stdout:
+            lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+            for ln in lines[-8:]:
+                print(f"  [asari] {ln}", flush=True)
+    except subprocess.TimeoutExpired:
+        return {"status": f"timeout (>{timeout_sec}s)"}
     except subprocess.CalledProcessError as exc:
-        return {"status": f"failed (exit {exc.returncode})"}
+        err_tail = (exc.stderr or exc.stdout or "").strip().splitlines()[-3:]
+        return {"status": f"failed (exit {exc.returncode})", "error": " | ".join(err_tail)}
 
     table = _find_asari_feature_table(asari_out)
     res: dict[str, object] = {"status": "ok", "wall_sec": elapsed}
@@ -367,6 +389,7 @@ def cmd_synthetic(args: argparse.Namespace) -> None:
             sample_roles=ext.result.sample_roles,
             dilution_factors=[r.dilution_factor for r in cohort.runs],
             synthetic_cohort=cohort,
+            workers=args.workers,
         )
 
     report_path = out_dir / "benchmark_report.json"
@@ -398,6 +421,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         study_id=study_id,
         min_dqs=args.min_dqs,
         max_workers=args.workers,
+        force_role=InjectionRole.POOLED_QC if args.all_qc else None,
     )
     summary_data = json.loads(paths["summary"].read_text(encoding="utf-8"))
     if args.compare_asari:
@@ -412,6 +436,7 @@ def cmd_run(args: argparse.Namespace) -> None:
             sample_ids=ext.result.sample_ids,
             sample_roles=ext.result.sample_roles,
             dilution_factors=dil_factors,
+            workers=args.workers,
         )
         paths["summary"].write_text(json.dumps(summary_data, indent=2), encoding="utf-8")
 
@@ -473,6 +498,7 @@ def main() -> None:
     p_run.add_argument("--polarity", choices=["auto", "positive", "negative"], default="auto")
     p_run.add_argument("--min-dqs", type=float, default=0.20)
     p_run.add_argument("--workers", type=int, default=4)
+    p_run.add_argument("--all-qc", action="store_true", help="Treat all runs as technical QC replicates (e.g. MT02).")
     p_run.add_argument("--compare-asari", action="store_true")
     p_run.add_argument("--upload-s3", action="store_true")
     p_run.set_defaults(func=cmd_run)

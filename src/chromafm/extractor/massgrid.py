@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -234,12 +235,24 @@ def build_mass_grid(
     min_scans: int = 3,
     n_sigma_within: float = 3.5,
     n_sigma_cohort: float = 4.5,
+    max_workers: int = 4,
 ) -> list[MassGridRow]:
     """Perform m/z-first cohort alignment across all runs to create the MassGrid."""
-    per_run_tracks = [
-        extract_run_mass_tracks(run, metrology, min_scans=min_scans, n_sigma_within=n_sigma_within)
-        for run in runs
-    ]
+    if len(runs) > 1 and max_workers > 1:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(runs))) as pool:
+            per_run_tracks = list(
+                pool.map(
+                    lambda r: extract_run_mass_tracks(
+                        r, metrology, min_scans=min_scans, n_sigma_within=n_sigma_within
+                    ),
+                    runs,
+                )
+            )
+    else:
+        per_run_tracks = [
+            extract_run_mass_tracks(run, metrology, min_scans=min_scans, n_sigma_within=n_sigma_within)
+            for run in runs
+        ]
 
     pooled_mz: list[float] = []
     pooled_run: list[int] = []
@@ -602,15 +615,14 @@ def build_aligned_rt_grid(
     return np.linspace(t0, t1, n_pts, dtype=np.float64)
 
 
-def materialize_cohort_tensor(
+def materialize_cohort_tensor_fast(
     row: MassGridRow,
-    runs: list[MS1Run],
-    warps: list[RTWarp],
+    warped_scan_rts: list[np.ndarray],
     aligned_rt_sec: np.ndarray,
     metrology: StudyMetrology,
 ) -> CohortEICTensor:
-    """Warp one MassGridRow across all N runs onto the aligned RT grid without bridging scan gaps."""
-    n_runs = len(runs)
+    """Warp one MassGridRow onto the aligned RT grid using pre-warped per-run scan RTs."""
+    n_runs = len(warped_scan_rts)
     n_t = aligned_rt_sec.size
     intensities = np.zeros((n_runs, n_t), dtype=np.float32)
     mz_residuals_ppm = np.full((n_runs, n_t), np.nan, dtype=np.float32)
@@ -620,13 +632,10 @@ def materialize_cohort_tensor(
     eps_rt = 0.5 * dt_scan
 
     for r_idx, tr in row.run_tracks.items():
-        run = runs[r_idx]
-        raw_rts = run.scan_rts_sec[tr.scan_indices]
-        w_rts = np.asarray(warps[r_idx].raw_to_aligned(raw_rts), dtype=np.float64)
+        w_rts = warped_scan_rts[r_idx][tr.scan_indices]
         vals = tr.intensities.astype(np.float64)
         mzs = tr.mzs
 
-        # Split into contiguous scan segments so gaps stay strictly zero (no linear bridging).
         if w_rts.size == 1:
             idx = int(np.searchsorted(aligned_rt_sec, w_rts[0]))
             if 0 <= idx < n_t and abs(aligned_rt_sec[idx] - w_rts[0]) <= max_gap_sec:
@@ -645,7 +654,6 @@ def materialize_cohort_tensor(
             seg_v = vals[s_st:s_en]
             seg_m = mzs[s_st:s_en]
 
-            # Pad segment edges with zero at +-eps_rt for clean boundary interpolation.
             lo = int(np.searchsorted(aligned_rt_sec, seg_t[0] - eps_rt, side="left"))
             hi = int(np.searchsorted(aligned_rt_sec, seg_t[-1] + eps_rt, side="right"))
             if hi <= lo:
@@ -681,6 +689,21 @@ def materialize_cohort_tensor(
     )
 
 
+def materialize_cohort_tensor(
+    row: MassGridRow,
+    runs: list[MS1Run],
+    warps: list[RTWarp],
+    aligned_rt_sec: np.ndarray,
+    metrology: StudyMetrology,
+) -> CohortEICTensor:
+    """Warp one MassGridRow across all N runs onto the aligned RT grid without bridging scan gaps."""
+    warped_scan_rts = [
+        np.asarray(warp.raw_to_aligned(run.scan_rts_sec), dtype=np.float64)
+        for run, warp in zip(runs, warps, strict=True)
+    ]
+    return materialize_cohort_tensor_fast(row, warped_scan_rts, aligned_rt_sec, metrology)
+
+
 def iter_cohort_tensors(
     runs: list[MS1Run],
     grid: list[MassGridRow],
@@ -689,5 +712,9 @@ def iter_cohort_tensors(
 ) -> Iterator[CohortEICTensor]:
     """Stream aligned 2D CohortEICTensor objects track-by-track to bound RAM usage."""
     aligned_rt = build_aligned_rt_grid(runs, warps, metrology)
+    warped_scan_rts = [
+        np.asarray(warp.raw_to_aligned(run.scan_rts_sec), dtype=np.float64)
+        for run, warp in zip(runs, warps, strict=True)
+    ]
     for row in grid:
-        yield materialize_cohort_tensor(row, runs, warps, aligned_rt, metrology)
+        yield materialize_cohort_tensor_fast(row, warped_scan_rts, aligned_rt, metrology)

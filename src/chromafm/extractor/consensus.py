@@ -2,8 +2,8 @@
 
 Implements:
   - Non-parametric cohort EIC island segmentation (no Gaussian peak assumptions).
-  - Rank-1 bounded micro-shift consensus integration against shared non-parametric profile h(t).
-  - Local Unimodal Shift-Invariant MCR-ALS / NMF deconvolution for co-eluting/overlapping peaks.
+  - BLAS-vectorized rank-1 bounded micro-shift consensus integration against shared h(t).
+  - Vectorized Local Unimodal Shift-Invariant MCR-ALS / NMF deconvolution (closed-form K=2 NNLS).
   - Analytical Data Quality Score (DQS), USP asymmetry factor, and 32-pt EIC patches for Phase 2.
 """
 
@@ -61,7 +61,6 @@ def _pava_nondecreasing(y: np.ndarray) -> np.ndarray:
     n = y.size
     if n <= 1:
         return y.copy()
-    # Store blocks as (sum_val, count)
     sums: list[float] = []
     counts: list[int] = []
     for val in y:
@@ -102,10 +101,7 @@ def project_unimodal_nonnegative(y: np.ndarray, apex_idx: int | None = None) -> 
 
 
 def compute_asymmetry_factor(rt: np.ndarray, profile: np.ndarray, height_frac: float = 0.10) -> float:
-    """Compute USP chromatographic asymmetry factor A_s = b / a at 10% peak height.
-
-    A_s > 1 indicates tailing (e.g. HILIC), A_s < 1 fronting, A_s == 1 symmetric.
-    """
+    """Compute USP chromatographic asymmetry factor A_s = b / a at 10% peak height."""
     if profile.size < 3:
         return 1.0
     pmax = float(np.max(profile))
@@ -146,7 +142,7 @@ def _shift_1d(y: np.ndarray, shift_pts: float) -> np.ndarray:
 
 def _subtract_window_baseline(X_win: np.ndarray) -> np.ndarray:
     """Subtract a conservative per-sample linear edge baseline inside an extracted EIC window."""
-    n, length = X_win.shape
+    _, length = X_win.shape
     if length < 3:
         return np.maximum(X_win, 0.0)
     k_edge = min(2, length // 4) or 1
@@ -158,7 +154,7 @@ def _subtract_window_baseline(X_win: np.ndarray) -> np.ndarray:
 
 
 def _despike_isolated_singles(X: np.ndarray, threshold: float) -> np.ndarray:
-    """Zero out isolated 1-scan electronic spikes (neighbors both <= threshold) without clipping peaks."""
+    """Zero out isolated 1-scan electronic spikes without distorting real peaks."""
     if X.shape[1] < 3:
         return X.copy()
     out = X.copy()
@@ -175,17 +171,13 @@ def _compute_dqs(
     mz_stability: float,
     n_active_scans: int,
 ) -> float:
-    """Compute bounded Data Quality Score in [0, 1] combining shape coherence, SNR, m/z stability, coverage."""
+    """Compute bounded Data Quality Score in [0, 1]."""
     coherence = float(np.median(cos_sims)) if cos_sims.size > 0 else 0.0
     coherence = float(np.clip(coherence, 0.0, 1.0))
-
-    # Map SNR smoothly via logistic curve on log10(SNR): SNR=3 -> ~0.35, SNR=10 -> ~0.73, SNR=50 -> ~0.95
     log_snr = np.log10(max(snr, 1e-3))
     snr_score = float(1.0 / (1.0 + np.exp(-2.2 * (log_snr - 0.6))))
-
     scan_score = float(np.clip((n_active_scans - 2.0) / 6.0, 0.0, 1.0))
     mz_score = float(np.clip(mz_stability, 0.0, 1.0))
-
     dqs = 0.40 * coherence + 0.25 * snr_score + 0.20 * mz_score + 0.15 * scan_score
     return float(np.clip(dqs, 0.0, 1.0))
 
@@ -219,7 +211,6 @@ def _find_profile_bounds(profile: np.ndarray, frac_threshold: float = 0.015) -> 
     left = apex
     while left > 0 and profile[left - 1] > thr:
         left -= 1
-    # Include one boundary anchor point where signal reaches baseline
     left = max(0, left - 1) if left > 0 and profile[left] > 0.5 * thr else left
 
     right = apex
@@ -248,46 +239,101 @@ def _extract_eic_patches(
     for i in range(n_samples):
         shifted_grid = base_grid + float(micro_shifts_sec[i])
         y = np.interp(shifted_grid, rt_full, X_full[i], left=0.0, right=0.0)
-        # Subtract endpoint linear baseline for clean shape tokenization.
         b = np.linspace(y[0], y[-1], n_patch_pts)
         patches[i] = np.maximum(y - b, 0.0).astype(np.float32)
     return patches
 
 
-def _optimize_micro_shift(
-    y: np.ndarray,
+def _optimize_micro_shifts_batch(
+    X_act: np.ndarray,
     h_unit: np.ndarray,
     max_shift_pts: float,
     step: float = 0.5,
-) -> tuple[float, float]:
-    """Find bounded shift delta in [-max_shift_pts, +max_shift_pts] maximizing cosine(y(t+delta), h(t))."""
-    y_norm = float(np.linalg.norm(y))
-    if y_norm <= 1e-12:
-        return 0.0, 0.0
+) -> tuple[np.ndarray, np.ndarray]:
+    """BLAS-vectorized micro-shift search for all active samples simultaneously.
 
-    base_cos = float(np.dot(y, h_unit) / y_norm)
-    if max_shift_pts < step:
-        return 0.0, base_cos
+    Uses <y(t + s), h(t)> == <y(t), h(t - s)> so shifted h bank is built once and scored via
+    a single (N_act, L) @ (L, S) matrix multiplication.
+    """
+    n_act, win_len = X_act.shape
+    x_norms = np.linalg.norm(X_act, axis=1)
+    safe_norms = np.maximum(x_norms, 1e-12)
 
     n_steps = int(np.floor(max_shift_pts / step))
-    shifts = np.linspace(-n_steps * step, n_steps * step, 2 * n_steps + 1)
-    grid = np.arange(y.size, dtype=np.float64)
+    if n_steps <= 0:
+        base_cos = (X_act @ h_unit) / safe_norms
+        return np.zeros(n_act, dtype=np.float64), np.where(x_norms > 1e-12, base_cos, 0.0)
 
-    best_shift = 0.0
-    best_cos = base_cos
-    for s in shifts:
-        if abs(s) < 1e-9:
-            continue
-        # Sample y at grid + s so if sample peak is delayed by +s, y(t + s) aligns with h(t).
-        y_aligned = np.interp(grid + s, grid, y, left=0.0, right=0.0)
-        yn = float(np.linalg.norm(y_aligned))
-        if yn <= 1e-12:
-            continue
-        c = float(np.dot(y_aligned, h_unit) / yn)
-        if c > best_cos + 0.003:
-            best_cos = c
-            best_shift = float(s)
-    return best_shift, best_cos
+    shifts = np.linspace(-n_steps * step, n_steps * step, 2 * n_steps + 1, dtype=np.float64)
+    zero_idx = n_steps
+    grid = np.arange(win_len, dtype=np.float64)
+
+    # Precompute shifted unit basis H_bank: shape (S, L) where row s is h(t - shift[s]) normalized.
+    H_bank = np.empty((shifts.size, win_len), dtype=np.float64)
+    for idx_s, s in enumerate(shifts):
+        hs = np.interp(grid - s, grid, h_unit, left=0.0, right=0.0)
+        hn = float(np.linalg.norm(hs))
+        H_bank[idx_s] = hs / hn if hn > 1e-12 else 0.0
+
+    # Single BLAS matmul: (N_act, L) @ (L, S) -> (N_act, S)
+    cos_mat = (X_act @ H_bank.T) / safe_norms[:, None]
+    base_cos = cos_mat[:, zero_idx]
+    best_idx = np.argmax(cos_mat, axis=1)
+    best_cos = cos_mat[np.arange(n_act), best_idx]
+
+    # Only move away from 0 if improvement exceeds 0.004 (prevents noise-driven jitter).
+    improve = (best_cos > base_cos + 0.004) & (x_norms > 1e-12)
+    chosen_shifts = np.where(improve, shifts[best_idx], 0.0)
+    chosen_cos = np.where(improve, best_cos, np.where(x_norms > 1e-12, base_cos, 0.0))
+    return chosen_shifts, chosen_cos
+
+
+def _nnls_k2_vectorized(
+    Y: np.ndarray,
+    H0_bank: np.ndarray,
+    H1_bank: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Exact closed-form vectorized 2-component NNLS over (N samples) x (S shifts).
+
+    Args:
+        Y: shape (N, L)
+        H0_bank: shape (S, L)
+        H1_bank: shape (S, L)
+    Returns:
+        (W0, W1, obj_reduction) each of shape (N, S), where larger obj_reduction == smaller L2 residual.
+    """
+    # Gram entries for each shift s: shape (1, S)
+    g00 = np.maximum(np.sum(H0_bank * H0_bank, axis=1), 1e-15)[None, :]
+    g11 = np.maximum(np.sum(H1_bank * H1_bank, axis=1), 1e-15)[None, :]
+    g01 = np.sum(H0_bank * H1_bank, axis=1)[None, :]
+    det = g00 * g11 - g01 * g01
+
+    # Two BLAS matmuls for all N x S pairs simultaneously: shape (N, S)
+    b0 = Y @ H0_bank.T
+    b1 = Y @ H1_bank.T
+
+    # Interior unconstrained optimum
+    safe_det = np.where(det > 1e-15, det, 1.0)
+    w0_int = (g11 * b0 - g01 * b1) / safe_det
+    w1_int = (g00 * b1 - g01 * b0) / safe_det
+    valid_int = (det > 1e-15) & (w0_int >= 0.0) & (w1_int >= 0.0)
+    red_int = np.where(valid_int, w0_int * b0 + w1_int * b1, -1.0)
+
+    # Boundary 1: w1 = 0
+    w0_b1 = np.maximum(b0 / g00, 0.0)
+    red_b1 = w0_b1 * b0
+
+    # Boundary 2: w0 = 0
+    w1_b2 = np.maximum(b1 / g11, 0.0)
+    red_b2 = w1_b2 * b1
+
+    use_b1 = (~valid_int) & (red_b1 >= red_b2)
+    use_b2 = (~valid_int) & (~use_b1)
+
+    W0 = np.where(valid_int, w0_int, np.where(use_b1, w0_b1, 0.0))
+    W1 = np.where(valid_int, w1_int, np.where(use_b2, w1_b2, 0.0))
+    red = np.where(valid_int, red_int, np.where(use_b1, red_b1, red_b2))
+    return W0, W1, red
 
 
 def _integrate_isolated_peak(
@@ -303,7 +349,7 @@ def _integrate_isolated_peak(
     track_id: int,
     feature_id: str,
 ) -> ConsensusFeature | None:
-    """Rank-1 bounded micro-shift consensus integration for an isolated (arbitrary-shape) peak."""
+    """BLAS-vectorized Rank-1 bounded micro-shift consensus integration for an isolated peak."""
     rt_win = rt_full[w_start:w_end]
     dt = float(rt_win[1] - rt_win[0]) if rt_win.size > 1 else 1.0
     X_win = _subtract_window_baseline(X_full[:, w_start:w_end].astype(np.float64))
@@ -316,46 +362,42 @@ def _integrate_isolated_peak(
     if active_rows.size == 0:
         return None
 
+    X_act = X_win[active_rows]
+    w_act = row_max[active_rows]
     max_shift_pts = float(0.5 * metrology.median_fwhm_sec / max(dt, 1e-6))
     shifts_pts = np.zeros(n_samples, dtype=np.float64)
 
-    # Initialize consensus profile as weighted mean of active traces.
-    h = np.mean(X_win[active_rows], axis=0)
-    h = project_unimodal_nonnegative(h)
+    h = project_unimodal_nonnegative(np.mean(X_act, axis=0))
     h_norm = float(np.linalg.norm(h))
     if h_norm <= 1e-12:
         return None
     h_unit = h / h_norm
 
-    # Alternating micro-shift alignment + non-parametric unimodal consensus profile estimation.
     grid = np.arange(win_len, dtype=np.float64)
     active_cos = np.zeros(active_rows.size, dtype=np.float64)
     for _ in range(3):
+        act_shifts, active_cos = _optimize_micro_shifts_batch(X_act, h_unit, max_shift_pts=max_shift_pts)
+        shifts_pts[active_rows] = act_shifts
+
         aligned_sum = np.zeros(win_len, dtype=np.float64)
-        weight_sum = 0.0
-        for idx_pos, i in enumerate(active_rows):
-            s_pts, cos_val = _optimize_micro_shift(X_win[i], h_unit, max_shift_pts=max_shift_pts)
-            shifts_pts[i] = s_pts
-            active_cos[idx_pos] = cos_val
-            y_al = np.interp(grid + s_pts, grid, X_win[i], left=0.0, right=0.0)
-            w = float(row_max[i])
-            aligned_sum += w * y_al
-            weight_sum += w
-        if weight_sum <= 1e-12:
+        for pos_i in range(active_rows.size):
+            s_p = float(act_shifts[pos_i])
+            y_al = X_act[pos_i] if abs(s_p) < 1e-6 else np.interp(grid + s_p, grid, X_act[pos_i], left=0.0, right=0.0)
+            aligned_sum += float(w_act[pos_i]) * y_al
+        w_tot = float(np.sum(w_act))
+        if w_tot <= 1e-12:
             break
-        h = project_unimodal_nonnegative(aligned_sum / weight_sum)
+        h = project_unimodal_nonnegative(aligned_sum / w_tot)
         h_norm = float(np.linalg.norm(h))
         if h_norm <= 1e-12:
             return None
         h_unit = h / h_norm
 
-    # Center shifts so median shift across active samples is ~0 (avoids drifting consensus RT).
     med_shift = float(np.median(shifts_pts[active_rows]))
     if abs(med_shift) >= 0.25:
         shifts_pts[active_rows] -= med_shift
         h = project_unimodal_nonnegative(_shift_1d(h, med_shift))
 
-    # Determine tight consensus integration boundaries on h(t).
     b_start, b_end = _find_profile_bounds(h, frac_threshold=0.015)
     h_sub = h[b_start : b_end + 1].copy()
     rt_sub = rt_win[b_start : b_end + 1]
@@ -366,16 +408,16 @@ def _integrate_isolated_peak(
 
     rt_start = float(rt_sub[0])
     rt_end = float(rt_sub[-1])
-    apex_local = int(np.argmax(h_sub))
-    apex_rt = float(rt_sub[apex_local])
+    apex_rt = float(rt_sub[int(np.argmax(h_sub))])
 
-    # Consensus integration across ALL samples using identical shifted window [rt_start + delta_i, rt_end + delta_i].
     shifts_sec = shifts_pts * dt
     sample_areas = np.zeros(n_samples, dtype=np.float64)
     sample_heights = np.zeros(n_samples, dtype=np.float64)
     for i in range(n_samples):
-        shifted_rt = rt_sub + shifts_sec[i]
-        y_raw = np.interp(shifted_rt, rt_full, X_full[i], left=0.0, right=0.0)
+        if abs(shifts_sec[i]) < 1e-6:
+            y_raw = X_full[i, w_start + b_start : w_start + b_end + 1].astype(np.float64)
+        else:
+            y_raw = np.interp(rt_sub + shifts_sec[i], rt_full, X_full[i], left=0.0, right=0.0)
         b_line = np.linspace(float(y_raw[0]), float(y_raw[-1]), rt_sub.size)
         y_corr = np.maximum(y_raw - b_line, 0.0)
         sample_areas[i] = float(np.trapezoid(y_corr, rt_sub))
@@ -422,12 +464,11 @@ def _detect_hidden_shoulder_svd(
     X_win_active: np.ndarray,
     fwhm_pts: float,
 ) -> tuple[bool, list[int]]:
-    """Detect a hidden co-eluting shoulder using shift-aligned SVD + pure-variable separation."""
+    """Detect a genuine hidden co-eluting shoulder using shift-aligned SVD + pure-variable check."""
     n_act, win_len = X_win_active.shape
-    if n_act < 3 or win_len < max(7, int(round(1.5 * fwhm_pts))):
+    if n_act < 4 or win_len < max(8, int(round(1.8 * fwhm_pts))):
         return False, []
 
-    # First align each active row by its optimal single micro-shift so RT jitter doesn't inflate rank!
     h_init = np.mean(X_win_active, axis=0)
     hn = float(np.linalg.norm(h_init))
     if hn <= 1e-12:
@@ -436,35 +477,32 @@ def _detect_hidden_shoulder_svd(
     max_shift = 0.5 * fwhm_pts
     grid = np.arange(win_len, dtype=np.float64)
 
+    act_shifts, _ = _optimize_micro_shifts_batch(X_win_active, h_unit, max_shift_pts=max_shift)
     X_al = np.empty_like(X_win_active)
     for i in range(n_act):
-        s_pts, _ = _optimize_micro_shift(X_win_active[i], h_unit, max_shift_pts=max_shift)
-        X_al[i] = np.interp(grid + s_pts, grid, X_win_active[i], left=0.0, right=0.0)
+        s_p = float(act_shifts[i])
+        X_al[i] = X_win_active[i] if abs(s_p) < 1e-6 else np.interp(grid + s_p, grid, X_win_active[i], left=0.0, right=0.0)
 
-    # Row-normalize active traces so high-intensity samples don't mask concentration ratio differences.
     row_norms = np.linalg.norm(X_al, axis=1, keepdims=True)
-    valid = (row_norms[:, 0] > 1e-12)
-    if int(np.sum(valid)) < 3:
+    valid = row_norms[:, 0] > 1e-12
+    if int(np.sum(valid)) < 4:
         return False, []
     X_norm = X_al[valid] / row_norms[valid]
 
-    _, svals, vh = np.linalg.svd(X_norm, full_matrices=False)
+    _, svals, _ = np.linalg.svd(X_norm, full_matrices=False)
     if svals.size < 2 or svals[0] <= 1e-12:
         return False, []
-    ratio = float(svals[1] / svals[0])
-    if ratio < 0.25:
+    if float(svals[1] / svals[0]) < 0.32:
         return False, []
 
-    # Pure-variable (SIMPLISMA-style) check: find two time points with most orthogonal sample vectors.
     col_norms = np.linalg.norm(X_norm, axis=0)
     col_max = float(np.max(col_norms))
     if col_max <= 1e-12:
         return False, []
-    cand = np.flatnonzero(col_norms >= 0.20 * col_max)
+    cand = np.flatnonzero(col_norms >= 0.25 * col_max)
     if cand.size < 2:
         return False, []
 
-    # First pure variable: apex of mean trace
     p1 = int(np.argmax(np.mean(X_al, axis=0)))
     v1 = X_norm[:, p1]
     v1_norm = float(np.linalg.norm(v1))
@@ -472,7 +510,7 @@ def _detect_hidden_shoulder_svd(
         return False, []
     v1_u = v1 / v1_norm
 
-    min_sep = max(3, int(round(0.55 * fwhm_pts)))
+    min_sep = max(3, int(round(0.60 * fwhm_pts)))
     best_p2 = -1
     best_score = 0.0
     for c in cand:
@@ -488,8 +526,7 @@ def _detect_hidden_shoulder_svd(
             best_score = score
             best_p2 = int(c)
 
-    # Require genuine orthogonal variance at a distinct elution time (not a subtle derivative ripple).
-    if best_p2 >= 0 and best_score >= 0.30:
+    if best_p2 >= 0 and best_score >= 0.35:
         return True, sorted([p1, best_p2])
     return False, []
 
@@ -508,7 +545,7 @@ def _deconvolve_mcr_als(
     track_id: int,
     feature_id_prefix: str,
 ) -> list[ConsensusFeature]:
-    """Local Unimodal Shift-Invariant MCR-ALS deconvolution for overlapping / co-eluting peaks."""
+    """Fast Vectorized Local Unimodal Shift-Invariant MCR-ALS deconvolution."""
     rt_win = rt_full[w_start:w_end]
     dt = float(rt_win[1] - rt_win[0]) if rt_win.size > 1 else 1.0
     X_win = _subtract_window_baseline(X_full[:, w_start:w_end].astype(np.float64))
@@ -529,14 +566,10 @@ def _deconvolve_mcr_als(
     y_mean = np.mean(X_win[active_rows], axis=0)
     H = np.zeros((K, win_len), dtype=np.float64)
 
-    # Non-parametric initialization: partition at deepest valleys between consecutive apices.
     valleys = [0]
     for k in range(K - 1):
         a1, a2 = apices[k], apices[k + 1]
-        if a2 > a1 + 1:
-            v = a1 + int(np.argmin(y_mean[a1 : a2 + 1]))
-        else:
-            v = a1
+        v = a1 + int(np.argmin(y_mean[a1 : a2 + 1])) if a2 > a1 + 1 else a1
         valleys.append(v)
     valleys.append(win_len)
 
@@ -544,12 +577,10 @@ def _deconvolve_mcr_als(
     for k in range(K):
         v_l, v_r = valleys[k], valleys[k + 1]
         prof = np.zeros(win_len, dtype=np.float64)
-        # Allow smooth overlap across the valley so MCR-ALS can resolve shared tails cleanly.
         pad_ov = max(1, int(round(0.35 * fwhm_pts)))
         lo = max(0, v_l - pad_ov)
         hi = min(win_len, v_r + pad_ov)
         prof[lo:hi] = y_mean[lo:hi]
-        # Taper outside own valley to avoid initial duplicate collapse.
         if k > 0 and v_l > lo:
             prof[lo:v_l] *= np.linspace(0.1, 0.7, v_l - lo)
         if k < K - 1 and hi > v_r:
@@ -559,68 +590,71 @@ def _deconvolve_mcr_als(
         if area > 1e-12:
             H[k] = prof / area
         else:
-            # Minimal non-zero triangular seed around apex (never Gaussian!).
             prof = np.maximum(0.0, 1.0 - np.abs(np.arange(win_len) - apices[k]) / max(fwhm_pts, 2.0))
             H[k] = prof / max(float(np.trapezoid(prof, rt_win)), 1e-12)
 
     W = np.zeros((n_samples, K), dtype=np.float64)
     shifts_pts = np.zeros((n_samples, K), dtype=np.float64)
     max_shift_pts = min(float(0.45 * fwhm_pts), max(1.0, 0.25 * win_len))
-    coarse_shifts = np.arange(
-        -int(np.floor(max_shift_pts)),
-        int(np.floor(max_shift_pts)) + 1,
-        1.0,
-        dtype=np.float64,
-    )
-    if coarse_shifts.size == 0:
-        coarse_shifts = np.array([0.0])
+    n_coarse = int(np.floor(max_shift_pts))
+    coarse_shifts = np.linspace(-n_coarse, n_coarse, 2 * n_coarse + 1, dtype=np.float64) if n_coarse >= 1 else np.array([0.0])
+    zero_s_idx = int(np.argmin(np.abs(coarse_shifts)))
 
     grid = np.arange(win_len, dtype=np.float64)
+    y_sq_norms = np.sum(X_win * X_win, axis=1)
+    active_thr = max(2.0 * local_noise, 1.0)
     prev_loss = np.inf
 
-    for _it in range(10):
-        # Step 1: W-step + bounded micro-shift optimization per sample.
-        total_loss = 0.0
-        for i in range(n_samples):
-            y_i = X_win[i]
-            if float(np.max(y_i)) < max(2.0 * local_noise, 1.0):
-                shifts_pts[i, :] = 0.0
-                w_i, res = nnls(H.T, y_i)
-                W[i] = w_i
-                continue
+    for _it in range(7):
+        # Precompute shifted basis bank ONCE per iteration: shape (S, K, L).
+        n_s = coarse_shifts.size
+        H_banks = np.empty((n_s, K, win_len), dtype=np.float64)
+        for s_i, s_val in enumerate(coarse_shifts):
+            if abs(s_val) < 1e-9:
+                H_banks[s_i] = H
+            else:
+                for k in range(K):
+                    H_banks[s_i, k] = np.interp(grid - s_val, grid, H[k], left=0.0, right=0.0)
 
-            best_s = 0.0
-            best_w, best_res = nnls(H.T, y_i)
-            for s in coarse_shifts:
-                if abs(s) < 1e-9:
+        # Step 1: W-step + bounded shift selection.
+        if K == 2:
+            # Ultra-fast closed-form vectorized 2-component NNLS over ALL N samples x S shifts!
+            W0_all, W1_all, red_all = _nnls_k2_vectorized(X_win, H_banks[:, 0, :], H_banks[:, 1, :])
+            base_red = red_all[:, zero_s_idx]
+            best_s_idx = np.argmax(red_all, axis=1)
+            best_red = red_all[np.arange(n_samples), best_s_idx]
+            # Only shift when residual drops by >= 1% and sample has signal above noise.
+            use_shift = (row_max >= active_thr) & (best_red > base_red + 0.01 * np.maximum(y_sq_norms - base_red, 0.0))
+            chosen_idx = np.where(use_shift, best_s_idx, zero_s_idx)
+            chosen_s = coarse_shifts[chosen_idx]
+            shifts_pts[:, 0] = chosen_s
+            shifts_pts[:, 1] = chosen_s
+            row_arange = np.arange(n_samples)
+            W[:, 0] = W0_all[row_arange, chosen_idx]
+            W[:, 1] = W1_all[row_arange, chosen_idx]
+            total_loss = float(np.sum(np.maximum(y_sq_norms - red_all[row_arange, chosen_idx], 0.0)))
+        else:
+            total_loss = 0.0
+            for i in range(n_samples):
+                y_i = X_win[i]
+                if row_max[i] < active_thr:
+                    shifts_pts[i, :] = 0.0
+                    W[i], res = nnls(H.T, y_i)
+                    total_loss += res * res
                     continue
-                H_s = np.vstack([_shift_1d(H[k], s) for k in range(K)])
-                w_try, res_try = nnls(H_s.T, y_i)
-                if res_try < best_res * 0.992:
-                    best_res = res_try
-                    best_w = w_try
-                    best_s = float(s)
-
-            # Fine per-component +-0.5 grid point micro-shift refinement around best_s.
-            cur_shifts = np.full(K, best_s, dtype=np.float64)
-            H_cur = np.vstack([_shift_1d(H[k], cur_shifts[k]) for k in range(K)])
-            for k in range(K):
-                for delta in (-0.5, 0.5):
-                    cand_s = float(np.clip(cur_shifts[k] + delta, -max_shift_pts, max_shift_pts))
-                    if abs(cand_s - cur_shifts[k]) < 1e-6:
+                best_s = 0.0
+                best_w, best_res = nnls(H.T, y_i)
+                for s_i, s_val in enumerate(coarse_shifts):
+                    if s_i == zero_s_idx:
                         continue
-                    H_try = H_cur.copy()
-                    H_try[k] = _shift_1d(H[k], cand_s)
-                    w_try, res_try = nnls(H_try.T, y_i)
-                    if res_try < best_res * 0.995:
+                    w_try, res_try = nnls(H_banks[s_i].T, y_i)
+                    if res_try < best_res * 0.992:
                         best_res = res_try
                         best_w = w_try
-                        cur_shifts[k] = cand_s
-                        H_cur = H_try
-
-            shifts_pts[i] = cur_shifts
-            W[i] = best_w
-            total_loss += best_res * best_res
+                        best_s = float(s_val)
+                shifts_pts[i, :] = best_s
+                W[i] = best_w
+                total_loss += best_res * best_res
 
         # Step 2: H-step (shift-aligned unimodal consensus profile update for each component).
         for k in range(K):
@@ -630,20 +664,20 @@ def _deconvolve_mcr_als(
                 w_ik = float(W[i, k])
                 if w_ik <= 1e-9:
                     continue
-                # Residual attributed to component k in sample i's frame.
+                s_ik = float(shifts_pts[i, k])
                 other = np.zeros(win_len, dtype=np.float64)
                 for j in range(K):
                     if j != k and W[i, j] > 0.0:
-                        other += W[i, j] * _shift_1d(H[j], shifts_pts[i, j])
+                        s_ij = float(shifts_pts[i, j])
+                        hj = H[j] if abs(s_ij) < 1e-6 else np.interp(grid - s_ij, grid, H[j], left=0.0, right=0.0)
+                        other += W[i, j] * hj
                 resid_k = np.maximum(X_win[i] - other, 0.0)
-                # Shift residual back to consensus frame.
-                resid_al = np.interp(grid + shifts_pts[i, k], grid, resid_k, left=0.0, right=0.0)
+                resid_al = resid_k if abs(s_ik) < 1e-6 else np.interp(grid + s_ik, grid, resid_k, left=0.0, right=0.0)
                 num += w_ik * resid_al
                 den += w_ik * w_ik
 
             if den > 1e-12:
                 h_new = num / den
-                # Keep apex anchored near component's own region so components don't swap identities.
                 apex_k = int(np.argmax(h_new))
                 h_new = project_unimodal_nonnegative(h_new, apex_idx=apex_k)
                 area_k = float(np.trapezoid(h_new, rt_win))
@@ -653,25 +687,28 @@ def _deconvolve_mcr_als(
 
         rel_change = abs(prev_loss - total_loss) / max(prev_loss, 1e-12)
         prev_loss = total_loss
-        if rel_change < 1e-3:
+        if rel_change < 2e-3:
             break
 
-    # Final exact W pass with converged normalized H (so integral(H[k]) == 1 => W[:, k] == exact area).
+    # Final reconstruction quality & exact W pass with converged normalized H.
     sample_recon_cos = np.zeros(active_rows.size, dtype=np.float64)
-    for idx_pos, i in enumerate(active_rows):
-        H_cur = np.vstack([_shift_1d(H[k], shifts_pts[i, k]) for k in range(K)])
-        W[i], _ = nnls(H_cur.T, X_win[i])
-        recon = W[i] @ H_cur
-        rn = float(np.linalg.norm(recon))
-        yn = float(np.linalg.norm(X_win[i]))
-        sample_recon_cos[idx_pos] = float(np.dot(recon, X_win[i]) / (rn * yn)) if (rn > 0 and yn > 0) else 0.0
-
+    active_set = set(active_rows.tolist())
     for i in range(n_samples):
-        if i not in active_rows:
-            H_cur = np.vstack([_shift_1d(H[k], shifts_pts[i, k]) for k in range(K)])
+        s_i = float(shifts_pts[i, 0])
+        H_cur = H if abs(s_i) < 1e-6 else np.vstack([_shift_1d(H[k], s_i) for k in range(K)])
+        if K == 2:
+            w0, w1, _ = _nnls_k2_vectorized(X_win[i : i + 1], H_cur[0:1], H_cur[1:2])
+            W[i, 0] = w0[0, 0]
+            W[i, 1] = w1[0, 0]
+        else:
             W[i], _ = nnls(H_cur.T, X_win[i])
+        if i in active_set:
+            recon = W[i] @ H_cur
+            rn = float(np.linalg.norm(recon))
+            yn = float(np.linalg.norm(X_win[i]))
+            pos_idx = int(np.searchsorted(active_rows, i))
+            sample_recon_cos[pos_idx] = float(np.dot(recon, X_win[i]) / (rn * yn)) if (rn > 0 and yn > 0) else 0.0
 
-    # Package each valid deconvolved component into a ConsensusFeature.
     features: list[ConsensusFeature] = []
     for k in range(K):
         h_k = H[k]
@@ -697,11 +734,10 @@ def _deconvolve_mcr_als(
         apex_rt = float(rt_sub[int(np.argmax(h_sub))])
         shifts_sec_k = shifts_pts[:, k] * dt
 
-        # Deconvolved 32-pt EIC patches for Phase 2 (component contribution + proportional residual).
         patches = np.zeros((n_samples, 32), dtype=np.float32)
         base_grid = np.linspace(rt_start, rt_end, 32, dtype=np.float64)
         for i in range(n_samples):
-            shifted_comp = W[i, k] * _shift_1d(h_k, shifts_pts[i, k])
+            shifted_comp = W[i, k] * _shift_1d(h_k, float(shifts_pts[i, k]))
             patches[i] = np.interp(base_grid + shifts_sec_k[i], rt_win, shifted_comp, left=0.0, right=0.0).astype(
                 np.float32
             )
@@ -742,6 +778,27 @@ def _deconvolve_mcr_als(
     return features
 
 
+def _prune_shallow_valley_peaks(y_smooth: np.ndarray, peaks: np.ndarray, max_valley_ratio: float = 0.88) -> np.ndarray:
+    """Merge adjacent peak candidates that lack a real chromatographic valley between them."""
+    if peaks.size <= 1:
+        return peaks
+    kept = [int(peaks[0])]
+    for p in peaks[1:]:
+        p_int = int(p)
+        prev = kept[-1]
+        if p_int <= prev + 1:
+            if y_smooth[p_int] > y_smooth[prev]:
+                kept[-1] = p_int
+            continue
+        valley = float(np.min(y_smooth[prev : p_int + 1]))
+        shorter = float(min(y_smooth[prev], y_smooth[p_int]))
+        if valley <= max_valley_ratio * shorter:
+            kept.append(p_int)
+        elif y_smooth[p_int] > y_smooth[prev]:
+            kept[-1] = p_int
+    return np.asarray(kept, dtype=int)
+
+
 def extract_features_from_tensor(
     tensor: CohortEICTensor,
     metrology: StudyMetrology,
@@ -767,13 +824,11 @@ def extract_features_from_tensor(
         active_sample_mask = np.ones(n_samples, dtype=bool)
 
     X_act = X[active_sample_mask]
-    # Suppress isolated 1-scan electronic spikes before cohort summary detection.
     X_despiked = _despike_isolated_singles(X_act, threshold=metrology.noise_floor_mad)
     c_max = np.max(X_despiked, axis=0)
     if float(np.max(c_max)) < max(4.5 * metrology.noise_floor_mad, 1.0):
         return []
 
-    # Non-parametric rolling lower-percentile baseline (skip expensive filter on sparse tracks).
     nz_frac = float(np.mean(c_max > 0.0))
     if nz_frac > 0.25:
         base_win = int(np.clip(round(10.0 * fwhm_pts), 15, min(n_t, 301)))
@@ -784,7 +839,6 @@ def extract_features_from_tensor(
     else:
         c_corr = c_max
 
-    # Local noise estimation on this mass track.
     nz = c_corr[c_corr > 0.0]
     if nz.size > 0.5 * n_t:
         q40 = float(np.percentile(nz, 40.0))
@@ -799,13 +853,11 @@ def extract_features_from_tensor(
     seed_thr = max(4.5 * local_noise, 1.0)
     above = c_corr >= entry_thr
 
-    # Bridge single-scan micro-dropouts inside a peak.
     if n_t >= 3:
         bridged = above.copy()
         bridged[1:-1] |= above[:-2] & above[2:]
         above = bridged
 
-    # Extract contiguous chromatographic islands.
     padded = np.concatenate(([False], above, [False]))
     starts = np.flatnonzero(~padded[:-1] & padded[1:])
     ends = np.flatnonzero(padded[:-1] & ~padded[1:])
@@ -822,7 +874,6 @@ def extract_features_from_tensor(
         seg_max = float(np.max(seg))
         if seg_max < seed_thr:
             continue
-        # Reject flat persistent solvent/column-bleed traces spanning > 50% of gradient.
         if (raw_en - raw_st) > 0.5 * n_t and float(np.percentile(seg, 20.0)) > 0.45 * seg_max:
             continue
 
@@ -832,7 +883,6 @@ def extract_features_from_tensor(
         if win_len < 4:
             continue
 
-        # Representative active trace inside this island for apex / shoulder discovery.
         X_win = _subtract_window_baseline(X[:, w_start:w_end])
         row_max = np.max(X_win, axis=1)
         act_rows = np.flatnonzero(active_sample_mask & (row_max >= max(3.5 * local_noise, 1.0)))
@@ -842,8 +892,7 @@ def extract_features_from_tensor(
             continue
 
         y_rep = np.mean(X_win[act_rows], axis=0)
-        # Savitzky-Golay smoothing (preserves peak asymmetry & shoulders, unlike Gaussian smoothing).
-        sg_win = int(np.clip(round(0.45 * fwhm_pts), 5, win_len))
+        sg_win = int(np.clip(round(0.50 * fwhm_pts), 5, win_len))
         if sg_win % 2 == 0:
             sg_win = sg_win - 1 if sg_win > 5 else min(win_len, sg_win + 1)
         if sg_win >= 5 and sg_win <= win_len:
@@ -855,13 +904,14 @@ def extract_features_from_tensor(
         if y_sm_max <= 0.0:
             continue
 
-        min_dist = max(3, int(round(0.65 * fwhm_pts)))
+        min_dist = max(3, int(round(0.75 * fwhm_pts)))
         peaks, _ = find_peaks(
             y_smooth,
             distance=min_dist,
-            prominence=max(0.08 * y_sm_max, 3.0 * local_noise),
-            height=max(0.10 * y_sm_max, 3.5 * local_noise),
+            prominence=max(0.14 * y_sm_max, 3.5 * local_noise),
+            height=max(0.12 * y_sm_max, 4.0 * local_noise),
         )
+        peaks = _prune_shallow_valley_peaks(y_smooth, peaks, max_valley_ratio=0.88)
         if peaks.size == 0:
             peaks = np.array([int(np.argmax(y_smooth))], dtype=int)
 
@@ -869,19 +919,16 @@ def extract_features_from_tensor(
         base_id = f"T{tensor.track_id:05d}_P{island_counter:02d}"
 
         if peaks.size >= 2:
-            # Cap at top 6 most prominent apices in any single crowded window.
             if peaks.size > 6:
                 top_p = np.argsort(y_smooth[peaks])[-6:]
                 peaks = np.sort(peaks[top_p])
-            # Guard MCR-ALS against extremely wide solvent-bleed islands (> 15 FWHM) by splitting at deep valleys.
             max_mcr_len = max(40, int(round(15.0 * fwhm_pts)))
             if win_len > max_mcr_len:
                 sub_bounds = [0]
                 for p_i in range(peaks.size - 1):
                     a1, a2 = int(peaks[p_i]), int(peaks[p_i + 1])
                     if a2 - sub_bounds[-1] > max_mcr_len // 2 and a2 > a1 + 1:
-                        v_idx = a1 + int(np.argmin(y_smooth[a1 : a2 + 1]))
-                        sub_bounds.append(v_idx)
+                        sub_bounds.append(a1 + int(np.argmin(y_smooth[a1 : a2 + 1])))
                 sub_bounds.append(win_len)
                 for sb_l, sb_r in zip(sub_bounds[:-1], sub_bounds[1:], strict=True):
                     if sb_r - sb_l < 4:
@@ -936,8 +983,12 @@ def extract_features_from_tensor(
                 )
                 features.extend(f for f in deconv if f.dqs_score >= min_dqs)
         else:
-            # Check for hidden co-eluting shoulder with differing cross-sample concentration ratios.
-            has_shoulder, shoulder_apices = _detect_hidden_shoulder_svd(X_win[act_rows], fwhm_pts=fwhm_pts)
+            # Only run SVD hidden-shoulder test on clean, sufficiently wide high-SNR islands.
+            has_shoulder = False
+            shoulder_apices: list[int] = []
+            if act_rows.size >= 4 and y_sm_max >= 10.0 * local_noise:
+                has_shoulder, shoulder_apices = _detect_hidden_shoulder_svd(X_win[act_rows], fwhm_pts=fwhm_pts)
+
             if has_shoulder and len(shoulder_apices) >= 2:
                 deconv = _deconvolve_mcr_als(
                     X_full=X,

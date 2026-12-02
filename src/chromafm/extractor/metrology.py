@@ -39,11 +39,21 @@ class StudyMetrology:
         return result
 
     def mz_tolerance_da(self, mz: np.ndarray | float, n_sigma: float = 4.0) -> np.ndarray | float:
-        """Return calibrated half-window tolerance in Daltons (n_sigma * sigma_mz with safety floor)."""
-        sigma = self.expected_mz_sigma_da(mz)
+        """Return calibrated half-window tolerance in Daltons covering low-intensity ion jitter.
+
+        Combines n_sigma * sigma_med with p95 empirical error and a 3.0 ppm HRMS floor so
+        ultra-precise bright Orbitrap peaks (0.5 ppm) do not shatter weak/tail centroids (3-5 ppm)
+        into fragmented duplicate mass tracks.
+        """
+        sigma = np.asarray(self.expected_mz_sigma_da(mz), dtype=np.float64)
         mz_arr = np.asarray(mz, dtype=np.float64)
-        # Enforce a minimal physical floor of 0.5 mDa (~1-2 ppm at m/z 300) for ultra-clean data.
-        tol = np.maximum(n_sigma * np.asarray(sigma, dtype=np.float64), np.maximum(0.0005, 1.5e-6 * mz_arr))
+        p95_da = (
+            (self.mass_error_ppm_p95 * 1e-6)
+            * mz_arr
+            * (np.maximum(mz_arr, 1.0) / 400.0) ** self.analyzer_scaling_exponent
+        )
+        floor_da = np.maximum(0.0008, 3.0e-6 * mz_arr)
+        tol = np.maximum(np.maximum(n_sigma * sigma, 1.8 * p95_da), floor_da)
         if np.ndim(mz) == 0:
             return float(tol)
         return tol

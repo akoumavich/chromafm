@@ -60,12 +60,12 @@ def _safe_pearson(a: np.ndarray, b: np.ndarray) -> float:
 def _profile_correlation(fa: ConsensusFeature, fb: ConsensusFeature) -> float:
     """Compute elution profile correlation between two co-eluting consensus features."""
     if fa.profile_rt_sec is None or fb.profile_rt_sec is None:
-        return 1.0  # fallback when profiles lack RT grids
+        return 1.0
     t0 = max(float(fa.profile_rt_sec[0]), float(fb.profile_rt_sec[0]))
     t1 = min(float(fa.profile_rt_sec[-1]), float(fb.profile_rt_sec[-1]))
     if t1 <= t0:
         return 0.0
-    grid = np.linspace(t0, t1, 32, dtype=np.float64)
+    grid = np.linspace(t0, t1, 24, dtype=np.float64)
     pa = np.interp(grid, fa.profile_rt_sec, fa.consensus_profile.astype(np.float64), left=0.0, right=0.0)
     pb = np.interp(grid, fb.profile_rt_sec, fb.consensus_profile.astype(np.float64), left=0.0, right=0.0)
     return _safe_pearson(pa, pb)
@@ -79,7 +79,7 @@ def group_degenerate_features(
     min_shape_corr: float = 0.75,
     min_abund_corr: float = 0.70,
 ) -> list[PseudospectrumGroup]:
-    """Group co-eluting 13C isotopes and ESI adducts into khipu-style PseudospectrumGroups."""
+    """Group co-eluting 13C isotopes and ESI adducts via O(N log N) vectorized m/z lookup."""
     n = len(features)
     if n == 0:
         return []
@@ -88,8 +88,14 @@ def group_degenerate_features(
     primary_adduct = "[M-H]-" if polarity == "negative" else "[M+H]+"
     adduct_items = list(adduct_table.items())
 
-    # Precompute pairwise adduct mass differences (delta_mz -> (adduct_low, adduct_high)).
-    adduct_deltas: list[tuple[float, str, str]] = []
+    # Build exact mass-difference lookup targets (delta, kind, payload).
+    # Isotope targets first so exact 13C steps take priority over coincident adduct differences.
+    iso_targets: list[tuple[float, int, int]] = [
+        (C13_MASS_DIFF, 1, 1),
+        (2.0 * C13_MASS_DIFF, 2, 1),
+        (C13_MASS_DIFF / 2.0, 1, 2),
+    ]
+    adduct_targets: list[tuple[float, str, str]] = []
     for i in range(len(adduct_items)):
         name_a, off_a = adduct_items[i]
         for j in range(len(adduct_items)):
@@ -97,14 +103,30 @@ def group_degenerate_features(
                 continue
             name_b, off_b = adduct_items[j]
             if off_b > off_a:
-                adduct_deltas.append((off_b - off_a, name_a, name_b))
+                adduct_targets.append((off_b - off_a, name_a, name_b))
 
-    rt_order = np.argsort([f.apex_rt_sec for f in features])
-    sorted_rts = np.array([features[i].apex_rt_sec for i in rt_order], dtype=np.float64)
+    # Sort feature indices by ascending consensus_mz for O(N log N) searchsorted queries.
+    mz_order = np.argsort([f.consensus_mz for f in features])
+    sorted_mzs = np.array([features[i].consensus_mz for i in mz_order], dtype=np.float64)
+    sorted_rts = np.array([features[i].apex_rt_sec for i in mz_order], dtype=np.float64)
+    sorted_tols = np.asarray(metrology.mz_tolerance_da(sorted_mzs, n_sigma=4.0), dtype=np.float64)
+    sorted_means = np.array([float(np.mean(features[i].sample_areas)) for i in mz_order], dtype=np.float64)
+
+    # Precompute normalized abundance vectors across samples for instant dot-product Pearson correlation.
+    n_samples = features[0].sample_areas.size
+    use_abund_corr = n_samples >= 4
+    abund_unit = np.zeros((n, n_samples), dtype=np.float64)
+    abund_varies = np.zeros(n, dtype=bool)
+    if use_abund_corr:
+        area_mat = np.stack([features[i].sample_areas for i in mz_order], axis=0).astype(np.float64)
+        centered = area_mat - np.mean(area_mat, axis=1, keepdims=True)
+        norms = np.linalg.norm(centered, axis=1)
+        abund_varies = norms > 1e-6 * np.sqrt(n_samples)
+        abund_unit[abund_varies] = centered[abund_varies] / norms[abund_varies, None]
+
     rt_tol = max(0.55 * metrology.median_fwhm_sec, 1.5)
-    mean_areas = np.array([float(np.mean(f.sample_areas)) for f in features], dtype=np.float64)
 
-    # Disjoint-set union for connected component grouping.
+    # Disjoint-set union over original feature indices.
     parent = list(range(n))
 
     def find(x: int) -> int:
@@ -118,100 +140,94 @@ def group_degenerate_features(
         if rx != ry:
             parent[ry] = rx
 
-    # Track annotations discovered on edges.
     iso_edges: list[tuple[int, int, int, int]] = []  # (mono_idx, iso_idx, step, charge)
     adduct_votes: dict[int, dict[str, int]] = {i: {} for i in range(n)}
+    # Track matched sorted-index pairs so an isotope pair isn't double-counted as an adduct.
+    matched_iso_pairs: set[tuple[int, int]] = set()
 
-    for pos_a in range(n):
-        idx_a = int(rt_order[pos_a])
-        fa = features[idx_a]
-        rt_a = sorted_rts[pos_a]
+    def _query_delta(delta: float) -> tuple[np.ndarray, np.ndarray]:
+        """Return vectorized candidate sorted index pairs (lo_pos, hi_pos) matching m/z + delta AND RT."""
+        # Conservative pair tolerance sqrt(2) * tol(mz + delta)
+        pair_tols = 1.45 * np.asarray(metrology.mz_tolerance_da(sorted_mzs + delta, n_sigma=4.0), dtype=np.float64)
+        lo_bounds = np.searchsorted(sorted_mzs, sorted_mzs + delta - pair_tols, side="left")
+        hi_bounds = np.searchsorted(sorted_mzs, sorted_mzs + delta + pair_tols, side="right")
+        has_hit = np.flatnonzero(hi_bounds > lo_bounds)
+        if has_hit.size == 0:
+            return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
 
-        pos_b = pos_a + 1
-        while pos_b < n and (sorted_rts[pos_b] - rt_a) <= rt_tol:
-            idx_b = int(rt_order[pos_b])
-            fb = features[idx_b]
-            pos_b += 1
-
-            # Order pair by ascending m/z.
-            if fa.consensus_mz <= fb.consensus_mz:
-                lo_i, hi_i, f_lo, f_hi = idx_a, idx_b, fa, fb
-            else:
-                lo_i, hi_i, f_lo, f_hi = idx_b, idx_a, fb, fa
-
-            dmz = f_hi.consensus_mz - f_lo.consensus_mz
-            if dmz <= 0.1 or dmz > 100.0:
-                continue
-
-            tol_lo = float(metrology.mz_tolerance_da(f_lo.consensus_mz, n_sigma=4.5))
-            tol_hi = float(metrology.mz_tolerance_da(f_hi.consensus_mz, n_sigma=4.5))
-            pair_tol = float(np.hypot(tol_lo, tol_hi))
-
-            # Quick m/z match check before expensive profile correlation.
-            matched_iso: tuple[int, int] | None = None
-            for z in (1, 2):
-                for step in (1, 2):
-                    expected = step * C13_MASS_DIFF / z
-                    if abs(dmz - expected) <= pair_tol:
-                        # Heavier isotopologue should generally have lower mean abundance than monoisotopic parent.
-                        if mean_areas[lo_i] > 0 and mean_areas[hi_i] <= 1.25 * mean_areas[lo_i]:
-                            matched_iso = (step, z)
-                            break
-                if matched_iso is not None:
-                    break
-
-            matched_adduct: tuple[str, str] | None = None
-            if matched_iso is None:
-                for expected_delta, name_lo, name_hi in adduct_deltas:
-                    if abs(dmz - expected_delta) <= pair_tol:
-                        matched_adduct = (name_lo, name_hi)
-                        break
-
-            if matched_iso is None and matched_adduct is None:
-                continue
-
-            # Verify chromatographic co-elution via shape & cross-sample abundance correlation.
-            shape_r = _profile_correlation(f_lo, f_hi)
-            if shape_r < min_shape_corr:
-                continue
-
-            if f_lo.sample_areas.size >= 4:
-                abund_r = _safe_pearson(f_lo.sample_areas, f_hi.sample_areas)
-                # Require abundance correlation when both features vary across samples.
-                if (
-                    float(np.std(f_lo.sample_areas)) > 1e-6
-                    and float(np.std(f_hi.sample_areas)) > 1e-6
-                    and abund_r < min_abund_corr
-                ):
+        lo_list: list[int] = []
+        hi_list: list[int] = []
+        for p_lo in has_hit:
+            rt_lo = sorted_rts[p_lo]
+            mz_lo = sorted_mzs[p_lo]
+            t_lo = sorted_tols[p_lo]
+            for p_hi in range(int(lo_bounds[p_lo]), int(hi_bounds[p_lo])):
+                if p_hi <= p_lo:
                     continue
+                if abs(sorted_rts[p_hi] - rt_lo) > rt_tol:
+                    continue
+                exact_tol = np.hypot(t_lo, sorted_tols[p_hi])
+                if abs((sorted_mzs[p_hi] - mz_lo) - delta) <= exact_tol:
+                    lo_list.append(int(p_lo))
+                    hi_list.append(int(p_hi))
+        return np.asarray(lo_list, dtype=np.int64), np.asarray(hi_list, dtype=np.int64)
 
-            union(lo_i, hi_i)
-            if matched_iso is not None:
-                iso_edges.append((lo_i, hi_i, matched_iso[0], matched_iso[1]))
-            elif matched_adduct is not None:
-                adduct_votes[lo_i][matched_adduct[0]] = adduct_votes[lo_i].get(matched_adduct[0], 0) + 1
-                adduct_votes[hi_i][matched_adduct[1]] = adduct_votes[hi_i].get(matched_adduct[1], 0) + 1
+    def _verify_pair(p_lo: int, p_hi: int) -> bool:
+        if use_abund_corr and abund_varies[p_lo] and abund_varies[p_hi]:
+            if float(np.dot(abund_unit[p_lo], abund_unit[p_hi])) < min_abund_corr:
+                return False
+        fa = features[int(mz_order[p_lo])]
+        fb = features[int(mz_order[p_hi])]
+        return _profile_correlation(fa, fb) >= min_shape_corr
+
+    # 1. Vectorized isotope queries.
+    for delta, step, z in iso_targets:
+        los, his = _query_delta(delta)
+        for p_lo, p_hi in zip(los, his, strict=True):
+            if sorted_means[p_lo] <= 0.0 or sorted_means[p_hi] > 1.25 * sorted_means[p_lo]:
+                continue
+            if not _verify_pair(int(p_lo), int(p_hi)):
+                continue
+            idx_lo = int(mz_order[p_lo])
+            idx_hi = int(mz_order[p_hi])
+            union(idx_lo, idx_hi)
+            iso_edges.append((idx_lo, idx_hi, step, z))
+            matched_iso_pairs.add((int(p_lo), int(p_hi)))
+
+    # 2. Vectorized adduct queries.
+    for delta, name_lo, name_hi in adduct_targets:
+        los, his = _query_delta(delta)
+        for p_lo, p_hi in zip(los, his, strict=True):
+            if (int(p_lo), int(p_hi)) in matched_iso_pairs:
+                continue
+            if not _verify_pair(int(p_lo), int(p_hi)):
+                continue
+            idx_lo = int(mz_order[p_lo])
+            idx_hi = int(mz_order[p_hi])
+            union(idx_lo, idx_hi)
+            adduct_votes[idx_lo][name_lo] = adduct_votes[idx_lo].get(name_lo, 0) + 1
+            adduct_votes[idx_hi][name_hi] = adduct_votes[idx_hi].get(name_hi, 0) + 1
 
     # Assemble connected components into PseudospectrumGroups.
+    mean_areas = np.array([float(np.mean(f.sample_areas)) for f in features], dtype=np.float64)
     components: dict[int, list[int]] = {}
     for i in range(n):
-        root = find(i)
-        components.setdefault(root, []).append(i)
+        components.setdefault(find(i), []).append(i)
 
-    # Index isotope links by component root.
     iso_by_root: dict[int, list[tuple[int, int, int, int]]] = {}
     for edge in iso_edges:
         iso_by_root.setdefault(find(edge[0]), []).append(edge)
 
     groups: list[PseudospectrumGroup] = []
-    for g_idx, (root, members) in enumerate(sorted(components.items(), key=lambda kv: features[kv[0]].apex_rt_sec)):
+    for g_idx, (root, members) in enumerate(
+        sorted(components.items(), key=lambda kv: features[kv[0]].apex_rt_sec)
+    ):
         members.sort(key=lambda idx: features[idx].consensus_mz)
         inferred_adducts: dict[str, str] = {}
         isotope_ratios: dict[str, float] = {}
         charge = 1
 
-        # Assign adduct labels from majority edge votes.
-        neutral_masses: list[tuple[float, float]] = []  # (weight, mass)
+        neutral_masses: list[tuple[float, float]] = []
         for m_idx in members:
             votes = adduct_votes[m_idx]
             if votes:
@@ -220,7 +236,6 @@ def group_degenerate_features(
                 mass_est = features[m_idx].consensus_mz - adduct_table[best_adduct]
                 neutral_masses.append((max(mean_areas[m_idx], 1.0), mass_est))
 
-        # Annotate isotope labels and M+1/M, M+2/M ratios.
         for mono_i, iso_i, step, z in iso_by_root.get(root, []):
             charge = max(charge, z)
             mono_id = features[mono_i].feature_id
@@ -235,7 +250,6 @@ def group_degenerate_features(
                 if key not in isotope_ratios:
                     isotope_ratios[key] = ratio
 
-        # Fallback neutral mass from primary adduct of dominant monoisotopic member.
         if neutral_masses:
             w_sum = sum(w for w, _ in neutral_masses)
             est_mass: float | None = float(sum(w * m for w, m in neutral_masses) / max(w_sum, 1e-12))
@@ -273,15 +287,11 @@ def link_paired_ms2(
     *,
     min_precursor_tol_da: float = 0.015,
 ) -> dict[str, MS2Spectrum]:
-    """Attach the best representative embedded DDA MS2 spectrum to each matching ConsensusFeature.
-
-    Returns a mapping feature_id -> MS2Spectrum (ready for Phase 2 frozen DreaMS encoding).
-    """
+    """Attach the best representative embedded DDA MS2 spectrum to each matching ConsensusFeature."""
     if not features:
         return {}
 
-    # Pool all MS2 spectra with warped consensus RTs.
-    warped_ms2: list[tuple[float, float, float, MS2Spectrum]] = []  # (prec_mz, aligned_rt, tic, spec)
+    warped_ms2: list[tuple[float, float, float, MS2Spectrum]] = []
     for run, warp in zip(runs, warps, strict=True):
         for spec in run.ms2_spectra:
             al_rt = float(warp.raw_to_aligned(spec.rt_sec))
@@ -308,7 +318,6 @@ def link_paired_ms2(
         for idx in range(lo, hi):
             _, al_rt, tic, spec = warped_ms2[idx]
             if (feat.rt_start_sec - rt_pad) <= al_rt <= (feat.rt_end_sec + rt_pad):
-                # Prefer spectra closer to apex with higher fragment TIC.
                 rt_prox = 1.0 / (1.0 + abs(al_rt - feat.apex_rt_sec) / max(metrology.median_fwhm_sec, 1.0))
                 score = tic * rt_prox
                 if score > best_score:

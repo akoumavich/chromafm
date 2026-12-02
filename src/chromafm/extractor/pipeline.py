@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import time
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
+from chromafm.corpus.schema import InjectionRole
 from chromafm.extractor.consensus import (
     ConsensusFeature,
     ConsensusResult,
@@ -25,11 +28,12 @@ from chromafm.extractor.grouping import (
 )
 from chromafm.extractor.io import MS1Run, MS2Spectrum, load_study
 from chromafm.extractor.massgrid import (
+    MassGridRow,
     RTWarp,
     build_aligned_rt_grid,
     build_mass_grid,
     fit_cohort_rt_warps,
-    materialize_cohort_tensor,
+    materialize_cohort_tensor_fast,
 )
 from chromafm.extractor.metrology import StudyMetrology, estimate_study_metrology
 
@@ -57,17 +61,63 @@ def _dominant_polarity(runs: list[MS1Run]) -> str:
     return max(counts, key=counts.__getitem__)
 
 
+def _process_track_chunk(
+    args: tuple[
+        list[MassGridRow],
+        list[np.ndarray],
+        np.ndarray,
+        StudyMetrology,
+        list[InjectionRole],
+        float,
+        bool,
+        int,
+    ],
+) -> tuple[list[ConsensusFeature], dict[str, AuditEICOverlay]]:
+    """Top-level picklable worker executing consensus extraction on a chunk of MassGridRows."""
+    rows, warped_scan_rts, aligned_rt, metrology, roles, min_dqs, keep_overlays, max_overlays = args
+    chunk_feats: list[ConsensusFeature] = []
+    chunk_overlays: dict[str, AuditEICOverlay] = {}
+    pad_sec = 1.5 * metrology.median_fwhm_sec
+
+    for row in rows:
+        tensor = materialize_cohort_tensor_fast(row, warped_scan_rts, aligned_rt, metrology)
+        track_feats = extract_features_from_tensor(
+            tensor,
+            metrology,
+            sample_roles=roles,
+            min_dqs=min_dqs,
+        )
+        if not track_feats:
+            continue
+        chunk_feats.extend(track_feats)
+        if keep_overlays and len(chunk_overlays) < max_overlays:
+            for feat in track_feats:
+                lo = int(np.searchsorted(aligned_rt, feat.rt_start_sec - pad_sec, side="left"))
+                hi = int(np.searchsorted(aligned_rt, feat.rt_end_sec + pad_sec, side="right"))
+                lo = max(0, lo)
+                hi = min(aligned_rt.size, max(lo + 2, hi))
+                chunk_overlays[feat.feature_id] = AuditEICOverlay(
+                    rt_sec=aligned_rt[lo:hi].copy(),
+                    intensities=tensor.intensities[:, lo:hi].copy(),
+                )
+    return chunk_feats, chunk_overlays
+
+
 def extract_study(
     runs: list[MS1Run],
     study_id: str = "study",
     *,
     min_dqs: float = 0.20,
+    max_workers: int | None = None,
     keep_audit_overlays: bool = True,
     max_overlay_features: int = 80,
 ) -> StudyExtraction:
     """Run the full parameter-free Phase 1 consensus extraction pipeline on in-memory MS1Runs."""
     if not runs:
         raise ValueError("extract_study requires at least one MS1Run.")
+
+    n_workers = max_workers if max_workers is not None else min(os.cpu_count() or 1, 8)
+    n_workers = max(1, n_workers)
 
     t_total_start = time.perf_counter()
     timings: dict[str, float] = {}
@@ -77,47 +127,64 @@ def extract_study(
     metrology = estimate_study_metrology(runs)
     timings["metrology"] = round(time.perf_counter() - t0, 3)
 
-    # 2. m/z-first MassGrid
+    # 2. m/z-first MassGrid (multi-threaded per-run track extraction)
     t0 = time.perf_counter()
-    grid = build_mass_grid(runs, metrology)
+    grid = build_mass_grid(runs, metrology, max_workers=n_workers)
     timings["massgrid"] = round(time.perf_counter() - t0, 3)
 
-    # 3. Global monotonic nonlinear RT warping
+    # 3. Global monotonic nonlinear RT warping + precompute warped per-run scan RTs once
     t0 = time.perf_counter()
     warps = fit_cohort_rt_warps(runs, grid, metrology)
     aligned_rt = build_aligned_rt_grid(runs, warps, metrology)
+    warped_scan_rts = [
+        np.asarray(warp.raw_to_aligned(run.scan_rts_sec), dtype=np.float64)
+        for run, warp in zip(runs, warps, strict=True)
+    ]
     timings["rt_warp"] = round(time.perf_counter() - t0, 3)
 
-    # 4. Streaming track-by-track non-Gaussian consensus segmentation & MCR-ALS
+    # 4. Multi-core chunked non-Gaussian consensus segmentation & MCR-ALS
     t0 = time.perf_counter()
     roles = [r.role for r in runs]
     all_features: list[ConsensusFeature] = []
     temp_overlays: dict[str, AuditEICOverlay] = {}
-    pad_sec = 1.5 * metrology.median_fwhm_sec
 
-    for row in grid:
-        tensor = materialize_cohort_tensor(row, runs, warps, aligned_rt, metrology)
-        track_feats = extract_features_from_tensor(
-            tensor,
-            metrology,
-            sample_roles=roles,
-            min_dqs=min_dqs,
+    # Only pay ProcessPool startup overhead when grid is large enough (>= 250 mass tracks).
+    if n_workers > 1 and len(grid) >= 250:
+        n_chunks = min(len(grid), n_workers * 4)
+        chunk_size = int(np.ceil(len(grid) / n_chunks))
+        per_chunk_overlays = max(8, (max_overlay_features * 4) // n_chunks)
+        tasks = [
+            (
+                grid[i : i + chunk_size],
+                warped_scan_rts,
+                aligned_rt,
+                metrology,
+                roles,
+                min_dqs,
+                keep_audit_overlays,
+                per_chunk_overlays,
+            )
+            for i in range(0, len(grid), chunk_size)
+        ]
+        with ProcessPoolExecutor(max_workers=n_workers) as pool:
+            for c_feats, c_overlays in pool.map(_process_track_chunk, tasks):
+                all_features.extend(c_feats)
+                temp_overlays.update(c_overlays)
+    else:
+        c_feats, c_overlays = _process_track_chunk(
+            (
+                grid,
+                warped_scan_rts,
+                aligned_rt,
+                metrology,
+                roles,
+                min_dqs,
+                keep_audit_overlays,
+                max_overlay_features * 4,
+            )
         )
-        if not track_feats:
-            continue
-        all_features.extend(track_feats)
-
-        # Retain lightweight local raw EIC slices for visual HTML auditing.
-        if keep_audit_overlays and len(temp_overlays) < max_overlay_features * 4:
-            for feat in track_feats:
-                lo = int(np.searchsorted(aligned_rt, feat.rt_start_sec - pad_sec, side="left"))
-                hi = int(np.searchsorted(aligned_rt, feat.rt_end_sec + pad_sec, side="right"))
-                lo = max(0, lo)
-                hi = min(aligned_rt.size, max(lo + 2, hi))
-                temp_overlays[feat.feature_id] = AuditEICOverlay(
-                    rt_sec=aligned_rt[lo:hi].copy(),
-                    intensities=tensor.intensities[:, lo:hi].copy(),
-                )
+        all_features.extend(c_feats)
+        temp_overlays.update(c_overlays)
 
     # Assign clean deterministic feature IDs sorted by (m/z, apex_rt).
     all_features.sort(key=lambda f: (f.consensus_mz, f.apex_rt_sec))
@@ -131,7 +198,7 @@ def extract_study(
 
     timings["consensus"] = round(time.perf_counter() - t0, 3)
 
-    # 5. Isotope/adduct degeneracy grouping & paired DDA MS2 linking
+    # 5. O(N log N) isotope/adduct degeneracy grouping & paired DDA MS2 linking
     t0 = time.perf_counter()
     polarity = _dominant_polarity(runs)
     groups = group_degenerate_features(all_features, metrology, polarity=polarity)
@@ -166,6 +233,7 @@ def extract_directory(
     max_workers: int = 4,
     audit_max_features: int = 24,
     load_ms2: bool = True,
+    force_role: InjectionRole | None = None,
 ) -> tuple[StudyExtraction, dict[str, Path]]:
     """Load an mzML study directory, execute Phase 1 extraction, and export tables + HTML audit."""
     in_path = Path(input_dir)
@@ -174,9 +242,12 @@ def extract_directory(
 
     t0 = time.perf_counter()
     runs = load_study(in_path, load_ms2=load_ms2, max_workers=max_workers)
+    if force_role is not None:
+        for r in runs:
+            r.role = force_role
     io_sec = round(time.perf_counter() - t0, 3)
 
-    extraction = extract_study(runs, study_id=sid, min_dqs=min_dqs)
+    extraction = extract_study(runs, study_id=sid, min_dqs=min_dqs, max_workers=max_workers)
     extraction.timings_sec["io_read"] = io_sec
     extraction.timings_sec["wall_total"] = round(io_sec + extraction.timings_sec["total"], 3)
 
