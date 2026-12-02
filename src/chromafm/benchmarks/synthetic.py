@@ -12,6 +12,8 @@ from chromafm.corpus.schema import InjectionRole
 from chromafm.extractor.grouping import C13_MASS_DIFF
 from chromafm.extractor.io import MS1Run, MS2Spectrum
 
+_trapezoid = getattr(np, "trapezoid", getattr(np, "trapz", None))
+
 
 @dataclass
 class SyntheticFeatureTruth:
@@ -41,7 +43,7 @@ def _emg_profile(t: np.ndarray, mu: float, sigma: float, tau: float) -> np.ndarr
     """Unit-area Exponentially Modified Gaussian (tau > 0 = HILIC tailing, tau < 0 = fronting)."""
     if abs(tau) < 1e-4:
         prof = np.exp(-0.5 * ((t - mu) / sigma) ** 2)
-        area = float(np.trapezoid(prof, t))
+        area = float(_trapezoid(prof, t))
         return prof / max(area, 1e-12)
 
     sign = 1.0 if tau > 0 else -1.0
@@ -52,7 +54,7 @@ def _emg_profile(t: np.ndarray, mu: float, sigma: float, tau: float) -> np.ndarr
     arg_erfc = (lam * sigma * sigma - x) / (np.sqrt(2.0) * sigma)
     prof = 0.5 * lam * np.exp(arg_exp) * erfc(arg_erfc)
     prof = np.where(np.isfinite(prof) & (prof > 0.0), prof, 0.0)
-    area = float(np.trapezoid(prof, t))
+    area = float(_trapezoid(prof, t))
     return prof / max(area, 1e-12)
 
 

@@ -20,6 +20,8 @@ from chromafm.corpus.schema import InjectionRole
 from chromafm.extractor.massgrid import CohortEICTensor
 from chromafm.extractor.metrology import StudyMetrology
 
+_trapezoid = getattr(np, "trapezoid", getattr(np, "trapz", None))
+
 
 @dataclass
 class ConsensusFeature:
@@ -415,7 +417,7 @@ def _integrate_isolated_peak(
     b_start, b_end = _find_profile_bounds(h, frac_threshold=0.015)
     h_sub = h[b_start : b_end + 1].copy()
     rt_sub = rt_win[b_start : b_end + 1]
-    area_h = float(np.trapezoid(h_sub, rt_sub))
+    area_h = float(_trapezoid(h_sub, rt_sub))
     if area_h <= 1e-12:
         return None
     h_sub_norm = h_sub / area_h
@@ -445,7 +447,7 @@ def _integrate_isolated_peak(
         else:
             b_line = np.linspace(b_left, b_right, rt_sub.size)
             y_corr = np.maximum(y_raw - b_line, 0.0)
-        sample_areas[i] = float(np.trapezoid(y_corr, rt_sub))
+        sample_areas[i] = float(_trapezoid(y_corr, rt_sub))
         sample_heights[i] = float(np.max(y_corr))
 
     max_height = float(np.max(sample_heights[active_rows]))
@@ -618,12 +620,12 @@ def _deconvolve_mcr_als(
         if k < K - 1 and hi > v_r:
             prof[v_r:hi] *= np.linspace(0.7, 0.1, hi - v_r)
         prof = project_unimodal_nonnegative(prof, apex_idx=apices[k])
-        area = float(np.trapezoid(prof, rt_win))
+        area = float(_trapezoid(prof, rt_win))
         if area > 1e-12:
             H[k] = prof / area
         else:
             prof = np.maximum(0.0, 1.0 - np.abs(np.arange(win_len) - apices[k]) / max(fwhm_pts, 2.0))
-            H[k] = prof / max(float(np.trapezoid(prof, rt_win)), 1e-12)
+            H[k] = prof / max(float(_trapezoid(prof, rt_win)), 1e-12)
 
     W = np.zeros((n_samples, K), dtype=np.float64)
     shifts_pts = np.zeros((n_samples, K), dtype=np.float64)
@@ -712,7 +714,7 @@ def _deconvolve_mcr_als(
                 h_new = num / den
                 apex_k = int(np.argmax(h_new))
                 h_new = project_unimodal_nonnegative(h_new, apex_idx=apex_k)
-                area_k = float(np.trapezoid(h_new, rt_win))
+                area_k = float(_trapezoid(h_new, rt_win))
                 if area_k > 1e-12:
                     H[k] = h_new / area_k
                     W[:, k] *= area_k
@@ -756,7 +758,7 @@ def _deconvolve_mcr_als(
         b_start, b_end = _find_profile_bounds(h_k, frac_threshold=0.015)
         h_sub = h_k[b_start : b_end + 1].copy()
         rt_sub = rt_win[b_start : b_end + 1]
-        area_sub = float(np.trapezoid(h_sub, rt_sub))
+        area_sub = float(_trapezoid(h_sub, rt_sub))
         if area_sub <= 1e-12:
             continue
         h_sub /= area_sub
