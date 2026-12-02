@@ -563,6 +563,12 @@ def write_mzml(run: MS1Run, output_path: Path | str, *, compress: bool = True) -
     )
     total_specs = run.n_scans + len(run.ms2_spectra)
 
+    inst_acc = {
+        "orbitrap": "MS:1003028",  # Orbitrap Exploris 480
+        "qtof": "MS:1002791",  # 6545 Q-TOF LC/MS
+        "timstof": "MS:1003005",  # timsTOF Pro
+        "fticr": "MS:1001548",  # solariX
+    }.get(run.mass_analyzer, "MS:1003028")
     lines: list[str] = [
         '<?xml version="1.0" encoding="utf-8"?>',
         '<mzML xmlns="http://psi.hupo.org/ms/mzml" version="1.1.0">',
@@ -572,7 +578,7 @@ def write_mzml(run: MS1Run, output_path: Path | str, *, compress: bool = True) -
         "  </cvList>",
         '  <instrumentConfigurationList count="1">',
         '    <instrumentConfiguration id="IC1">',
-        f'      <cvParam cvRef="MS" accession="MS:1000031" name="{run.instrument_model}"/>',
+        f'      <cvParam cvRef="MS" accession="{inst_acc}" name="{run.instrument_model}"/>',
         '      <componentList count="1">',
         '        <analyzer order="1">',
         f'          <cvParam cvRef="MS" accession="{analyzer_acc}" name="{analyzer_name}"/>',

@@ -773,12 +773,16 @@ def extract_features_from_tensor(
     if float(np.max(c_max)) < max(4.5 * metrology.noise_floor_mad, 1.0):
         return []
 
-    # Non-parametric rolling lower-percentile baseline (shape-agnostic, preserves broad tails).
-    base_win = int(np.clip(round(10.0 * fwhm_pts), 15, min(n_t, 301)))
-    if base_win % 2 == 0:
-        base_win = min(n_t, base_win + 1)
-    baseline = percentile_filter(c_max, percentile=10.0, size=base_win, mode="nearest")
-    c_corr = np.maximum(c_max - baseline, 0.0)
+    # Non-parametric rolling lower-percentile baseline (skip expensive filter on sparse tracks).
+    nz_frac = float(np.mean(c_max > 0.0))
+    if nz_frac > 0.25:
+        base_win = int(np.clip(round(10.0 * fwhm_pts), 15, min(n_t, 301)))
+        if base_win % 2 == 0:
+            base_win = min(n_t, base_win + 1)
+        baseline = percentile_filter(c_max, percentile=10.0, size=base_win, mode="nearest")
+        c_corr = np.maximum(c_max - baseline, 0.0)
+    else:
+        c_corr = c_max
 
     # Local noise estimation on this mass track.
     nz = c_corr[c_corr > 0.0]
@@ -869,21 +873,68 @@ def extract_features_from_tensor(
             if peaks.size > 6:
                 top_p = np.argsort(y_smooth[peaks])[-6:]
                 peaks = np.sort(peaks[top_p])
-            deconv = _deconvolve_mcr_als(
-                X_full=X,
-                mz_res_full=tensor.mz_residuals_ppm,
-                rt_full=rt,
-                w_start=w_start,
-                w_end=w_end,
-                init_apices=peaks.tolist(),
-                active_sample_mask=active_sample_mask,
-                local_noise=local_noise,
-                metrology=metrology,
-                consensus_mz=tensor.consensus_mz,
-                track_id=tensor.track_id,
-                feature_id_prefix=base_id,
-            )
-            features.extend(f for f in deconv if f.dqs_score >= min_dqs)
+            # Guard MCR-ALS against extremely wide solvent-bleed islands (> 15 FWHM) by splitting at deep valleys.
+            max_mcr_len = max(40, int(round(15.0 * fwhm_pts)))
+            if win_len > max_mcr_len:
+                sub_bounds = [0]
+                for p_i in range(peaks.size - 1):
+                    a1, a2 = int(peaks[p_i]), int(peaks[p_i + 1])
+                    if a2 - sub_bounds[-1] > max_mcr_len // 2 and a2 > a1 + 1:
+                        v_idx = a1 + int(np.argmin(y_smooth[a1 : a2 + 1]))
+                        sub_bounds.append(v_idx)
+                sub_bounds.append(win_len)
+                for sb_l, sb_r in zip(sub_bounds[:-1], sub_bounds[1:], strict=True):
+                    if sb_r - sb_l < 4:
+                        continue
+                    sub_p = [int(p) - sb_l for p in peaks if sb_l <= int(p) < sb_r]
+                    if len(sub_p) >= 2:
+                        deconv = _deconvolve_mcr_als(
+                            X_full=X,
+                            mz_res_full=tensor.mz_residuals_ppm,
+                            rt_full=rt,
+                            w_start=w_start + sb_l,
+                            w_end=w_start + sb_r,
+                            init_apices=sub_p,
+                            active_sample_mask=active_sample_mask,
+                            local_noise=local_noise,
+                            metrology=metrology,
+                            consensus_mz=tensor.consensus_mz,
+                            track_id=tensor.track_id,
+                            feature_id_prefix=f"{base_id}_s{sb_l}",
+                        )
+                        features.extend(f for f in deconv if f.dqs_score >= min_dqs)
+                    else:
+                        feat = _integrate_isolated_peak(
+                            X_full=X,
+                            mz_res_full=tensor.mz_residuals_ppm,
+                            rt_full=rt,
+                            w_start=w_start + sb_l,
+                            w_end=w_start + sb_r,
+                            active_sample_mask=active_sample_mask,
+                            local_noise=local_noise,
+                            metrology=metrology,
+                            consensus_mz=tensor.consensus_mz,
+                            track_id=tensor.track_id,
+                            feature_id=f"{base_id}_s{sb_l}",
+                        )
+                        if feat is not None and feat.dqs_score >= min_dqs:
+                            features.append(feat)
+            else:
+                deconv = _deconvolve_mcr_als(
+                    X_full=X,
+                    mz_res_full=tensor.mz_residuals_ppm,
+                    rt_full=rt,
+                    w_start=w_start,
+                    w_end=w_end,
+                    init_apices=peaks.tolist(),
+                    active_sample_mask=active_sample_mask,
+                    local_noise=local_noise,
+                    metrology=metrology,
+                    consensus_mz=tensor.consensus_mz,
+                    track_id=tensor.track_id,
+                    feature_id_prefix=base_id,
+                )
+                features.extend(f for f in deconv if f.dqs_score >= min_dqs)
         else:
             # Check for hidden co-eluting shoulder with differing cross-sample concentration ratios.
             has_shoulder, shoulder_apices = _detect_hidden_shoulder_svd(X_win[act_rows], fwhm_pts=fwhm_pts)

@@ -70,10 +70,12 @@ def generate_synthetic_cohort(
     max_nonlinear_drift_sec: float = 6.0,
     local_jitter_sec: float = 0.8,
     noise_sigma: float = 60.0,
+    intensity_scale: float = 1.0,
     seed: int = 42,
 ) -> SyntheticCohort:
     """Generate a challenging multi-role LC-MS1 cohort with tailing, fronting, isomers, isotopes & MS2."""
     rng = np.random.default_rng(seed)
+    noise_sigma = noise_sigma * intensity_scale
     scaling_exp = 0.5 if analyzer == "orbitrap" else 0.0
     inst_model = "Orbitrap Exploris 480" if analyzer == "orbitrap" else "Agilent 6545 Q-TOF"
 
@@ -135,16 +137,17 @@ def generate_synthetic_cohort(
     bio_shared_metab = rng.uniform(0.5, 1.8, size=n_bio)
 
     for name, mz, rt0, shape_kind, sigma, tau, base_area, is_coel in specs:
+        base_area_scaled = base_area * intensity_scale
         areas = np.zeros(n_runs, dtype=np.float64)
         for r_idx, (_, role, df) in enumerate(run_specs):
             if role == InjectionRole.BLANK:
                 areas[r_idx] = 0.0
             elif role == InjectionRole.POOLED_QC:
                 # True biological concentration is constant; add 2% realistic injection variance.
-                areas[r_idx] = base_area * float(rng.normal(1.0, 0.02))
+                areas[r_idx] = base_area_scaled * float(rng.normal(1.0, 0.02))
             elif role == InjectionRole.DILUTION_QC:
                 assert df is not None
-                areas[r_idx] = base_area * df * float(rng.normal(1.0, 0.015))
+                areas[r_idx] = base_area_scaled * df * float(rng.normal(1.0, 0.015))
             else:
                 if name.startswith("Metab_"):
                     mult = float(bio_shared_metab[r_idx])
@@ -154,7 +157,7 @@ def generate_synthetic_cohort(
                     mult = float(1.7 - 1.3 * (r_idx / max(n_bio - 1, 1)))
                 else:
                     mult = float(rng.uniform(0.4, 2.0))
-                areas[r_idx] = base_area * mult
+                areas[r_idx] = base_area_scaled * mult
 
         # Compute exact true apex RT of the EMG curve (tailing shifts apex slightly right of mu).
         fine_t = np.linspace(max(0.0, rt0 - 15.0), min(rt_max_sec, rt0 + 25.0), 400)

@@ -9,9 +9,11 @@ import shutil
 import subprocess
 import time
 import urllib.request
+import zipfile
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 
 from chromafm.benchmarks.metrics import (
     compute_dilution_linearity,
@@ -19,12 +21,16 @@ from chromafm.benchmarks.metrics import (
     compute_pooled_qc_rsd,
     evaluate_feature_recovery,
 )
-from chromafm.benchmarks.synthetic import generate_synthetic_cohort
+from chromafm.benchmarks.synthetic import SyntheticCohort, generate_synthetic_cohort
 from chromafm.corpus.schema import InjectionRole
-from chromafm.extractor.io import write_mzml
+from chromafm.extractor.io import infer_injection_role, write_mzml
 from chromafm.extractor.pipeline import extract_directory
 
 DEFAULT_S3_PREFIX = "s3://sagemaker-eu-central-2-302263068870/mohsen_folder/chromafm"
+MT02_ZIP_URLS = [
+    "https://github.com/shuzhao-li/data/raw/main/data/MT02Dataset.zip",
+    "https://github.com/shuzhao-li/data/raw/master/data/MT02Dataset.zip",
+]
 
 
 class _HrefParser(html.parser.HTMLParser):
@@ -44,8 +50,39 @@ def _run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, check=True, text=True, capture_output=False)
 
 
-def _sync_s3(src: str, dst: str) -> None:
-    _run_cmd(["aws", "s3", "sync", src, dst])
+def _sync_s3(src: str, dst: str, *, exclude_pickles: bool = True) -> None:
+    cmd = ["aws", "s3", "sync", src, dst]
+    if exclude_pickles:
+        cmd.extend(["--exclude", "*.pickle"])
+    _run_cmd(cmd)
+
+
+def _discover_mtbls_mzmls(url: str, depth: int = 0, max_depth: int = 2) -> list[tuple[str, str]]:
+    """Recursively list .mzML / .mzML.gz files from EBI MetaboLights HTTPS directory indexes."""
+    found: list[tuple[str, str]] = []
+    try:
+        with urllib.request.urlopen(url, timeout=30) as resp:
+            body = resp.read().decode("utf-8", errors="ignore")
+    except Exception:
+        return found
+
+    parser = _HrefParser()
+    parser.feed(body)
+    subdirs: list[str] = []
+    for href in parser.hrefs:
+        if href.startswith("?") or href.startswith("/") or href in ("../", "./"):
+            continue
+        low = href.lower()
+        if low.endswith(".mzml") or low.endswith(".mzml.gz"):
+            found.append((Path(href).name, url.rstrip("/") + "/" + href))
+        elif href.endswith("/") and depth < max_depth:
+            if any(k in low for k in ("files", "raw", "derived", "mzml", "pos", "neg", "hilic", "rp")):
+                subdirs.append(url.rstrip("/") + "/" + href)
+
+    if not found:
+        for sd in subdirs:
+            found.extend(_discover_mtbls_mzmls(sd, depth=depth + 1, max_depth=max_depth))
+    return found
 
 
 def _fetch_metabolights_mzmls(
@@ -56,28 +93,10 @@ def _fetch_metabolights_mzmls(
 ) -> list[Path]:
     """Download centroided .mzML / .mzML.gz files from EBI MetaboLights public HTTPS archive."""
     dest_dir.mkdir(parents=True, exist_ok=True)
-    base_urls = [
-        f"https://ftp.ebi.ac.uk/pub/databases/metabolights/studies/public/{study_id}/FILES/",
-        f"https://ftp.ebi.ac.uk/pub/databases/metabolights/studies/public/{study_id}/",
-    ]
-    found_urls: list[tuple[str, str]] = []
-    for base in base_urls:
-        try:
-            with urllib.request.urlopen(base, timeout=30) as resp:
-                body = resp.read().decode("utf-8", errors="ignore")
-        except Exception:
-            continue
-        parser = _HrefParser()
-        parser.feed(body)
-        for href in parser.hrefs:
-            low = href.lower()
-            if low.endswith(".mzml") or low.endswith(".mzml.gz"):
-                fname = Path(href).name
-                if pattern_filter and pattern_filter.lower() not in fname.lower():
-                    continue
-                found_urls.append((fname, base + href))
-        if found_urls:
-            break
+    root_url = f"https://ftp.ebi.ac.uk/pub/databases/metabolights/studies/public/{study_id}/"
+    found_urls = _discover_mtbls_mzmls(root_url, depth=0, max_depth=2)
+    if pattern_filter:
+        found_urls = [u for u in found_urls if pattern_filter.lower() in u[0].lower()]
 
     if not found_urls:
         raise RuntimeError(
@@ -85,7 +104,6 @@ def _fetch_metabolights_mzmls(
             "Check the accession or pass a local/S3 directory with `run`."
         )
 
-    # Prioritize QCs, blanks, and dilutions if present, then biological samples.
     def _priority(item: tuple[str, str]) -> tuple[int, str]:
         name_l = item[0].lower()
         if any(k in name_l for k in ("qc", "pool", "dil")):
@@ -109,8 +127,140 @@ def _fetch_metabolights_mzmls(
     return downloaded
 
 
-def _maybe_run_asari(input_dir: Path, out_dir: Path, polarity: str) -> dict[str, float | int | str]:
-    """Run asari side-by-side if installed in the environment and record wall time."""
+def _fetch_mt02_dataset(dest_dir: Path) -> list[Path]:
+    """Download Shuzhao Li Lab's official MT02 Orbitrap HILIC+ mzML benchmark dataset."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    existing = sorted(dest_dir.glob("*.mzML"))
+    if existing:
+        print(f"MT02 already cached ({len(existing)} mzML files in {dest_dir}).", flush=True)
+        return existing
+
+    zip_path = dest_dir / "MT02Dataset.zip"
+    downloaded = False
+    for url in MT02_ZIP_URLS:
+        try:
+            print(f"Downloading MT02 from {url} ...", flush=True)
+            urllib.request.urlretrieve(url, zip_path)
+            if zip_path.stat().st_size > 100_000:
+                downloaded = True
+                break
+        except Exception as exc:
+            print(f"  Mirror failed ({exc}), trying next...", flush=True)
+
+    if not downloaded:
+        # Fallback: shallow git clone of shuzhao-li/data
+        tmp_repo = dest_dir / "_shuzhao_data"
+        if tmp_repo.exists():
+            shutil.rmtree(tmp_repo)
+        _run_cmd(["git", "clone", "--depth", "1", "https://github.com/shuzhao-li/data.git", str(tmp_repo)])
+        for z in tmp_repo.rglob("*MT02*.zip"):
+            shutil.copy2(z, zip_path)
+            downloaded = True
+            break
+        if not downloaded:
+            for f in tmp_repo.rglob("*.mzML"):
+                shutil.copy2(f, dest_dir / f.name)
+        shutil.rmtree(tmp_repo, ignore_errors=True)
+
+    if zip_path.exists():
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for member in zf.namelist():
+                if member.lower().endswith(".mzml") and not Path(member).name.startswith("."):
+                    out_f = dest_dir / Path(member).name
+                    with zf.open(member) as src, open(out_f, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+        zip_path.unlink(missing_ok=True)
+
+    mzmls = sorted(dest_dir.glob("*.mzML"))
+    if not mzmls:
+        raise RuntimeError("Failed to locate .mzML files inside MT02 archive.")
+    return mzmls
+
+
+def _find_asari_feature_table(asari_out: Path) -> Path | None:
+    for pattern in ("preferred_Feature_table.tsv", "full_Feature_table.tsv"):
+        hits = list(asari_out.rglob(pattern))
+        if hits:
+            return hits[0]
+    return None
+
+
+def _evaluate_asari_table(
+    table_path: Path,
+    sample_ids: list[str],
+    sample_roles: list[InjectionRole],
+    dilution_factors: list[float | None] | None = None,
+    synthetic_cohort: SyntheticCohort | None = None,
+) -> dict[str, object]:
+    """Parse asari's preferred_Feature_table.tsv and compute apples-to-apples benchmark metrics."""
+    df = pd.read_csv(table_path, sep="\t")
+    if df.empty or "mz" not in df.columns or "rtime" not in df.columns:
+        return {"n_features": 0}
+
+    # Map sample_id -> matching asari column name (asari strips .mzML).
+    col_map: dict[int, str] = {}
+    for idx, sid in enumerate(sample_ids):
+        if sid in df.columns:
+            col_map[idx] = sid
+        else:
+            matches = [c for c in df.columns if c.startswith(sid) or sid.startswith(c)]
+            if matches:
+                col_map[idx] = matches[0]
+
+    n_feats = len(df)
+    n_samples = len(sample_ids)
+    areas = np.zeros((n_samples, n_feats), dtype=np.float64)
+    for idx, col in col_map.items():
+        areas[idx] = pd.to_numeric(df[col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+
+    metrics: dict[str, object] = {"n_features": n_feats, "table": str(table_path)}
+
+    qc_idx = [i for i, r in enumerate(sample_roles) if r == InjectionRole.POOLED_QC]
+    if len(qc_idx) >= 2 and n_feats > 0:
+        rsd = compute_pooled_qc_rsd(areas[qc_idx])
+        fin = rsd[np.isfinite(rsd)]
+        metrics["pooled_qc_median_rsd"] = round(float(np.median(fin)), 4) if fin.size > 0 else None
+        metrics["pooled_qc_frac_rsd_lt_20pct"] = round(float(np.mean(fin < 0.20)), 4) if fin.size > 0 else None
+
+    if dilution_factors is not None and n_feats > 0:
+        dil_pairs = [(i, d) for i, d in enumerate(dilution_factors) if d is not None and d > 0]
+        if len(dil_pairs) >= 3:
+            d_idx = [p[0] for p in dil_pairs]
+            d_fac = np.array([p[1] for p in dil_pairs], dtype=np.float64)
+            if np.std(d_fac) > 0:
+                r2 = compute_dilution_linearity(areas[d_idx], d_fac)
+                sl = compute_dilution_slope_accuracy(areas[d_idx], d_fac)
+                fin_r2 = r2[np.isfinite(r2)]
+                fin_sl = sl[np.isfinite(sl)]
+                metrics["dilution_median_r2"] = round(float(np.median(fin_r2)), 4) if fin_r2.size > 0 else None
+                metrics["dilution_median_slope"] = round(float(np.median(fin_sl)), 4) if fin_sl.size > 0 else None
+
+    if synthetic_cohort is not None and n_feats > 0:
+        pred_mz = df["mz"].to_numpy(dtype=np.float64)
+        pred_rt = df["rtime"].to_numpy(dtype=np.float64)
+        truth_mz = np.array([t.mz for t in synthetic_cohort.truths])
+        truth_rt = np.array([t.apex_rt_sec for t in synthetic_cohort.truths])
+        truth_areas = np.stack([t.true_areas for t in synthetic_cohort.truths], axis=1)
+        rec = evaluate_feature_recovery(
+            truth_mz, truth_rt, truth_areas, pred_mz, pred_rt, areas, mz_tol_ppm=15.0, rt_tol_sec=8.0
+        )
+        metrics["precision"] = round(rec.precision, 4)
+        metrics["recall"] = round(rec.recall, 4)
+        metrics["f1"] = round(rec.f1, 4)
+        metrics["median_area_corr"] = round(rec.median_area_corr, 4)
+    return metrics
+
+
+def _maybe_run_asari(
+    input_dir: Path,
+    out_dir: Path,
+    polarity: str,
+    sample_ids: list[str],
+    sample_roles: list[InjectionRole],
+    dilution_factors: list[float | None] | None = None,
+    synthetic_cohort: SyntheticCohort | None = None,
+) -> dict[str, object]:
+    """Run asari side-by-side if installed and score its output with identical metrics."""
     if shutil.which("asari") is None:
         return {"status": "not_installed"}
     mode = "neg" if polarity == "negative" else "pos"
@@ -121,18 +271,36 @@ def _maybe_run_asari(input_dir: Path, out_dir: Path, polarity: str) -> dict[str,
     try:
         _run_cmd(["asari", "process", "-i", str(input_dir), "-o", str(asari_out), "--mode", mode])
         elapsed = round(time.perf_counter() - t0, 2)
-        return {"status": "ok", "wall_sec": elapsed, "output_dir": str(asari_out)}
     except subprocess.CalledProcessError as exc:
         return {"status": f"failed (exit {exc.returncode})"}
+
+    table = _find_asari_feature_table(asari_out)
+    res: dict[str, object] = {"status": "ok", "wall_sec": elapsed}
+    if table is not None:
+        res.update(
+            _evaluate_asari_table(
+                table,
+                sample_ids=sample_ids,
+                sample_roles=sample_roles,
+                dilution_factors=dilution_factors,
+                synthetic_cohort=synthetic_cohort,
+            )
+        )
+    return res
 
 
 def cmd_synthetic(args: argparse.Namespace) -> None:
     work_dir = Path(args.work_dir)
-    mzml_dir = work_dir / "raw_mzml"
-    out_dir = work_dir / "chromafm_out"
+    mzml_dir = work_dir / f"raw_synth_{args.analyzer}"
+    out_dir = work_dir / f"out_synth_{args.analyzer}"
+    if mzml_dir.exists():
+        shutil.rmtree(mzml_dir)
     mzml_dir.mkdir(parents=True, exist_ok=True)
 
-    print("Generating realistic Orbitrap + HILIC synthetic benchmark cohort...", flush=True)
+    print(
+        f"Generating Orbitrap-scale ({args.intensity_scale}x) synthetic benchmark cohort ({args.analyzer})...",
+        flush=True,
+    )
     cohort = generate_synthetic_cohort(
         n_bio=args.n_bio,
         n_qc=args.n_qc,
@@ -140,6 +308,7 @@ def cmd_synthetic(args: argparse.Namespace) -> None:
         n_blank=2,
         n_background_peaks=args.n_peaks,
         analyzer=args.analyzer,
+        intensity_scale=args.intensity_scale,
         seed=args.seed,
     )
     for run in cohort.runs:
@@ -171,23 +340,34 @@ def cmd_synthetic(args: argparse.Namespace) -> None:
     dil_r2 = compute_dilution_linearity(pred_areas[dil_idx], dil_fac)
     dil_slope = compute_dilution_slope_accuracy(pred_areas[dil_idx], dil_fac)
 
-    report = {
+    report: dict[str, object] = {
         "study_id": ext.result.study_id,
         "n_runs": len(cohort.runs),
         "n_truth": rec.n_truth,
-        "n_extracted": rec.n_extracted,
-        "precision": round(rec.precision, 4),
-        "recall": round(rec.recall, 4),
-        "f1": round(rec.f1, 4),
-        "median_area_corr": round(rec.median_area_corr, 4),
-        "median_rel_area_error": round(rec.median_relative_area_error, 4),
-        "pooled_qc_median_rsd": round(float(np.nanmedian(qc_rsd)), 4),
-        "dilution_median_r2": round(float(np.nanmedian(dil_r2)), 4),
-        "dilution_median_slope": round(float(np.nanmedian(dil_slope)), 4),
+        "chromafm": {
+            "n_features": rec.n_extracted,
+            "precision": round(rec.precision, 4),
+            "recall": round(rec.recall, 4),
+            "f1": round(rec.f1, 4),
+            "median_area_corr": round(rec.median_area_corr, 4),
+            "median_rel_area_error": round(rec.median_relative_area_error, 4),
+            "pooled_qc_median_rsd": round(float(np.nanmedian(qc_rsd)), 4),
+            "dilution_median_r2": round(float(np.nanmedian(dil_r2)), 4),
+            "dilution_median_slope": round(float(np.nanmedian(dil_slope)), 4),
+            "wall_sec": ext.timings_sec.get("wall_total", ext.timings_sec["total"]),
+        },
         "timings_sec": ext.timings_sec,
     }
     if args.compare_asari:
-        report["asari"] = _maybe_run_asari(mzml_dir, out_dir, polarity="positive")
+        report["asari"] = _maybe_run_asari(
+            mzml_dir,
+            out_dir,
+            polarity="positive",
+            sample_ids=ext.result.sample_ids,
+            sample_roles=ext.result.sample_roles,
+            dilution_factors=[r.dilution_factor for r in cohort.runs],
+            synthetic_cohort=cohort,
+        )
 
     report_path = out_dir / "benchmark_report.json"
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -221,8 +401,18 @@ def cmd_run(args: argparse.Namespace) -> None:
     )
     summary_data = json.loads(paths["summary"].read_text(encoding="utf-8"))
     if args.compare_asari:
-        pol = "negative" if any("neg" in s.lower() for s in ext.result.sample_ids) else "positive"
-        summary_data["asari"] = _maybe_run_asari(mzml_dir, out_dir, polarity=pol)
+        pol = args.polarity
+        if pol == "auto":
+            pol = "negative" if any("neg" in s.lower() for s in ext.result.sample_ids) else "positive"
+        dil_factors = [infer_injection_role(sid)[1] for sid in ext.result.sample_ids]
+        summary_data["asari"] = _maybe_run_asari(
+            mzml_dir,
+            out_dir,
+            polarity=pol,
+            sample_ids=ext.result.sample_ids,
+            sample_roles=ext.result.sample_roles,
+            dilution_factors=dil_factors,
+        )
         paths["summary"].write_text(json.dumps(summary_data, indent=2), encoding="utf-8")
 
     print(json.dumps(summary_data, indent=2), flush=True)
@@ -247,6 +437,16 @@ def cmd_fetch_mtbls(args: argparse.Namespace) -> None:
         print(f"Synced raw mzMLs to {s3_dst}", flush=True)
 
 
+def cmd_fetch_mt02(args: argparse.Namespace) -> None:
+    raw_dir = Path(args.work_dir) / "raw" / "MT02"
+    files = _fetch_mt02_dataset(raw_dir)
+    print(f"Ready: {len(files)} MT02 Orbitrap HILIC+ mzML files in {raw_dir}", flush=True)
+    if args.upload_s3:
+        s3_dst = f"{args.s3_prefix.rstrip('/')}/raw/MT02"
+        _sync_s3(str(raw_dir), s3_dst)
+        print(f"Synced MT02 raw mzMLs to {s3_dst}", flush=True)
+
+
 def main() -> None:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--s3-prefix", default=DEFAULT_S3_PREFIX, help="Base S3 prefix for ChromaFM data.")
@@ -260,6 +460,7 @@ def main() -> None:
     p_syn.add_argument("--n-bio", type=int, default=12)
     p_syn.add_argument("--n-qc", type=int, default=6)
     p_syn.add_argument("--n-peaks", type=int, default=20)
+    p_syn.add_argument("--intensity-scale", type=float, default=25.0, help="Scale intensities to Orbitrap range.")
     p_syn.add_argument("--workers", type=int, default=4)
     p_syn.add_argument("--seed", type=int, default=42)
     p_syn.add_argument("--compare-asari", action="store_true")
@@ -269,6 +470,7 @@ def main() -> None:
     p_run = sub.add_parser("run", parents=[common], help="Run Phase 1 extraction on a local or s3:// mzML directory.")
     p_run.add_argument("--input", required=True, help="Local directory or s3:// URI containing mzML files.")
     p_run.add_argument("--study-id", required=True, help="Study identifier.")
+    p_run.add_argument("--polarity", choices=["auto", "positive", "negative"], default="auto")
     p_run.add_argument("--min-dqs", type=float, default=0.20)
     p_run.add_argument("--workers", type=int, default=4)
     p_run.add_argument("--compare-asari", action="store_true")
@@ -281,6 +483,10 @@ def main() -> None:
     p_fetch.add_argument("--filter", default=None, help="Optional filename substring filter (e.g. POS or HILIC).")
     p_fetch.add_argument("--upload-s3", action="store_true")
     p_fetch.set_defaults(func=cmd_fetch_mtbls)
+
+    p_mt02 = sub.add_parser("fetch-mt02", parents=[common], help="Download Shuzhao Li Lab MT02 Orbitrap HILIC+ mzMLs.")
+    p_mt02.add_argument("--upload-s3", action="store_true")
+    p_mt02.set_defaults(func=cmd_fetch_mt02)
 
     args = parser.parse_args()
     args.func(args)
