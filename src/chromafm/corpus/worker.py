@@ -94,6 +94,45 @@ def s3_upload_dir(local_dir: Path, s3_prefix: str) -> str:
     return prefix
 
 
+def list_corpus_summaries(corpus_location: str) -> list[dict[str, object]]:
+    """Load every `<unit_id>/summary.json` from an s3:// corpus prefix or local directory."""
+    summaries: list[dict[str, object]] = []
+    if corpus_location.startswith("s3://"):
+        import boto3  # type: ignore[import-not-found]
+
+        bucket, base_key = _parse_s3_uri(corpus_location)
+        prefix = f"{base_key}/" if base_key else ""
+        client = boto3.client("s3")
+        paginator = client.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+            for obj in page.get("Contents", []):
+                key = str(obj["Key"])
+                if not key.endswith("/summary.json") or "/_logs/" in key:
+                    continue
+                body = client.get_object(Bucket=bucket, Key=key)["Body"].read().decode("utf-8", errors="ignore")
+                try:
+                    rec = json.loads(body)
+                    if isinstance(rec, dict):
+                        rec.setdefault("unit_id", key.rsplit("/", 2)[-2])
+                        summaries.append(rec)
+                except Exception:
+                    continue
+        return sorted(summaries, key=lambda r: str(r.get("unit_id", "")))
+
+    root = Path(corpus_location)
+    if not root.exists():
+        return []
+    for p in sorted(root.glob("*/summary.json")):
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(rec, dict):
+                rec.setdefault("unit_id", p.parent.name)
+                summaries.append(rec)
+        except Exception:
+            continue
+    return summaries
+
+
 def _quick_check_is_profile(mzml_path: Path) -> bool:
     """Inspect the first 3 spectra of a local mzML to determine if it is profile-mode (MS:1000128)."""
     import gzip

@@ -99,8 +99,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--instance-type",
-        default="ml.c6i.4xlarge",
-        help="CPU instance type (ml.c6i.4xlarge = 16 vCPU / 32 GiB, ml.c6i.8xlarge = 32 vCPU / 64 GiB).",
+        default="ml.m5.4xlarge",
+        help="CPU instance type (ml.m5.4xlarge = 16 vCPU / 64 GiB, ml.c5.4xlarge = 16 vCPU / 32 GiB).",
     )
     parser.add_argument("--num-shards", type=int, default=2, help="Number of parallel Processing Jobs to launch.")
     parser.add_argument("--volume-size-gb", type=int, default=60, help="Ephemeral EBS volume size per job.")

@@ -13,7 +13,7 @@ from rich.table import Table
 from chromafm import __version__
 from chromafm.corpus.metabolights import harvest_metabolights_study, list_public_metabolights_studies
 from chromafm.corpus.schema import RunMetadata, dataframe_to_runs, runs_to_dataframe, summarize_study_assays
-from chromafm.corpus.worker import process_catalog_shard, s3_download_file, s3_upload_file
+from chromafm.corpus.worker import list_corpus_summaries, process_catalog_shard, s3_download_file, s3_upload_file
 from chromafm.extractor.pipeline import extract_directory
 
 app = typer.Typer(
@@ -310,6 +310,55 @@ def stream_corpus(
     skipped = sum(1 for r in results if str(r.get("status", "")).startswith("skipped"))
     err = sum(1 for r in results if r.get("status") == "error")
     console.print(f"[bold green]Shard {shard_index}/{num_shards} finished: ok={ok}, skipped={skipped}, error={err}[/bold green]")
+
+
+@app.command("corpus-status")
+def corpus_status(
+    corpus_location: Annotated[
+        str,
+        typer.Argument(help="Local corpus dir or s3://.../corpus prefix."),
+    ] = "s3://sagemaker-eu-central-2-302263068870/mohsen_folder/chromafm/corpus",
+) -> None:
+    """Summarize all extracted Phase 1 study-assays currently stored in S3 or locally."""
+    recs = list_corpus_summaries(corpus_location)
+    if not recs:
+        console.print(f"[yellow]No extracted study-assays found under {corpus_location}[/yellow]")
+        return
+
+    tot_runs = sum(int(r.get("n_runs", 0)) for r in recs)
+    tot_feats = sum(int(r.get("n_features", 0)) for r in recs)
+    tot_ms2 = sum(int(r.get("n_paired_ms2", 0)) for r in recs)
+    studies = {str(r.get("study_id", "")) for r in recs if r.get("study_id")}
+
+    tbl = Table(title=f"ChromaFM Extracted Corpus ({len(recs)} assays / {len(studies)} studies)")
+    for col in ("unit_id", "runs", "features", "ms2", "qc_rsd_hq", "fwhm_s", "ppm", "wall_s", "mode"):
+        tbl.add_column(col)
+
+    for r in recs:
+        qc = r.get("pooled_qc_median_rsd_hq")
+        qc_str = f"{float(qc) * 100:.1f}%" if isinstance(qc, (int, float)) else "-"
+        met = r.get("metrology") if isinstance(r.get("metrology"), dict) else {}
+        tim = r.get("timings_sec") if isinstance(r.get("timings_sec"), dict) else {}
+        fwhm = met.get("median_fwhm_sec")
+        ppm = met.get("mass_error_ppm_median")
+        wall = tim.get("wall_total") or tim.get("total")
+        mode = "profile" if r.get("was_profile") else "centroid"
+        tbl.add_row(
+            str(r.get("unit_id", "-"))[:54],
+            str(r.get("n_runs", 0)),
+            f"{int(r.get('n_features', 0)):,}",
+            f"{int(r.get('n_paired_ms2', 0)):,}",
+            qc_str,
+            f"{float(fwhm):.1f}" if isinstance(fwhm, (int, float)) else "-",
+            f"{float(ppm):.2f}" if isinstance(ppm, (int, float)) else "-",
+            f"{float(wall):.0f}" if isinstance(wall, (int, float)) else "-",
+            mode,
+        )
+    console.print(tbl)
+    console.print(
+        f"[bold cyan]Totals:[/bold cyan] {len(recs)} assays | {len(studies)} studies | "
+        f"{tot_runs:,} runs | {tot_feats:,} consensus features | {tot_ms2:,} paired DDA MS2 spectra"
+    )
 
 
 if __name__ == "__main__":
