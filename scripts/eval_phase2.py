@@ -272,8 +272,70 @@ def evaluate_checkpoint(
     if pairs_path is not None and pairs_path.exists():
         pdf = pd.read_parquet(pairs_path)
         if not pdf.empty:
+            # Also encode any reference-study partner paired with a held-out study (strictly MS1-only, never trained on this pair!)
+            partner_studies: set[str] = set()
+            for row in pdf.itertuples(index=False):
+                sa, sb = str(row.study_a), str(row.study_b)
+                if not allowed or (sa in allowed or sb in allowed):
+                    if str(row.unit_a) not in unit_feat_sum:
+                        partner_studies.add(sa)
+                    if str(row.unit_b) not in unit_feat_sum:
+                        partner_studies.add(sb)
+            if partner_studies:
+                p_ds = DiskBackedChromaFMDataset.from_assay_dirs(
+                    assay_dirs,
+                    allowed_studies=partner_studies,
+                    max_tokens=max_tokens,
+                    min_dqs=min_dqs,
+                    token_cache_dir=cdir / "_token_shards",
+                )
+                if len(p_ds) > 0:
+                    p_loader = DataLoader(
+                        p_ds,
+                        batch_size=16,
+                        shuffle=False,
+                        collate_fn=make_collate_fn(p_ds, mask_ratio=0.0, ms2_embed_dim=cfg.ms2_embed_dim, training=False),
+                    )
+                    p_cur = 0
+                    for pbatch in p_loader:
+                        pb = pbatch["mz"].shape[0]
+                        pbdev = {k: v.to(device, non_blocking=True) for k, v in pbatch.items()}
+                        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                            pout = model(
+                                mz=pbdev["mz"],
+                                kmd=pbdev["kmd"],
+                                relative_rt=pbdev["relative_rt"],
+                                abundance=pbdev["abundance"],
+                                dqs=pbdev["dqs"],
+                                eic_patches=pbdev["eic_patches"],
+                                iso_features=pbdev["iso_features"],
+                                token_mask=pbdev["token_mask"],
+                                analyzer_id=pbdev["analyzer_id"],
+                                polarity_id=pbdev["polarity_id"],
+                                chrom_id=pbdev["chrom_id"],
+                                abundance_mask=None,
+                                grl_lambda=0.0,
+                            )
+                        pz_np = pout.feature_embeddings.float().cpu().numpy()
+                        for off in range(pb):
+                            ps = p_ds[p_cur + off]
+                            puid = ps.unit_id or f"{ps.study_id}__{ps.assay_id}"
+                            if ps.feature_ids:
+                                for j, fid in enumerate(ps.feature_ids):
+                                    vec = pz_np[off, j]
+                                    if fid not in unit_feat_sum[puid]:
+                                        unit_feat_sum[puid][fid] = vec.copy()
+                                        unit_feat_mz[puid][fid] = float(ps.mz[j])
+                                    else:
+                                        unit_feat_sum[puid][fid] += vec
+                                    unit_feat_cnt[puid][fid] += 1
+                        p_cur += pb
+
             for (ua, ub), grp in pdf.groupby(["unit_a", "unit_b"]):
                 ua_s, ub_s = str(ua), str(ub)
+                sa_s, sb_s = ua_s.split("__", 1)[0], ub_s.split("__", 1)[0]
+                if allowed and (sa_s not in allowed and sb_s not in allowed):
+                    continue
                 if ua_s not in unit_feat_sum or ub_s not in unit_feat_sum:
                     continue
                 fa_ids = sorted(unit_feat_sum[ua_s].keys())
