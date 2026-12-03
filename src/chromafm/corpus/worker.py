@@ -304,7 +304,7 @@ def process_study_assay(
     allow_profile: bool = True,
     workers: int = 4,
     download_workers: int = 3,
-    min_dqs: float = 0.20,
+    min_dqs: float = 0.40,
     skip_existing: bool = True,
     keep_raw: bool = False,
 ) -> dict[str, object]:
