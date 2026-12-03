@@ -63,9 +63,24 @@ def main() -> None:
 
     from chromafm.corpus.worker import process_catalog_shard
 
-    n_workers = args.workers if args.workers > 0 else min(max(1, os.cpu_count() or 4), 12)
+    n_cpus = max(1, os.cpu_count() or 4)
+    total_ram_gb = 64.0
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_sz = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page_sz > 0:
+            total_ram_gb = (pages * page_sz) / (1024.0**3)
+    except (AttributeError, ValueError, OSError):
+        pass
+    # Keep ~5 GiB RAM budget per forked Phase 1 worker so 32 GiB c5.4xlarge nodes never OOM.
+    ram_capped_workers = max(2, int(total_ram_gb // 5.0))
+    n_workers = args.workers if args.workers > 0 else min(n_cpus, ram_capped_workers, 12)
     work_dir = "/opt/ml/processing/work" if Path("/opt/ml/processing").exists() else "/tmp/chromafm_proc"
-    print(f"[entrypoint] shard={args.shard_index}/{args.num_shards} workers={n_workers} work_dir={work_dir}", flush=True)
+    print(
+        f"[entrypoint] shard={args.shard_index}/{args.num_shards} "
+        f"cpus={n_cpus} ram_gb={total_ram_gb:.1f} workers={n_workers} work_dir={work_dir}",
+        flush=True,
+    )
     process_catalog_shard(
         runs_catalog_path=args.runs_catalog,
         s3_corpus_prefix=args.s3_corpus_prefix,
