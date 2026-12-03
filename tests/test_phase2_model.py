@@ -1,0 +1,214 @@
+"""Unit tests for Phase 2 continuous-physics tokenizer, Sinkhorn OT alignment, Set Transformer, and guardrailed losses."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from chromafm.benchmarks.synthetic import generate_synthetic_cohort
+from chromafm.extractor.io import write_mzml
+from chromafm.extractor.pipeline import extract_directory
+from chromafm.model.alignment import align_feature_sets_sinkhorn, evaluate_zero_shot_alignment
+from chromafm.model.tokenizer import compute_kendrick_mass_defect, tokenize_extracted_assay
+
+
+def test_tokenize_extracted_assay_and_within_study_scaling(tmp_path: Path) -> None:
+    cohort = generate_synthetic_cohort(
+        n_bio=3,
+        n_qc=2,
+        dilution_factors=(),
+        n_blank=1,
+        n_background_peaks=5,
+        seed=99,
+    )
+    raw_dir = tmp_path / "raw"
+    for r in cohort.runs:
+        write_mzml(r, raw_dir / f"{r.run_id}.mzML", compress=True)
+
+    out_dir = tmp_path / "MTBLS_P2__rp_pos"
+    extract_directory(raw_dir, out_dir, study_id="MTBLS_P2", assay_id="rp_pos", max_workers=1)
+
+    tokens = tokenize_extracted_assay(out_dir, max_tokens=64, min_dqs=0.20, include_blanks=False)
+    # 3 bio + 2 QC = 5 runs (1 blank excluded)
+    assert len(tokens) == 5
+    for tok in tokens:
+        assert tok.study_id == "MTBLS_P2"
+        assert tok.role != "blank"
+        m = tok.mz.shape[0]
+        assert m > 0
+        assert tok.kmd is not None and np.all((tok.kmd >= -0.51) & (tok.kmd <= 0.51))
+        assert float(np.min(tok.relative_rt)) >= 0.0 and float(np.max(tok.relative_rt)) <= 1.0
+        assert tok.eic_patches is not None and tok.eic_patches.shape == (m, 32)
+        assert tok.isotope_features is not None and tok.isotope_features.shape == (m, 8)
+        assert np.all(np.isfinite(tok.normalized_abundance))
+
+
+def test_sinkhorn_alignment_isomer_disambiguation_and_dustbin() -> None:
+    rng = np.random.default_rng(7)
+    # 2 exact-mass structural isomers at m/z 205.0972 + 1 distinct molecule + 1 unmatched study-A ion
+    mz_a = np.array([205.0972, 205.0973, 312.1450, 450.2000], dtype=np.float64)
+    mz_b = np.array([205.0978, 205.0971, 312.1460, 588.3100], dtype=np.float64)
+
+    # Distinct normalized contextual embeddings; B[0] matches A[1], B[1] matches A[0], B[2] matches A[2]
+    v0 = rng.standard_normal(32)
+    v1 = rng.standard_normal(32)
+    v2 = rng.standard_normal(32)
+    v_a3 = rng.standard_normal(32)
+    v_b3 = rng.standard_normal(32)
+
+    emb_a = np.stack([v0, v1, v2, v_a3], axis=0)
+    emb_b = np.stack([v1 + 0.05 * rng.standard_normal(32), v0 + 0.05 * rng.standard_normal(32), v2 + 0.05 * rng.standard_normal(32), v_b3], axis=0)
+
+    matches = align_feature_sets_sinkhorn(
+        mz_a,
+        emb_a,
+        mz_b,
+        emb_b,
+        feature_ids_a=["FA0", "FA1", "FA2", "FA3_unmatched"],
+        feature_ids_b=["FB0", "FB1", "FB2", "FB3_unmatched"],
+        mass_tol_ppm=10.0,
+    )
+    paired = {(m.feature_a, m.feature_b) for m in matches}
+    assert ("FA0", "FB1") in paired
+    assert ("FA1", "FB0") in paired
+    assert ("FA2", "FB2") in paired
+    assert all(m.feature_a != "FA3_unmatched" for m in matches)
+
+    metrics = evaluate_zero_shot_alignment(
+        mz_a,
+        emb_a,
+        mz_b,
+        emb_b,
+        ["FA0", "FA1", "FA2", "FA3_unmatched"],
+        ["FB0", "FB1", "FB2", "FB3_unmatched"],
+        ground_truth_pairs={("FA0", "FB1"), ("FA1", "FB0"), ("FA2", "FB2")},
+    )
+    assert metrics["recall_at_1"] == pytest.approx(1.0)
+    assert metrics["mrr"] == pytest.approx(1.0)
+
+
+def test_kendrick_mass_defect_homologous_series() -> None:
+    # CH2 homologous lipid series must share identical CH2 Kendrick Mass Defect!
+    ch2 = 14.01565
+    series = np.array([300.2897, 300.2897 + ch2, 300.2897 + 2 * ch2], dtype=np.float64)
+    kmd = compute_kendrick_mass_defect(series)
+    assert np.allclose(kmd, kmd[0], atol=1e-5)
+
+
+def test_strict_study_level_split_and_pytorch_model() -> None:
+    torch = pytest.importorskip("torch")
+    from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
+    from chromafm.model.dataset import split_studies_strict
+    from chromafm.model.losses import ChromaFMMultiTaskLoss, within_study_phenotype_loss
+
+    # 1. Strict study-level split: disjoint sets covering all studies
+    sids = [f"MTBLS{i}" for i in range(1, 21)]
+    splits = split_studies_strict(sids, val_frac=0.15, test_frac=0.15, seed=42)
+    assert splits["train"].isdisjoint(splits["val"])
+    assert splits["train"].isdisjoint(splits["test"])
+    assert splits["val"].isdisjoint(splits["test"])
+    assert splits["train"] | splits["val"] | splits["test"] == set(sids)
+
+    # 2. GUARDRAIL TEST: Single-phenotype studies (Study 0 = all cancer, Study 1 = all healthy) MUST give 0.0 phenotype loss!
+    emb = torch.nn.functional.normalize(torch.randn(6, 32, requires_grad=True), dim=-1)
+    study_ids_confounded = torch.tensor([0, 0, 0, 1, 1, 1])
+    assay_ids_confounded = torch.tensor([0, 0, 0, 1, 1, 1])
+    pheno_confounded = torch.tensor([0, 0, 0, 1, 1, 1])
+    loss_conf = within_study_phenotype_loss(emb, study_ids_confounded, assay_ids_confounded, pheno_confounded)
+    assert float(loss_conf.item()) == pytest.approx(0.0)
+
+    # Same study containing BOTH cases (0) and controls (1) MUST produce positive finite loss!
+    pheno_within = torch.tensor([0, 0, 1, 1, 0, 1])
+    study_within = torch.tensor([0, 0, 0, 0, 1, 1])
+    assay_within = torch.tensor([0, 0, 0, 0, 1, 1])
+    loss_valid = within_study_phenotype_loss(emb, study_within, assay_within, pheno_within)
+    assert float(loss_valid.item()) > 0.0
+
+    # 3. Full forward/backward + permutation invariance of Set Transformer sample_embedding!
+    cfg = ChromaFMConfig.preset("tiny", ms2_embed_dim=64, n_studies_adv=16)
+    model = ChromaFMModel(cfg)
+    model.eval()
+    b, m = 4, 24
+    mz = torch.rand(b, m) * 700.0 + 100.0
+    kmd = torch.rand(b, m) - 0.5
+    rel_rt = torch.rand(b, m)
+    abund = torch.randn(b, m)
+    dqs = torch.rand(b, m) * 0.5 + 0.5
+    eic = torch.rand(b, m, 32)
+    iso = torch.rand(b, m, 8)
+    tok_mask = torch.ones(b, m, dtype=torch.bool)
+    abund_mask = torch.zeros(b, m, dtype=torch.bool)
+    abund_mask[:, :4] = True
+    ana = torch.tensor([1, 1, 2, 2])
+    pol = torch.tensor([1, 2, 1, 2])
+    chr_id = torch.tensor([1, 1, 2, 2])
+
+    out1 = model(
+        mz=mz,
+        kmd=kmd,
+        relative_rt=rel_rt,
+        abundance=abund,
+        dqs=dqs,
+        eic_patches=eic,
+        iso_features=iso,
+        token_mask=tok_mask,
+        analyzer_id=ana,
+        polarity_id=pol,
+        chrom_id=chr_id,
+        abundance_mask=None,
+    )
+    perm = torch.randperm(m)
+    out2 = model(
+        mz=mz[:, perm],
+        kmd=kmd[:, perm],
+        relative_rt=rel_rt[:, perm],
+        abundance=abund[:, perm],
+        dqs=dqs[:, perm],
+        eic_patches=eic[:, perm],
+        iso_features=iso[:, perm],
+        token_mask=tok_mask[:, perm],
+        analyzer_id=ana,
+        polarity_id=pol,
+        chrom_id=chr_id,
+        abundance_mask=None,
+    )
+    # Exact permutation invariance of sample_embedding h_bio!
+    assert torch.allclose(out1.sample_embedding, out2.sample_embedding, atol=1e-4)
+
+    # Full multi-task backward pass
+    model.train()
+    out_tr = model(
+        mz=mz,
+        kmd=kmd,
+        relative_rt=rel_rt,
+        abundance=abund,
+        dqs=dqs,
+        eic_patches=eic,
+        iso_features=iso,
+        token_mask=tok_mask,
+        analyzer_id=ana,
+        polarity_id=pol,
+        chrom_id=chr_id,
+        abundance_mask=abund_mask,
+    )
+    crit = ChromaFMMultiTaskLoss()
+    loss, mdict = crit(
+        out_tr,
+        target_abundance=abund,
+        abundance_mask=abund_mask,
+        token_mask=tok_mask,
+        study_int_ids=torch.tensor([0, 0, 1, 1]),
+        assay_int_ids=torch.tensor([0, 1, 2, 3]),
+        biospecimen_int_ids=torch.tensor([0, 0, 1, 1]),
+        is_pooled_qc=torch.tensor([True, True, False, False]),
+        phenotype_int_ids=torch.tensor([0, 0, 0, 1]),
+        target_ms2=torch.randn(b, m, 64),
+        paired_ms2_mask=abund_mask,
+    )
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert mdict["loss_abund"] > 0.0
+    assert mdict["loss_ms2"] > 0.0
+    assert mdict["loss_twin"] > 0.0

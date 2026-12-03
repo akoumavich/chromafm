@@ -1,0 +1,390 @@
+"""Phase 2 L4 GPU pretraining script for ChromaFM Dual-Level Continuous-Token Set Transformer.
+
+Supports:
+  - Direct syncing from S3 corpus (`s3://.../chromafm/corpus`) or local extracted corpus
+  - Strict study-level train/val/test splits (never random sample splits)
+  - CUDA bf16 FlashAttention (`F.scaled_dot_product_attention`) tailored for NVIDIA L4 (24 GiB VRAM)
+  - All 6 self-supervised & weakly-supervised guardrailed objectives
+  - Zero-shot held-out study validation (masked abundance R^2, Pooled-QC cosine stability, Twin Recall@1)
+  - Checkpoint saving locally & optional upload to S3
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+
+from chromafm.corpus.worker import s3_upload_file
+from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
+from chromafm.model.dataset import (
+    ChromaFMDataset,
+    StudyAwareBatchSampler,
+    make_collate_fn,
+    split_studies_strict,
+    sync_corpus_for_training,
+)
+from chromafm.model.losses import ChromaFMMultiTaskLoss, LossWeights
+from chromafm.model.tokenizer import SampleFeatureTokens, compute_kendrick_mass_defect
+
+DEFAULT_S3_CORPUS = "s3://sagemaker-eu-central-2-302263068870/mohsen_folder/chromafm/corpus"
+DEFAULT_S3_CKPT = "s3://sagemaker-eu-central-2-302263068870/mohsen_folder/chromafm/checkpoints"
+
+
+def _make_synthetic_dataset(n_studies: int = 6, runs_per_study: int = 12, n_tokens: int = 128, ms2_dim: int = 256) -> ChromaFMDataset:
+    """Create a realistic multi-study synthetic dataset for fast L4/CPU end-to-end smoke testing."""
+    rng = np.random.default_rng(42)
+    samples: list[SampleFeatureTokens] = []
+    for s_idx in range(n_studies):
+        sid = f"SYNTH_STUDY_{s_idx:02d}"
+        base_mz = rng.uniform(100.0, 900.0, size=n_tokens).astype(np.float32)
+        base_kmd = compute_kendrick_mass_defect(base_mz)
+        base_ms2 = rng.standard_normal((n_tokens, ms2_dim)).astype(np.float32)
+        base_ms2 /= np.maximum(np.linalg.norm(base_ms2, axis=1, keepdims=True), 1e-12)
+        for pol in (1, 2):
+            aid = f"assay_{'pos' if pol == 1 else 'neg'}"
+            for r_i in range(runs_per_study // 2):
+                role = "pooled_qc" if r_i < 2 else "biological"
+                pheno = None if role == "pooled_qc" else ("case" if r_i % 2 == 0 else "control")
+                shift = 0.6 if pheno == "case" else -0.6 if pheno == "control" else 0.0
+                abund = (rng.standard_normal(n_tokens) * 0.4 + shift * (np.arange(n_tokens) < 16)).astype(np.float32)
+                t_grid = np.linspace(-3.0, 3.0, 32, dtype=np.float32)
+                eic = np.exp(-0.5 * t_grid[None, :] ** 2).repeat(n_tokens, axis=0)
+                samples.append(
+                    SampleFeatureTokens(
+                        run_id=f"{sid}_{aid}_r{r_i:02d}",
+                        study_id=sid,
+                        assay_id=aid,
+                        unit_id=f"{sid}__{aid}",
+                        mz=base_mz + rng.normal(0, 1e-4, size=n_tokens).astype(np.float32),
+                        kmd=base_kmd,
+                        relative_rt=np.linspace(0.0, 1.0, n_tokens, dtype=np.float32),
+                        normalized_abundance=abund,
+                        dqs_score=rng.uniform(0.6, 1.0, size=n_tokens).astype(np.float32),
+                        eic_patches=eic,
+                        isotope_features=rng.uniform(0.0, 1.0, size=(n_tokens, 8)).astype(np.float32),
+                        paired_ms2_embeddings=base_ms2,
+                        paired_ms2_mask=(np.arange(n_tokens) < n_tokens // 4),
+                        modality_ids={"analyzer": 1 + (s_idx % 2), "polarity": pol, "chromatography": 1 + (s_idx % 2)},
+                        biospecimen_id=f"BIO_{r_i:02d}" if role == "biological" else None,
+                        role=role,
+                        phenotype_label=pheno,
+                    )
+                )
+    return ChromaFMDataset(samples)
+
+
+@torch.no_grad()
+def evaluate_heldout_studies(
+    model: ChromaFMModel,
+    dataset: ChromaFMDataset,
+    *,
+    device: torch.device,
+    use_bf16: bool,
+    ms2_embed_dim: int,
+    batch_size: int = 16,
+) -> dict[str, float]:
+    """Evaluate zero-shot generalization on strictly held-out validation/test studies."""
+    if len(dataset) == 0:
+        return {}
+
+    model.eval()
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        collate_fn=make_collate_fn(dataset, mask_ratio=0.15, ms2_embed_dim=ms2_embed_dim, training=True),
+    )
+
+    preds_all: list[np.ndarray] = []
+    targs_all: list[np.ndarray] = []
+    embs_all: list[np.ndarray] = []
+    meta_studies: list[str] = []
+    meta_assays: list[str] = []
+    meta_bios: list[str | None] = []
+    meta_roles: list[str] = []
+
+    idx_cursor = 0
+    for batch in loader:
+        b = batch["mz"].shape[0]
+        batch_dev = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            out = model(
+                mz=batch_dev["mz"],
+                kmd=batch_dev["kmd"],
+                relative_rt=batch_dev["relative_rt"],
+                abundance=batch_dev["abundance"],
+                dqs=batch_dev["dqs"],
+                eic_patches=batch_dev["eic_patches"],
+                iso_features=batch_dev["iso_features"],
+                token_mask=batch_dev["token_mask"],
+                analyzer_id=batch_dev["analyzer_id"],
+                polarity_id=batch_dev["polarity_id"],
+                chrom_id=batch_dev["chrom_id"],
+                abundance_mask=batch_dev["abundance_mask"],
+                grl_lambda=0.0,
+            )
+        active = (batch_dev["abundance_mask"] & batch_dev["token_mask"]).cpu().numpy()
+        if np.any(active):
+            preds_all.append(out.pred_abundance.float().cpu().numpy()[active])
+            targs_all.append(batch["abundance"].numpy()[active])
+        embs_all.append(out.sample_embedding.float().cpu().numpy())
+        for offset in range(b):
+            s = dataset.samples[idx_cursor + offset]
+            meta_studies.append(s.study_id)
+            meta_assays.append(s.assay_id)
+            meta_bios.append(s.biospecimen_id)
+            meta_roles.append(s.role)
+        idx_cursor += b
+
+    metrics: dict[str, float] = {}
+    if preds_all:
+        y_pred = np.concatenate(preds_all)
+        y_true = np.concatenate(targs_all)
+        ss_res = float(np.sum((y_true - y_pred) ** 2))
+        ss_tot = float(np.sum((y_true - np.mean(y_true)) ** 2))
+        metrics["val_masked_r2"] = round(1.0 - ss_res / max(ss_tot, 1e-12), 4)
+        metrics["val_masked_mae"] = round(float(np.mean(np.abs(y_true - y_pred))), 4)
+
+    embs = np.concatenate(embs_all, axis=0)
+    # 1. Held-out Pooled-QC pairwise cosine stability
+    qc_cos: list[float] = []
+    for sid in sorted(set(meta_studies)):
+        q_idx = [i for i in range(len(embs)) if meta_studies[i] == sid and meta_roles[i] == "pooled_qc"]
+        if len(q_idx) >= 2:
+            sub = embs[q_idx]
+            cmat = sub @ sub.T
+            triu = cmat[np.triu_indices(len(q_idx), k=1)]
+            qc_cos.extend(triu.tolist())
+    if qc_cos:
+        metrics["val_qc_cosine"] = round(float(np.mean(qc_cos)), 4)
+
+    # 2. Held-out Multi-Method Twin Retrieval Recall@1 (same biospecimen across different assays)
+    twin_hits = 0
+    twin_total = 0
+    for i in range(len(embs)):
+        if not meta_bios[i]:
+            continue
+        partners = [
+            j
+            for j in range(len(embs))
+            if j != i and meta_studies[j] == meta_studies[i] and meta_bios[j] == meta_bios[i] and meta_assays[j] != meta_assays[i]
+        ]
+        if not partners:
+            continue
+        cand = [j for j in range(len(embs)) if meta_studies[j] == meta_studies[i] and meta_assays[j] != meta_assays[i]]
+        if len(cand) < 2:
+            continue
+        sims = embs[cand] @ embs[i]
+        top1 = cand[int(np.argmax(sims))]
+        twin_total += 1
+        if top1 in partners:
+            twin_hits += 1
+    if twin_total > 0:
+        metrics["val_twin_r1"] = round(twin_hits / float(twin_total), 4)
+        metrics["val_twin_n"] = float(twin_total)
+
+    return metrics
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Pretrain ChromaFM Phase 2 Foundation Model on L4 GPU or CPU.")
+    parser.add_argument("--corpus", default=DEFAULT_S3_CORPUS, help="Local corpus dir or s3://.../corpus prefix.")
+    parser.add_argument("--cache-dir", default="/tmp/chromafm_train_cache", help="Local cache for synced S3 corpus files.")
+    parser.add_argument("--output-dir", default="/tmp/chromafm_phase2_run", help="Local checkpoint & log directory.")
+    parser.add_argument("--s3-checkpoint-prefix", default=None, help=f"Optional S3 prefix (e.g. {DEFAULT_S3_CKPT}/run1).")
+    parser.add_argument("--preset", default="small", choices=["tiny", "small", "base", "large"])
+    parser.add_argument("--max-tokens", type=int, default=1024, help="Max high-DQS feature tokens per sample.")
+    parser.add_argument("--min-dqs", type=float, default=0.35, help="Minimum DQS filter to drop Orbitrap/TOF grass.")
+    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--studies-per-batch", type=int, default=2)
+    parser.add_argument("--samples-per-study", type=int, default=8)
+    parser.add_argument("--batches-per-epoch", type=int, default=0, help="0 = auto from dataset size.")
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--weight-decay", type=float, default=0.05)
+    parser.add_argument("--mask-ratio", type=float, default=0.15)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--synthetic-smoke", action="store_true", help="Run fast synthetic multi-study smoke test.")
+    args = parser.parse_args()
+
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    print(f"Device: {device} | bf16={use_bf16} | preset={args.preset}", flush=True)
+
+    if args.synthetic_smoke:
+        full_ds = _make_synthetic_dataset()
+        splits = split_studies_strict([s.study_id for s in full_ds.samples], seed=args.seed)
+        train_ds = ChromaFMDataset([s for s in full_ds.samples if s.study_id in splits["train"]])
+        val_ds = ChromaFMDataset([s for s in full_ds.samples if s.study_id in splits["val"]])
+    else:
+        assay_dirs = sync_corpus_for_training(args.corpus, cache_dir=args.cache_dir)
+        if not assay_dirs:
+            raise RuntimeError(f"No extracted study-assays found under {args.corpus}")
+        all_study_ids = [d.name.split("__", 1)[0] for d in assay_dirs]
+        splits = split_studies_strict(all_study_ids, seed=args.seed)
+        print(
+            f"Strict study-level split: train={sorted(splits['train'])}, "
+            f"val={sorted(splits['val'])}, test={sorted(splits['test'])}",
+            flush=True,
+        )
+        train_ds = ChromaFMDataset.from_assay_dirs(
+            assay_dirs, allowed_studies=splits["train"], max_tokens=args.max_tokens, min_dqs=args.min_dqs
+        )
+        val_ds = ChromaFMDataset.from_assay_dirs(
+            assay_dirs, allowed_studies=splits["val"], max_tokens=args.max_tokens, min_dqs=args.min_dqs
+        )
+
+    print(
+        f"Loaded train={len(train_ds)} runs ({len(train_ds.study_to_int)} studies) | "
+        f"val={len(val_ds)} runs ({len(val_ds.study_to_int)} studies)",
+        flush=True,
+    )
+    if len(train_ds) < 2:
+        raise RuntimeError("Need at least 2 training runs to run Phase 2 pretraining.")
+
+    ms2_dim = train_ds.ms2_embed_dim
+    cfg = ChromaFMConfig.preset(
+        args.preset,
+        ms2_embed_dim=ms2_dim,
+        n_studies_adv=max(64, len(train_ds.study_to_int) + 16),
+    )
+    model = ChromaFMModel(cfg).to(device)
+    n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"ChromaFMModel ({args.preset}): {n_params / 1e6:.2f}M trainable parameters | ms2_dim={ms2_dim}", flush=True)
+
+    criterion = ChromaFMMultiTaskLoss(LossWeights())
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.95))
+
+    sampler = StudyAwareBatchSampler(
+        train_ds,
+        studies_per_batch=args.studies_per_batch,
+        samples_per_study=args.samples_per_study,
+        batches_per_epoch=args.batches_per_epoch if args.batches_per_epoch > 0 else None,
+        seed=args.seed,
+    )
+    train_loader = DataLoader(
+        train_ds,
+        batch_sampler=sampler,
+        collate_fn=make_collate_fn(train_ds, mask_ratio=args.mask_ratio, ms2_embed_dim=ms2_dim, training=True),
+        num_workers=0,
+    )
+
+    total_steps = max(1, args.epochs * len(train_loader))
+    warmup_steps = max(1, int(0.08 * total_steps))
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    history: list[dict[str, float]] = []
+    step = 0
+    best_val_r2 = -1e9
+
+    for epoch in range(1, args.epochs + 1):
+        t0 = time.perf_counter()
+        sampler.set_epoch(epoch)
+        model.train()
+        ep_metrics: dict[str, list[float]] = {}
+
+        for batch in train_loader:
+            step += 1
+            # Warmup + cosine LR schedule
+            if step <= warmup_steps:
+                lr_scale = step / float(warmup_steps)
+            else:
+                prog = (step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+                lr_scale = 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
+            for pg in optimizer.param_groups:
+                pg["lr"] = args.lr * lr_scale
+
+            # Smoothly ramp GRL adversary weight from 0 -> 0.5 over training
+            grl_lam = 0.5 * (2.0 / (1.0 + math.exp(-5.0 * step / float(total_steps))) - 1.0)
+            batch_dev = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+
+            optimizer.zero_grad(set_to_none=True)
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                out = model(
+                    mz=batch_dev["mz"],
+                    kmd=batch_dev["kmd"],
+                    relative_rt=batch_dev["relative_rt"],
+                    abundance=batch_dev["abundance"],
+                    dqs=batch_dev["dqs"],
+                    eic_patches=batch_dev["eic_patches"],
+                    iso_features=batch_dev["iso_features"],
+                    token_mask=batch_dev["token_mask"],
+                    analyzer_id=batch_dev["analyzer_id"],
+                    polarity_id=batch_dev["polarity_id"],
+                    chrom_id=batch_dev["chrom_id"],
+                    abundance_mask=batch_dev["abundance_mask"],
+                    grl_lambda=grl_lam,
+                )
+                loss, m_dict = criterion(
+                    out,
+                    target_abundance=batch_dev["abundance"],
+                    abundance_mask=batch_dev["abundance_mask"],
+                    token_mask=batch_dev["token_mask"],
+                    study_int_ids=batch_dev["study_int_ids"],
+                    assay_int_ids=batch_dev["assay_int_ids"],
+                    biospecimen_int_ids=batch_dev["biospecimen_int_ids"],
+                    is_pooled_qc=batch_dev["is_pooled_qc"],
+                    phenotype_int_ids=batch_dev["phenotype_int_ids"],
+                    target_ms2=batch_dev["target_ms2"],
+                    paired_ms2_mask=batch_dev["paired_ms2_mask"],
+                )
+
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+
+            for k, v in m_dict.items():
+                ep_metrics.setdefault(k, []).append(v)
+
+        row: dict[str, float] = {"epoch": float(epoch), "epoch_sec": round(time.perf_counter() - t0, 2)}
+        for k, vals in ep_metrics.items():
+            row[k] = round(float(np.mean(vals)), 4)
+
+        val_m = evaluate_heldout_studies(
+            model, val_ds, device=device, use_bf16=use_bf16, ms2_embed_dim=ms2_dim
+        )
+        row.update(val_m)
+        history.append(row)
+        print(
+            f"[Epoch {epoch:03d}/{args.epochs:03d}] {row['epoch_sec']:.1f}s | "
+            f"tot={row['loss_total']:.3f} abund={row['loss_abund']:.3f} ms2={row['loss_ms2']:.3f} "
+            f"twin={row['loss_twin']:.3f} qc={row['loss_qc']:.3f} pheno={row['loss_pheno']:.3f} | "
+            f"val={val_m}",
+            flush=True,
+        )
+
+        val_score = float(val_m.get("val_masked_r2", -row["loss_total"]))
+        if val_score >= best_val_r2:
+            best_val_r2 = val_score
+            ckpt_path = out_dir / "chromafm_best.pt"
+            torch.save(
+                {
+                    "config": asdict(cfg),
+                    "model_state_dict": model.state_dict(),
+                    "epoch": epoch,
+                    "metrics": row,
+                    "splits": {k: sorted(v) for k, v in splits.items()},
+                },
+                ckpt_path,
+            )
+
+    (out_dir / "train_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
+    if args.s3_checkpoint_prefix:
+        prefix = args.s3_checkpoint_prefix.rstrip("/")
+        s3_upload_file(out_dir / "chromafm_best.pt", f"{prefix}/chromafm_best.pt")
+        s3_upload_file(out_dir / "train_history.json", f"{prefix}/train_history.json")
+        print(f"Uploaded checkpoints -> {prefix}/", flush=True)
+
+
+if __name__ == "__main__":
+    main()

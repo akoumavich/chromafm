@@ -1,10 +1,235 @@
-"""Multi-objective pretraining losses for ChromaFM Phase 2.
+"""Phase 2 multi-task pretraining losses strictly enforcing ChromaFM scientific guardrails.
 
-Planned loss suite (see docs/02_architecture_and_roadmap.md):
-  - L1: Masked Abundance & Masked Mass/RT Modeling
-  - L2: Paired DDA MS2 Distillation (frozen DreaMS targets)
-  - L3: Cross-Study Feature Contrastive Loss (MS2 & NIST SRM 1950 anchors)
-  - L4: Same-Sample Multi-Method Twin CLIP (RP-Pos <-> RP-Neg <-> HILIC)
-  - L5: Pooled-QC Invariance + Gradient-Reversal Adversarial Study Erasure
-  - L6: Strictly Within-Study Phenotype Contrast + Global Tissue/Species Heads
+Guardrails enforced by construction:
+1. Disease / phenotype supervision (`within_study_phenotype_loss`) is computed STRICTLY WITHIN
+   each study (cases vs. controls in the same study/assay), preventing study-ID shortcut learning.
+2. Paired DDA MS2 distillation (`ms2_distillation_loss`) operates ONLY on features carrying paired
+   MS2 targets during pretraining; pure MS1 studies contribute cleanly with zero loss.
+3. Sample-level batch invariance combines multi-method twin CLIP (`RP-Pos` <-> `RP-Neg` <-> `HILIC`),
+   within-study Pooled-QC dispersion minimization, and GRL adversarial study erasure.
 """
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from chromafm.model.architecture import ChromaFMOutput
+
+
+@dataclass
+class LossWeights:
+    """Relative weights for ChromaFM Phase 2 multi-task pretraining objectives."""
+
+    masked_abundance: float = 1.0
+    ms2_distillation: float = 1.0
+    twin_clip: float = 0.5
+    qc_invariance: float = 0.25
+    study_adversary: float = 0.20
+    within_study_phenotype: float = 0.50
+    temperature: float = 0.10
+
+
+def masked_abundance_loss(
+    pred_abundance: torch.Tensor,
+    target_abundance: torch.Tensor,
+    abundance_mask: torch.Tensor,
+    token_mask: torch.Tensor,
+) -> torch.Tensor:
+    """L1: Smooth L1 (Huber) reconstruction on masked valid MS1 feature abundances."""
+    active = abundance_mask & token_mask
+    if not bool(active.any()):
+        return pred_abundance.sum() * 0.0
+    return F.smooth_l1_loss(pred_abundance[active], target_abundance[active], beta=0.5)
+
+
+def ms2_distillation_loss(
+    pred_ms2: torch.Tensor,
+    target_ms2: torch.Tensor | None,
+    paired_ms2_mask: torch.Tensor | None,
+    token_mask: torch.Tensor,
+) -> torch.Tensor:
+    """L2: Cosine distillation onto frozen DreaMS MS2 embeddings (training-only)."""
+    if target_ms2 is None or paired_ms2_mask is None:
+        return pred_ms2.sum() * 0.0
+    active = paired_ms2_mask & token_mask
+    if not bool(active.any()):
+        return pred_ms2.sum() * 0.0
+    p = pred_ms2[active]
+    t = F.normalize(target_ms2[active].to(dtype=p.dtype), p=2, dim=-1)
+    cos = torch.sum(p * t, dim=-1)
+    return torch.mean(1.0 - cos)
+
+
+def multi_method_twin_clip_loss(
+    sample_embedding: torch.Tensor,
+    study_int_ids: torch.Tensor,
+    assay_int_ids: torch.Tensor,
+    biospecimen_int_ids: torch.Tensor,
+    *,
+    temperature: float = 0.10,
+) -> torch.Tensor:
+    """L4: CLIP-style contrastive loss aligning same biospecimen across distinct analytical methods."""
+    b = sample_embedding.shape[0]
+    if b < 2:
+        return sample_embedding.sum() * 0.0
+
+    # Positive pairs: identical (study, biospecimen) with valid biospecimen_id >= 0 and DIFFERENT assay_id
+    valid_bio = biospecimen_int_ids >= 0
+    same_study = study_int_ids[:, None] == study_int_ids[None, :]
+    same_bio = (biospecimen_int_ids[:, None] == biospecimen_int_ids[None, :]) & valid_bio[:, None] & valid_bio[None, :]
+    diff_assay = assay_int_ids[:, None] != assay_int_ids[None, :]
+    pos_mask = same_study & same_bio & diff_assay
+
+    has_pos = pos_mask.any(dim=1)
+    if not bool(has_pos.any()):
+        return sample_embedding.sum() * 0.0
+
+    sim = (sample_embedding @ sample_embedding.T) / max(temperature, 1e-3)
+    eye = torch.eye(b, dtype=torch.bool, device=sample_embedding.device)
+    sim = sim.masked_fill(eye, -1e4)
+
+    log_prob = F.log_softmax(sim, dim=-1)
+    pos_counts = pos_mask.float().sum(dim=-1).clamp(min=1.0)
+    per_anchor = -(log_prob * pos_mask.float()).sum(dim=-1) / pos_counts
+    return per_anchor[has_pos].mean()
+
+
+def pooled_qc_invariance_loss(
+    sample_embedding: torch.Tensor,
+    study_int_ids: torch.Tensor,
+    is_pooled_qc: torch.Tensor,
+) -> torch.Tensor:
+    """L5a: Minimize cosine dispersion among Pooled QC replicates within the same study."""
+    qc_idx = torch.nonzero(is_pooled_qc, as_tuple=False).squeeze(-1)
+    if qc_idx.numel() < 2:
+        return sample_embedding.sum() * 0.0
+
+    qc_emb = sample_embedding[qc_idx]
+    qc_studies = study_int_ids[qc_idx]
+    same_study = qc_studies[:, None] == qc_studies[None, :]
+    eye = torch.eye(qc_idx.numel(), dtype=torch.bool, device=sample_embedding.device)
+    pair_mask = same_study & (~eye)
+    if not bool(pair_mask.any()):
+        return sample_embedding.sum() * 0.0
+
+    cos_mat = qc_emb @ qc_emb.T
+    return (1.0 - cos_mat[pair_mask]).mean()
+
+
+def adversarial_study_erasure_loss(
+    study_logits: torch.Tensor,
+    study_int_ids: torch.Tensor,
+) -> torch.Tensor:
+    """L5b: Cross-entropy on GRL-reversed study logits to erase study/instrument identity from h_bio."""
+    valid = (study_int_ids >= 0) & (study_int_ids < study_logits.shape[-1])
+    if int(valid.sum().item()) < 2:
+        return study_logits.sum() * 0.0
+    # Need at least 2 distinct studies in the batch for meaningful study erasure.
+    if torch.unique(study_int_ids[valid]).numel() < 2:
+        return study_logits.sum() * 0.0
+    return F.cross_entropy(study_logits[valid], study_int_ids[valid])
+
+
+def within_study_phenotype_loss(
+    sample_embedding: torch.Tensor,
+    study_int_ids: torch.Tensor,
+    assay_int_ids: torch.Tensor,
+    phenotype_int_ids: torch.Tensor,
+    *,
+    temperature: float = 0.12,
+) -> torch.Tensor:
+    """L6: Strictly within-study/assay supervised contrastive phenotype loss.
+
+    CRITICAL GUARDRAIL: Never contrasts cases from Study A against controls from Study B!
+    Every anchor's positive AND negative denominator set is strictly restricted to samples
+    from the EXACT SAME (study_id, assay_id).
+    """
+    b = sample_embedding.shape[0]
+    if b < 3:
+        return sample_embedding.sum() * 0.0
+
+    valid_p = phenotype_int_ids >= 0
+    same_unit = (study_int_ids[:, None] == study_int_ids[None, :]) & (assay_int_ids[:, None] == assay_int_ids[None, :])
+    eye = torch.eye(b, dtype=torch.bool, device=sample_embedding.device)
+
+    denom_mask = same_unit & (~eye) & valid_p[:, None] & valid_p[None, :]
+    pos_mask = denom_mask & (phenotype_int_ids[:, None] == phenotype_int_ids[None, :])
+    neg_mask = denom_mask & (phenotype_int_ids[:, None] != phenotype_int_ids[None, :])
+
+    # Anchor must have >=1 same-study positive AND >=1 same-study negative!
+    valid_anchor = pos_mask.any(dim=1) & neg_mask.any(dim=1)
+    if not bool(valid_anchor.any()):
+        return sample_embedding.sum() * 0.0
+
+    sim = (sample_embedding @ sample_embedding.T) / max(temperature, 1e-3)
+    sim_within = sim.masked_fill(~denom_mask, -1e4)
+    log_prob = F.log_softmax(sim_within, dim=-1)
+
+    pos_counts = pos_mask.float().sum(dim=-1).clamp(min=1.0)
+    per_anchor = -(log_prob * pos_mask.float()).sum(dim=-1) / pos_counts
+    return per_anchor[valid_anchor].mean()
+
+
+class ChromaFMMultiTaskLoss(nn.Module):
+    """Combined Phase 2 loss module returning (total_loss, scalar_metrics)."""
+
+    def __init__(self, weights: LossWeights | None = None) -> None:
+        super().__init__()
+        self.w = weights or LossWeights()
+
+    def forward(
+        self,
+        out: ChromaFMOutput,
+        *,
+        target_abundance: torch.Tensor,
+        abundance_mask: torch.Tensor,
+        token_mask: torch.Tensor,
+        study_int_ids: torch.Tensor,
+        assay_int_ids: torch.Tensor,
+        biospecimen_int_ids: torch.Tensor,
+        is_pooled_qc: torch.Tensor,
+        phenotype_int_ids: torch.Tensor,
+        target_ms2: torch.Tensor | None = None,
+        paired_ms2_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        l_abund = masked_abundance_loss(out.pred_abundance, target_abundance, abundance_mask, token_mask)
+        l_ms2 = ms2_distillation_loss(out.pred_ms2, target_ms2, paired_ms2_mask, token_mask)
+        l_twin = multi_method_twin_clip_loss(
+            out.sample_embedding,
+            study_int_ids,
+            assay_int_ids,
+            biospecimen_int_ids,
+            temperature=self.w.temperature,
+        )
+        l_qc = pooled_qc_invariance_loss(out.sample_embedding, study_int_ids, is_pooled_qc)
+        l_adv = adversarial_study_erasure_loss(out.study_logits, study_int_ids)
+        l_pheno = within_study_phenotype_loss(
+            out.sample_embedding,
+            study_int_ids,
+            assay_int_ids,
+            phenotype_int_ids,
+            temperature=self.w.temperature,
+        )
+
+        total = (
+            self.w.masked_abundance * l_abund
+            + self.w.ms2_distillation * l_ms2
+            + self.w.twin_clip * l_twin
+            + self.w.qc_invariance * l_qc
+            + self.w.study_adversary * l_adv
+            + self.w.within_study_phenotype * l_pheno
+        )
+        metrics = {
+            "loss_total": float(total.detach().item()),
+            "loss_abund": float(l_abund.detach().item()),
+            "loss_ms2": float(l_ms2.detach().item()),
+            "loss_twin": float(l_twin.detach().item()),
+            "loss_qc": float(l_qc.detach().item()),
+            "loss_adv": float(l_adv.detach().item()),
+            "loss_pheno": float(l_pheno.detach().item()),
+        }
+        return total, metrics

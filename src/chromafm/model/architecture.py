@@ -1,4 +1,383 @@
-"""Dual-Level Set Transformer emitting sample embeddings (h_bio) and feature embeddings (z_j).
+"""Dual-Level Continuous-Token Set Transformer for alignment-free LC-MS1 foundation modeling.
 
-Implemented in Phase 2 using PyTorch FlashAttention over continuous feature tokens.
+Inference is strictly MS1-only. Pretraining optionally attaches a frozen MS2 distillation head
+(`pred_ms2`) and a Gradient Reversal Layer (GRL) study adversary (`study_logits`) to enforce
+batch-invariant biological sample embeddings `h_bio`.
 """
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from chromafm.model.tokenizer import ANALYZER_VOCAB, CHROMATOGRAPHY_VOCAB, POLARITY_VOCAB
+
+
+@dataclass
+class ChromaFMConfig:
+    """Hyperparameters for ChromaFM Dual-Level Continuous-Token Set Transformer."""
+
+    d_model: int = 256
+    n_heads: int = 8
+    n_layers: int = 6
+    ffn_mult: float = 2.667
+    dropout: float = 0.1
+    ms2_embed_dim: int = 1024
+    n_studies_adv: int = 512
+    eic_len: int = 32
+    iso_dim: int = 8
+    n_mass_freqs: int = 64
+    n_rt_freqs: int = 16
+
+    @classmethod
+    def preset(cls, name: str, *, ms2_embed_dim: int = 1024, n_studies_adv: int = 512) -> ChromaFMConfig:
+        key = name.lower()
+        if key == "tiny":
+            return cls(d_model=128, n_heads=4, n_layers=3, ms2_embed_dim=ms2_embed_dim, n_studies_adv=n_studies_adv)
+        if key == "small":
+            return cls(d_model=256, n_heads=8, n_layers=6, ms2_embed_dim=ms2_embed_dim, n_studies_adv=n_studies_adv)
+        if key == "base":
+            return cls(d_model=512, n_heads=8, n_layers=8, ms2_embed_dim=ms2_embed_dim, n_studies_adv=n_studies_adv)
+        if key == "large":
+            return cls(d_model=768, n_heads=12, n_layers=12, ms2_embed_dim=ms2_embed_dim, n_studies_adv=n_studies_adv)
+        raise ValueError(f"Unknown ChromaFM preset: {name!r} (expected tiny, small, base, large)")
+
+
+@dataclass
+class ChromaFMOutput:
+    """Outputs from one forward pass of ChromaFMModel."""
+
+    feature_embeddings: torch.Tensor  # (B, M, D), contextualized MS1 feature tokens z_j
+    sample_embedding: torch.Tensor  # (B, D), L2-normalized batch-invariant sample embedding h_bio
+    pred_abundance: torch.Tensor  # (B, M), masked abundance reconstruction
+    pred_ms2: torch.Tensor  # (B, M, D_ms2), L2-normalized MS2 distillation prediction
+    study_logits: torch.Tensor  # (B, n_studies_adv), adversarial study logits via GRL
+
+
+class _GradientReversalFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: torch.autograd.function.FunctionCtx, x: torch.Tensor, lambd: float) -> torch.Tensor:
+        ctx.lambd = lambd  # type: ignore[attr-defined]
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx: torch.autograd.function.FunctionCtx, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
+        return -float(ctx.lambd) * grad_output, None  # type: ignore[attr-defined]
+
+
+def grad_reverse(x: torch.Tensor, lambd: float = 1.0) -> torch.Tensor:
+    return _GradientReversalFn.apply(x, lambd)
+
+
+class RMSNorm(nn.Module):
+    """Root Mean Square Layer Normalization."""
+
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        norm = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return x * norm * self.weight
+
+
+class MultiScaleFourierMassEncoder(nn.Module):
+    """Multi-scale sinusoidal encoding of exact m/z (1e-4 Da to 1e3 Da) + CH2 Kendrick Mass Defect."""
+
+    def __init__(self, n_freqs: int, out_dim: int) -> None:
+        super().__init__()
+        # Log-spaced angular frequencies spanning 1e-3 rad/Da (macro mass) to 1e3 rad/Da (1-5 ppm fine mass)
+        freqs = torch.exp(torch.linspace(math.log(1e-3), math.log(5e2), n_freqs))
+        self.register_buffer("mz_freqs", freqs, persistent=True)
+        kmd_freqs = torch.exp(torch.linspace(math.log(1.0), math.log(64.0), n_freqs // 4))
+        self.register_buffer("kmd_freqs", kmd_freqs, persistent=True)
+        in_dim = 2 * n_freqs + 2 * (n_freqs // 4) + 2
+        self.proj = nn.Sequential(
+            nn.Linear(in_dim, out_dim),
+            nn.SiLU(),
+            nn.Linear(out_dim, out_dim),
+        )
+
+    def forward(self, mz: torch.Tensor, kmd: torch.Tensor) -> torch.Tensor:
+        # mz, kmd: (B, M)
+        mz_f = mz.unsqueeze(-1) * self.mz_freqs  # (B, M, F)
+        kmd_f = kmd.unsqueeze(-1) * (2.0 * math.pi * self.kmd_freqs)  # (B, M, F/4)
+        mz_log = torch.log1p(torch.clamp(mz, min=0.0)).unsqueeze(-1) / 8.0
+        feats = torch.cat(
+            [
+                torch.sin(mz_f),
+                torch.cos(mz_f),
+                torch.sin(kmd_f),
+                torch.cos(kmd_f),
+                mz_log,
+                kmd.unsqueeze(-1),
+            ],
+            dim=-1,
+        )
+        return self.proj(feats)
+
+
+class EICShapeEncoder(nn.Module):
+    """Lightweight 1D CNN encoding the 32-point non-Gaussian local EIC elution patch + DQS."""
+
+    def __init__(self, out_dim: int) -> None:
+        super().__init__()
+        self.conv = nn.Sequential(
+            nn.Conv1d(1, 24, kernel_size=5, padding=2),
+            nn.SiLU(),
+            nn.Conv1d(24, 48, kernel_size=5, stride=2, padding=2),
+            nn.SiLU(),
+            nn.Conv1d(48, 64, kernel_size=3, stride=2, padding=1),
+            nn.SiLU(),
+            nn.AdaptiveAvgPool1d(2),
+        )
+        self.proj = nn.Sequential(
+            nn.Linear(64 * 2 + 1, out_dim),
+            nn.SiLU(),
+            nn.Linear(out_dim, out_dim),
+        )
+
+    def forward(self, eic_patches: torch.Tensor, dqs: torch.Tensor) -> torch.Tensor:
+        # eic_patches: (B, M, 32), dqs: (B, M)
+        b, m, length = eic_patches.shape
+        x = eic_patches.reshape(b * m, 1, length)
+        h = self.conv(x).reshape(b, m, -1)
+        h = torch.cat([h, dqs.unsqueeze(-1)], dim=-1)
+        return self.proj(h)
+
+
+class ContinuousPhysicsTokenizer(nn.Module):
+    """Fuse exact mass, relative RT, EIC shape, isotope/adduct state, and abundance into d_model tokens."""
+
+    def __init__(self, cfg: ChromaFMConfig) -> None:
+        super().__init__()
+        d = cfg.d_model
+        self.mass_enc = MultiScaleFourierMassEncoder(cfg.n_mass_freqs, d // 2)
+        rt_freqs = torch.exp(torch.linspace(math.log(1.0), math.log(32.0), cfg.n_rt_freqs))
+        self.register_buffer("rt_freqs", rt_freqs, persistent=True)
+        self.rt_proj = nn.Sequential(nn.Linear(2 * cfg.n_rt_freqs + 1, d // 4), nn.SiLU(), nn.Linear(d // 4, d // 4))
+        self.shape_enc = EICShapeEncoder(d // 4)
+        self.iso_proj = nn.Sequential(nn.Linear(cfg.iso_dim, d // 4), nn.SiLU(), nn.Linear(d // 4, d // 4))
+        self.abund_proj = nn.Sequential(nn.Linear(2, d // 4), nn.SiLU(), nn.Linear(d // 4, d // 4))
+        self.mask_abund_token = nn.Parameter(torch.zeros(1, 1, d // 4))
+        nn.init.normal_(self.mask_abund_token, std=0.02)
+
+        fuse_in = (d // 2) + 4 * (d // 4)
+        self.fuse = nn.Sequential(
+            nn.Linear(fuse_in, d),
+            RMSNorm(d),
+            nn.SiLU(),
+            nn.Linear(d, d),
+        )
+
+        # Modality conditioning embeddings for [MODALITY] token
+        self.analyzer_emb = nn.Embedding(len(ANALYZER_VOCAB) + 2, d)
+        self.polarity_emb = nn.Embedding(len(POLARITY_VOCAB) + 2, d)
+        self.chrom_emb = nn.Embedding(len(CHROMATOGRAPHY_VOCAB) + 2, d)
+
+    def forward(
+        self,
+        mz: torch.Tensor,
+        kmd: torch.Tensor,
+        relative_rt: torch.Tensor,
+        abundance: torch.Tensor,
+        dqs: torch.Tensor,
+        eic_patches: torch.Tensor,
+        iso_features: torch.Tensor,
+        analyzer_id: torch.Tensor,
+        polarity_id: torch.Tensor,
+        chrom_id: torch.Tensor,
+        abundance_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return (feature_tokens [B, M, D], modality_token [B, 1, D])."""
+        e_mass = self.mass_enc(mz, kmd)
+        rt_ang = relative_rt.unsqueeze(-1) * (math.pi * self.rt_freqs)
+        e_rt = self.rt_proj(torch.cat([torch.sin(rt_ang), torch.cos(rt_ang), relative_rt.unsqueeze(-1)], dim=-1))
+        e_shape = self.shape_enc(eic_patches, dqs)
+        e_iso = self.iso_proj(iso_features)
+
+        # Abundance encoding with explicit masking support for L1 self-supervision
+        is_masked = abundance_mask.float() if abundance_mask is not None else torch.zeros_like(abundance)
+        abund_in = torch.stack([abundance * (1.0 - is_masked), is_masked], dim=-1)
+        e_abund = self.abund_proj(abund_in)
+        if abundance_mask is not None:
+            e_abund = torch.where(abundance_mask.unsqueeze(-1), self.mask_abund_token.expand_as(e_abund), e_abund)
+
+        tokens = self.fuse(torch.cat([e_mass, e_rt, e_shape, e_iso, e_abund], dim=-1))
+        mod_tok = (
+            self.analyzer_emb(analyzer_id.clamp(0, self.analyzer_emb.num_embeddings - 1))
+            + self.polarity_emb(polarity_id.clamp(0, self.polarity_emb.num_embeddings - 1))
+            + self.chrom_emb(chrom_id.clamp(0, self.chrom_emb.num_embeddings - 1))
+        ).unsqueeze(1)
+        return tokens, mod_tok
+
+
+class SwiGLUFFN(nn.Module):
+    """SwiGLU feed-forward block."""
+
+    def __init__(self, d_model: int, ffn_mult: float, dropout: float) -> None:
+        super().__init__()
+        hidden = int(round(d_model * ffn_mult / 64.0) * 64)
+        hidden = max(hidden, d_model)
+        self.w12 = nn.Linear(d_model, 2 * hidden, bias=False)
+        self.w3 = nn.Linear(hidden, d_model, bias=False)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        a, b = self.w12(x).chunk(2, dim=-1)
+        return self.w3(self.drop(F.silu(a) * b))
+
+
+class SetTransformerBlock(nn.Module):
+    """Permutation-equivariant Pre-RMSNorm Transformer block with PyTorch SDPA / FlashAttention."""
+
+    def __init__(self, d_model: int, n_heads: int, ffn_mult: float, dropout: float) -> None:
+        super().__init__()
+        if d_model % n_heads != 0:
+            raise ValueError(f"d_model ({d_model}) must be divisible by n_heads ({n_heads})")
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.dropout = dropout
+
+        self.norm1 = RMSNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.resid_drop = nn.Dropout(dropout)
+
+        self.norm2 = RMSNorm(d_model)
+        self.ffn = SwiGLUFFN(d_model, ffn_mult, dropout)
+
+    def forward(self, x: torch.Tensor, key_valid_mask: torch.Tensor) -> torch.Tensor:
+        """x: (B, L, D), key_valid_mask: (B, L) bool where True = valid token."""
+        b, seq_len, d = x.shape
+        h = self.norm1(x)
+        qkv = self.qkv(h).reshape(b, seq_len, 3, self.n_heads, self.head_dim)
+        q, k, v = qkv.unbind(dim=2)
+        q = q.transpose(1, 2)  # (B, H, L, Dh)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+
+        # Broadcastable boolean attention mask (B, 1, 1, L) where True = attend
+        attn_mask = key_valid_mask[:, None, None, :]
+        out = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=attn_mask,
+            dropout_p=self.dropout if self.training else 0.0,
+        )
+        out = out.transpose(1, 2).reshape(b, seq_len, d)
+        x = x + self.resid_drop(self.out_proj(out))
+        x = x + self.resid_drop(self.ffn(self.norm2(x)))
+        return x
+
+
+class ChromaFMModel(nn.Module):
+    """Unified Dual-Level Continuous-Token Set Transformer for LC-MS1 metabolomics."""
+
+    def __init__(self, cfg: ChromaFMConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        d = cfg.d_model
+
+        self.tokenizer = ContinuousPhysicsTokenizer(cfg)
+        self.cls_bio = nn.Parameter(torch.zeros(1, 1, d))
+        nn.init.normal_(self.cls_bio, std=0.02)
+
+        self.blocks = nn.ModuleList(
+            [SetTransformerBlock(d, cfg.n_heads, cfg.ffn_mult, cfg.dropout) for _ in range(cfg.n_layers)]
+        )
+        self.final_norm = RMSNorm(d)
+
+        # Learned attention pooling combined with [CLS_BIO] for robust sample-level h_bio
+        self.pool_gate = nn.Linear(d, 1)
+        self.sample_proj = nn.Sequential(
+            nn.Linear(2 * d, d),
+            RMSNorm(d),
+            nn.SiLU(),
+            nn.Linear(d, d),
+        )
+
+        # Self-supervised & pretraining heads
+        self.abundance_head = nn.Sequential(nn.Linear(d, d // 2), nn.SiLU(), nn.Linear(d // 2, 1))
+        self.ms2_distill_head = nn.Sequential(
+            nn.Linear(d, d),
+            nn.SiLU(),
+            nn.Linear(d, cfg.ms2_embed_dim),
+        )
+        self.study_adversary = nn.Sequential(
+            nn.Linear(d, d),
+            nn.SiLU(),
+            nn.Dropout(cfg.dropout),
+            nn.Linear(d, cfg.n_studies_adv),
+        )
+
+    def forward(
+        self,
+        *,
+        mz: torch.Tensor,
+        kmd: torch.Tensor,
+        relative_rt: torch.Tensor,
+        abundance: torch.Tensor,
+        dqs: torch.Tensor,
+        eic_patches: torch.Tensor,
+        iso_features: torch.Tensor,
+        token_mask: torch.Tensor,
+        analyzer_id: torch.Tensor,
+        polarity_id: torch.Tensor,
+        chrom_id: torch.Tensor,
+        abundance_mask: torch.Tensor | None = None,
+        grl_lambda: float = 0.5,
+    ) -> ChromaFMOutput:
+        b = mz.shape[0]
+        feat_toks, mod_tok = self.tokenizer(
+            mz=mz,
+            kmd=kmd,
+            relative_rt=relative_rt,
+            abundance=abundance,
+            dqs=dqs,
+            eic_patches=eic_patches,
+            iso_features=iso_features,
+            analyzer_id=analyzer_id,
+            polarity_id=polarity_id,
+            chrom_id=chrom_id,
+            abundance_mask=abundance_mask,
+        )
+        cls_tok = self.cls_bio.expand(b, -1, -1)
+        seq = torch.cat([cls_tok, mod_tok, feat_toks], dim=1)  # (B, M + 2, D)
+
+        prefix_valid = torch.ones((b, 2), dtype=torch.bool, device=token_mask.device)
+        full_mask = torch.cat([prefix_valid, token_mask], dim=1)
+
+        h = seq
+        for blk in self.blocks:
+            h = blk(h, full_mask)
+        h = self.final_norm(h)
+
+        h_cls = h[:, 0, :]  # (B, D)
+        z_feat = h[:, 2:, :]  # (B, M, D)
+
+        # DQS-informed attention pooling over valid feature tokens
+        gate_logits = self.pool_gate(z_feat).squeeze(-1) + torch.log(torch.clamp(dqs, min=0.05))
+        gate_logits = gate_logits.masked_fill(~token_mask, -1e4)
+        attn_w = F.softmax(gate_logits, dim=-1).unsqueeze(-1)  # (B, M, 1)
+        h_pool = torch.sum(attn_w * z_feat, dim=1)
+
+        h_bio = F.normalize(self.sample_proj(torch.cat([h_cls, h_pool], dim=-1)), p=2, dim=-1)
+
+        pred_abund = self.abundance_head(z_feat).squeeze(-1)
+        pred_ms2 = F.normalize(self.ms2_distill_head(z_feat), p=2, dim=-1)
+        study_logits = self.study_adversary(grad_reverse(h_bio, lambd=grl_lambda))
+
+        return ChromaFMOutput(
+            feature_embeddings=z_feat,
+            sample_embedding=h_bio,
+            pred_abundance=pred_abund,
+            pred_ms2=pred_ms2,
+            study_logits=study_logits,
+        )
