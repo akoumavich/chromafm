@@ -28,9 +28,48 @@ _MASSIVE_FTP_HOST = "massive-ftp.ucsd.edu"
 _MASSIVE_FTP_LOCK = threading.Lock()
 _MASSIVE_FTP_VOLUMES: list[str] | None = None
 _MASSIVE_STUDY_DIR_CACHE: dict[str, str | None] = {}
+_MASSIVE_PEAK_INDEX_CACHE: dict[str, dict[str, tuple[str, int | None]]] = {}
 _MASSIVE_FTP_SEM = threading.Semaphore(4)
 _MASSIVE_HTTP_SEM = threading.Semaphore(2)
 _MASSIVE_VOL_RE = re.compile(r"^[vxzmb]\d{2}$", re.IGNORECASE)
+_MS_EXT_PRIORITY = (".mzml", ".mzml.gz", ".mzxml", ".mzxml.gz")
+_NON_DIR_EXTS = (
+    ".mzml",
+    ".mzxml",
+    ".raw",
+    ".wiff",
+    ".mgf",
+    ".msp",
+    ".txt",
+    ".tsv",
+    ".csv",
+    ".json",
+    ".xml",
+    ".zip",
+    ".gz",
+    ".tar",
+    ".pdf",
+    ".xlsx",
+    ".png",
+    ".jpg",
+    ".d",
+)
+
+
+def _strip_ms_ext(filename: str) -> str:
+    low = Path(filename).name.lower()
+    for ext in (".mzml.gz", ".mzxml.gz", ".mzml", ".mzxml"):
+        if low.endswith(ext):
+            return low[: -len(ext)]
+    return Path(low).stem
+
+
+def _ms_ext_rank(filename: str) -> int:
+    low = filename.lower()
+    for idx, ext in enumerate(_MS_EXT_PRIORITY):
+        if low.endswith(ext):
+            return idx
+    return 99
 
 
 class _DownloadSizeExceeded(Exception):
@@ -131,27 +170,118 @@ def _resolve_massive_ftp_study_dir(study_id: str) -> str | None:
     return found
 
 
+def _index_massive_ftp_peak_files(study_id: str) -> dict[str, tuple[str, int | None]]:
+    """Index all public `.mzML`/`.mzXML` files under `/vXX/<study_id>/peak/` once per study."""
+    sid = study_id.upper()
+    with _MASSIVE_FTP_LOCK:
+        if sid in _MASSIVE_PEAK_INDEX_CACHE:
+            return _MASSIVE_PEAK_INDEX_CACHE[sid]
+
+    base_dir = _resolve_massive_ftp_study_dir(sid)
+    if not base_dir:
+        with _MASSIVE_FTP_LOCK:
+            _MASSIVE_PEAK_INDEX_CACHE[sid] = {}
+        return {}
+
+    index: dict[str, tuple[str, int | None]] = {}
+    ftp: _ReuseFTP_TLS | None = None
+    try:
+        ftp = _open_massive_ftps(timeout=30)
+        queue: list[tuple[str, int]] = [(f"{base_dir}/peak", 0)]
+        visited = 0
+        while queue and visited < 80:
+            cur_dir, depth = queue.pop(0)
+            visited += 1
+            used_mlsd = False
+            try:
+                entries = list(ftp.mlsd(cur_dir))
+                used_mlsd = True
+                for name, facts in entries:
+                    if name in (".", ".."):
+                        continue
+                    full_path = f"{cur_dir.rstrip('/')}/{name.lstrip('/')}"
+                    ftype = str(facts.get("type", "")).lower()
+                    if ftype == "dir":
+                        if depth < 4:
+                            queue.append((full_path, depth + 1))
+                        continue
+                    low = name.lower()
+                    if low.endswith(_MS_EXT_PRIORITY):
+                        sz_raw = facts.get("size")
+                        sz = int(sz_raw) if sz_raw and str(sz_raw).isdigit() else None
+                        stem_k = _strip_ms_ext(name)
+                        prev = index.get(stem_k)
+                        if prev is None or _ms_ext_rank(name) < _ms_ext_rank(prev[0]):
+                            index[stem_k] = (full_path, sz)
+            except Exception:
+                used_mlsd = False
+
+            if not used_mlsd:
+                try:
+                    raw_items = ftp.nlst(cur_dir)
+                except Exception:
+                    continue
+                for item in raw_items:
+                    norm = f"/{item.lstrip('/')}"
+                    name = Path(norm).name
+                    if name in (".", ".."):
+                        continue
+                    low = name.lower()
+                    if low.endswith(_MS_EXT_PRIORITY):
+                        stem_k = _strip_ms_ext(name)
+                        prev = index.get(stem_k)
+                        if prev is None or _ms_ext_rank(name) < _ms_ext_rank(prev[0]):
+                            index[stem_k] = (norm, None)
+                    elif depth < 4 and not low.endswith(_NON_DIR_EXTS):
+                        queue.append((norm, depth + 1))
+    except Exception:
+        pass
+    finally:
+        if ftp is not None:
+            try:
+                ftp.quit()
+            except Exception:
+                try:
+                    ftp.close()
+                except Exception:
+                    pass
+
+    with _MASSIVE_FTP_LOCK:
+        _MASSIVE_PEAK_INDEX_CACHE[sid] = index
+    return index
+
+
 def _download_via_massive_ftp(
     study_id: str,
     rel_path: str,
     out_f: Path,
     max_file_mb: float,
 ) -> tuple[str, Path | None]:
-    """Stream one MassIVE file from `massive-ftp.ucsd.edu` via explicit FTPS.
+    """Stream one MassIVE file from `massive-ftp.ucsd.edu/vXX/MSV.../peak/` via explicit FTPS.
 
+    Resolves both `.mzML` and `.mzXML` files by stem across `peak/` subdirectories so ReDU
+    `ccms_peak/.../*.mzML` entries map cleanly to public FTPS files without HTTP 429 limits.
     Returns `("ok", path)`, `("too_large", None)`, or `("fallback", None)`.
     """
-    base_dir = _resolve_massive_ftp_study_dir(study_id)
-    if not base_dir:
+    peak_index = _index_massive_ftp_peak_files(study_id)
+    stem_k = _strip_ms_ext(Path(rel_path).name)
+    hit = peak_index.get(stem_k)
+    if hit is None:
         return "fallback", None
 
+    remote_path, known_size = hit
     max_bytes = int(max_file_mb * 1024 * 1024)
-    part = out_f.with_suffix(out_f.suffix + ".part")
-    candidates = [f"{base_dir}/{rel_path.lstrip('/')}"]
-    if rel_path.startswith("ccms_peak/"):
-        tail = rel_path[len("ccms_peak/") :]
-        candidates.append(f"{base_dir}/peak/{tail}")
-        candidates.append(f"{base_dir}/{tail}")
+    target_out = out_f.parent / Path(remote_path).name
+    if target_out.exists() and target_out.stat().st_size > 0:
+        return "ok", target_out
+    if known_size is not None and known_size > max_bytes:
+        print(
+            f"  [dl-ftps] skip {target_out.name}: {known_size / (1024 * 1024):.1f} MB > {max_file_mb:.0f} MB cap",
+            flush=True,
+        )
+        return "too_large", None
+
+    part = target_out.with_suffix(target_out.suffix + ".part")
 
     with _MASSIVE_FTP_SEM:
         for attempt in range(3):
@@ -160,24 +290,18 @@ def _download_via_massive_ftp(
                 ftp = _open_massive_ftps(timeout=60)
                 ftp.voidcmd("TYPE I")
 
-                remote_path: str | None = None
-                remote_size: int | None = None
-                for cand in candidates:
+                remote_size = known_size
+                if remote_size is None:
                     try:
-                        sz = ftp.size(cand)
+                        sz = ftp.size(remote_path)
                         if sz is not None:
-                            remote_path = cand
                             remote_size = int(sz)
-                            break
                     except ftplib.error_perm:
-                        continue
-
-                if remote_path is None:
-                    return "fallback", None
+                        pass
 
                 if remote_size is not None and remote_size > max_bytes:
                     print(
-                        f"  [dl-ftps] skip {out_f.name}: {remote_size / (1024 * 1024):.1f} MB > {max_file_mb:.0f} MB cap",
+                        f"  [dl-ftps] skip {target_out.name}: {remote_size / (1024 * 1024):.1f} MB > {max_file_mb:.0f} MB cap",
                         flush=True,
                     )
                     return "too_large", None
@@ -203,12 +327,12 @@ def _download_via_massive_ftp(
                 if remote_size is not None and written != remote_size:
                     raise OSError(f"Incomplete FTPS transfer: {written} != {remote_size} bytes")
 
-                part.replace(out_f)
-                return "ok", out_f
+                part.replace(target_out)
+                return "ok", target_out
             except _DownloadSizeExceeded:
                 part.unlink(missing_ok=True)
                 print(
-                    f"  [dl-ftps] abort {out_f.name}: exceeded {max_file_mb:.0f} MB streaming cap",
+                    f"  [dl-ftps] abort {target_out.name}: exceeded {max_file_mb:.0f} MB streaming cap",
                     flush=True,
                 )
                 return "too_large", None
@@ -218,7 +342,7 @@ def _download_via_massive_ftp(
                     time.sleep(1.5 * (2**attempt) + random.uniform(0.0, 1.0))
                 else:
                     print(
-                        f"  [dl-ftps] fallback {out_f.name}: {type(exc).__name__}: {exc}",
+                        f"  [dl-ftps] fallback {target_out.name}: {type(exc).__name__}: {exc}",
                         flush=True,
                     )
             finally:
@@ -346,10 +470,11 @@ def list_corpus_summaries(corpus_location: str) -> list[dict[str, object]]:
 
 
 def _quick_probe_mzml(mzml_path: Path) -> tuple[bool, bool]:
-    """Inspect the first 25 spectra of a local mzML to detect (is_profile, has_ms1_spectra)."""
+    """Inspect the first 25 spectra of a local mzML/mzXML to detect (is_profile, has_ms1_spectra)."""
     import gzip
 
     opener = gzip.open if mzml_path.suffix.lower() == ".gz" else open
+    is_mzxml = mzml_path.name.lower().endswith((".mzxml", ".mzxml.gz"))
     is_profile = False
     saw_mode = False
     has_ms1 = False
@@ -357,8 +482,22 @@ def _quick_probe_mzml(mzml_path: Path) -> tuple[bool, bool]:
     try:
         with opener(mzml_path, "rb") as fh:
             for _, elem in etree.iterparse(fh, events=("end",)):
-                if elem.tag.endswith("}spectrum") or elem.tag == "spectrum":
-                    ms_level: str | None = None
+                if is_mzxml:
+                    if elem.tag.endswith("}scan") or elem.tag == "scan":
+                        ms_level = elem.attrib.get("msLevel", "1")
+                        if ms_level == "1":
+                            has_ms1 = True
+                        if not saw_mode and "centroided" in elem.attrib:
+                            is_profile = elem.attrib.get("centroided", "").strip().lower() in ("0", "false")
+                            saw_mode = True
+                        elem.clear()
+                        seen += 1
+                        if has_ms1 and saw_mode:
+                            break
+                        if seen >= 25:
+                            break
+                elif elem.tag.endswith("}spectrum") or elem.tag == "spectrum":
+                    ms_level = None
                     for child in elem:
                         if child.tag.endswith("}cvParam") or child.tag == "cvParam":
                             acc = child.attrib.get("accession")
@@ -605,11 +744,11 @@ def process_study_assay(
             zip_path = _download_run_file(zip_meta, raw_dir, max_file_mb=zip_cap_mb)
             if zip_path is None:
                 return {"unit_id": unit_id, "status": "skipped_download_or_size_limit"}
-            wanted = {r.filename.lower() for r in selected} | {f"{r.run_id.lower()}.mzml" for r in selected}
+            wanted = {r.filename.lower() for r in selected} | {f"{r.run_id.lower()}.mzml" for r in selected} | {f"{r.run_id.lower()}.mzxml" for r in selected}
             downloaded: list[Path] = []
             try:
                 with zipfile.ZipFile(zip_path, "r") as zf:
-                    mzml_members = [m for m in zf.namelist() if m.lower().endswith((".mzml", ".mzml.gz")) and not m.endswith("/")]
+                    mzml_members = [m for m in zf.namelist() if m.lower().endswith(_MS_EXT_PRIORITY) and not m.endswith("/")]
                     matched = [m for m in mzml_members if Path(m).name.lower() in wanted]
                     if len(matched) >= min_runs:
                         pool_members = matched

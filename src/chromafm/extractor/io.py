@@ -286,14 +286,214 @@ def _centroid_profile_scan(
     return c_mz, c_int
 
 
+_ISO_DUR_RE = re.compile(
+    r"^P(?:T(?:(?P<h>\d+(?:\.\d+)?)H)?(?:(?P<m>\d+(?:\.\d+)?)M)?(?:(?P<s>\d+(?:\.\d+)?)S)?)$",
+    re.IGNORECASE,
+)
+
+
+def _parse_mzxml_rt_sec(rt_str: str | None) -> float:
+    """Parse mzXML ISO-8601 duration (`PT123.45S`, `PT2M5.1S`) or plain float into seconds."""
+    if not rt_str:
+        return 0.0
+    s = rt_str.strip()
+    m = _ISO_DUR_RE.match(s)
+    if m:
+        h = float(m.group("h") or 0.0)
+        mins = float(m.group("m") or 0.0)
+        sec = float(m.group("s") or 0.0)
+        return h * 3600.0 + mins * 60.0 + sec
+    try:
+        return float(s)
+    except ValueError:
+        return 0.0
+
+
+def read_mzxml(
+    path: Path | str,
+    *,
+    load_ms2: bool = True,
+    min_intensity: float = 0.0,
+) -> MS1Run:
+    """Fast single-pass streaming reader for mzXML / mzXML.gz into a CSR-backed MS1Run."""
+    p = Path(path)
+    role, dilution = infer_injection_role(p.name)
+
+    instrument_parts: list[str] = []
+    analyzer_parts: list[str] = []
+    scan_rts: list[float] = []
+    mz_chunks: list[np.ndarray] = []
+    int_chunks: list[np.ndarray] = []
+    ms2_spectra: list[MS2Spectrum] = []
+    polarity = "unknown"
+    was_profile = False
+    spec_counter = 0
+
+    opener = gzip.open if p.suffix.lower() == ".gz" else open
+    with opener(p, "rb") as fh:
+        context = etree.iterparse(fh, events=("end",))
+        for _, elem in context:
+            tag = _local_tag(elem.tag)
+            if tag == "msModel":
+                val = elem.attrib.get("value", "").strip()
+                if val:
+                    instrument_parts.append(val)
+            elif tag == "msMassAnalyzer":
+                val = elem.attrib.get("value", "").strip()
+                if val:
+                    analyzer_parts.append(val)
+            elif tag == "scan":
+                ms_level = int(elem.attrib.get("msLevel", "1") or "1")
+                if polarity == "unknown":
+                    pol_raw = elem.attrib.get("polarity", "").strip().lower()
+                    if pol_raw in ("+", "pos", "positive"):
+                        polarity = "positive"
+                    elif pol_raw in ("-", "neg", "negative"):
+                        polarity = "negative"
+
+                if ms_level == 1 or (load_ms2 and ms_level == 2):
+                    rt_sec = _parse_mzxml_rt_sec(elem.attrib.get("retentionTime"))
+                    is_profile = elem.attrib.get("centroided", "").strip().lower() in ("0", "false")
+                    ce_raw = elem.attrib.get("collisionEnergy")
+                    ce = float(ce_raw) if ce_raw else None
+
+                    peaks_elem = None
+                    prec_mz: float | None = None
+                    for child in elem:
+                        ctag = _local_tag(child.tag)
+                        if ctag == "peaks":
+                            peaks_elem = child
+                        elif ctag == "precursorMz" and child.text:
+                            try:
+                                prec_mz = float(child.text.strip())
+                            except ValueError:
+                                pass
+
+                    mz_np = np.empty(0, dtype=np.float64)
+                    int_np = np.empty(0, dtype=np.float32)
+                    if peaks_elem is not None and peaks_elem.text:
+                        b64 = peaks_elem.text.strip()
+                        if b64:
+                            raw = base64.b64decode(b64)
+                            comp = peaks_elem.attrib.get("compressionType", "none").lower()
+                            if comp == "zlib":
+                                raw = zlib.decompress(raw)
+                            prec = int(peaks_elem.attrib.get("precision", "32") or "32")
+                            bo = peaks_elem.attrib.get("byteOrder", "network").lower()
+                            endian = "<" if bo == "little" else ">"
+                            dtype = np.dtype(f"{endian}f8" if prec == 64 else f"{endian}f4")
+                            vals = np.frombuffer(raw, dtype=dtype)
+                            if vals.size >= 2:
+                                pair_n = (vals.size // 2) * 2
+                                mz_np = vals[:pair_n:2].astype(np.float64, copy=False)
+                                int_np = vals[1:pair_n:2].astype(np.float32, copy=False)
+
+                    if mz_np.size > 0:
+                        if mz_np.size > 1 and np.any(mz_np[1:] < mz_np[:-1]):
+                            order = np.argsort(mz_np)
+                            mz_np = mz_np[order]
+                            int_np = int_np[order]
+
+                        if not is_profile and ms_level == 1 and mz_np.size >= 4000:
+                            dmz = np.diff(mz_np)
+                            if float(np.mean(dmz < 0.015)) > 0.65:
+                                is_profile = True
+
+                        if is_profile:
+                            was_profile = True
+                            mz_np, int_np = _centroid_profile_scan(mz_np, int_np, min_intensity=min_intensity)
+                        else:
+                            keep = (int_np > min_intensity) & (mz_np > 0.0) & np.isfinite(mz_np) & np.isfinite(int_np)
+                            mz_np = mz_np[keep]
+                            int_np = int_np[keep]
+
+                    if ms_level == 1:
+                        scan_rts.append(rt_sec)
+                        mz_chunks.append(np.ascontiguousarray(mz_np, dtype=np.float64))
+                        int_chunks.append(np.ascontiguousarray(int_np, dtype=np.float32))
+                    elif load_ms2 and ms_level == 2 and prec_mz is not None and mz_np.size > 0:
+                        ms2_spectra.append(
+                            MS2Spectrum(
+                                scan_idx=spec_counter,
+                                rt_sec=rt_sec,
+                                precursor_mz=prec_mz,
+                                mz=np.ascontiguousarray(mz_np, dtype=np.float64),
+                                intensity=np.ascontiguousarray(int_np, dtype=np.float32),
+                                collision_energy=ce,
+                            )
+                        )
+                    spec_counter += 1
+
+                # Clear processed scan while preserving parent scan's own child elements.
+                elem.clear()
+
+    instrument_model = instrument_parts[0] if instrument_parts else "unknown"
+    mass_analyzer = infer_mass_analyzer(instrument_model, analyzer_parts)
+
+    run_id = p.name
+    for suffix in (".gz", ".mzxml", ".mzXML", ".mzml", ".mzML"):
+        if run_id.endswith(suffix):
+            run_id = run_id[: -len(suffix)]
+
+    if not scan_rts:
+        return MS1Run(
+            run_id=run_id,
+            filepath=p,
+            scan_rts_sec=np.empty(0, dtype=np.float64),
+            scan_offsets=np.zeros(1, dtype=np.int64),
+            mz=np.empty(0, dtype=np.float64),
+            intensity=np.empty(0, dtype=np.float32),
+            polarity=polarity,
+            instrument_model=instrument_model,
+            mass_analyzer=mass_analyzer,
+            role=role,
+            dilution_factor=dilution,
+            was_profile=was_profile,
+            ms2_spectra=ms2_spectra,
+        )
+
+    rts = np.asarray(scan_rts, dtype=np.float64)
+    if rts.size > 1 and np.any(rts[1:] < rts[:-1]):
+        order = np.argsort(rts, kind="mergesort")
+        rts = rts[order]
+        mz_chunks = [mz_chunks[i] for i in order]
+        int_chunks = [int_chunks[i] for i in order]
+
+    lengths = np.fromiter((c.size for c in mz_chunks), dtype=np.int64, count=len(mz_chunks))
+    offsets = np.empty(lengths.size + 1, dtype=np.int64)
+    offsets[0] = 0
+    np.cumsum(lengths, out=offsets[1:])
+    mz_flat = np.concatenate(mz_chunks) if offsets[-1] > 0 else np.empty(0, dtype=np.float64)
+    int_flat = np.concatenate(int_chunks) if offsets[-1] > 0 else np.empty(0, dtype=np.float32)
+
+    return MS1Run(
+        run_id=run_id,
+        filepath=p,
+        scan_rts_sec=rts,
+        scan_offsets=offsets,
+        mz=mz_flat,
+        intensity=int_flat,
+        polarity=polarity,
+        instrument_model=instrument_model,
+        mass_analyzer=mass_analyzer,
+        role=role,
+        dilution_factor=dilution,
+        was_profile=was_profile,
+        ms2_spectra=ms2_spectra,
+    )
+
+
 def read_mzml(
     path: Path | str,
     *,
     load_ms2: bool = True,
     min_intensity: float = 0.0,
 ) -> MS1Run:
-    """Fast single-pass streaming reader for centroided mzML / mzML.gz into a CSR-backed MS1Run."""
+    """Fast single-pass streaming reader for mzML / mzML.gz (and mzXML / mzXML.gz) into MS1Run."""
     p = Path(path)
+    low_name = p.name.lower()
+    if low_name.endswith((".mzxml", ".mzxml.gz")):
+        return read_mzxml(p, load_ms2=load_ms2, min_intensity=min_intensity)
     role, dilution = infer_injection_role(p.name)
 
     instrument_parts: list[str] = []
@@ -580,10 +780,10 @@ def load_study(
         p
         for p in root.iterdir()
         if p.is_file()
-        and (p.name.lower().endswith(".mzml") or p.name.lower().endswith(".mzml.gz"))
+        and p.name.lower().endswith((".mzml", ".mzml.gz", ".mzxml", ".mzxml.gz"))
     )
     if not files:
-        raise ValueError(f"No .mzML or .mzML.gz files found in {root}")
+        raise ValueError(f"No .mzML/.mzXML files found in {root}")
 
     if len(files) == 1 or max_workers <= 1:
         runs = [read_mzml(f, load_ms2=load_ms2, min_intensity=min_intensity) for f in files]

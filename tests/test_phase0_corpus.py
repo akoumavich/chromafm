@@ -434,3 +434,53 @@ def test_redu_massive_https_url_builder() -> None:
     assert _parse_massive_file_spec(u1) == ("MSV000084900", "ccms_peak/raw/sample 01.mzML")
     assert _parse_massive_file_spec("https://ftp.ebi.ac.uk/pub/databases/metabolights/x.mzML") is None
     assert _build_massive_download_url("f.MSV000084900/raw/sample.raw", "MSV000084900") is None
+
+
+def test_read_mzxml_nested_ms1_ms2_and_probe(tmp_path: Path) -> None:
+    import base64
+    import zlib
+
+    from chromafm.corpus.worker import _quick_probe_mzml
+    from chromafm.extractor.io import read_mzml
+
+    ms1_pairs = np.array([150.055, 12000.0, 300.123, 45000.0], dtype=">f4")
+    ms2_pairs = np.array([110.071, 5000.0, 205.097, 18000.0], dtype=">f4")
+    b64_ms1 = base64.b64encode(zlib.compress(ms1_pairs.tobytes())).decode("ascii")
+    b64_ms2 = base64.b64encode(ms2_pairs.tobytes()).decode("ascii")
+
+    xml_text = f"""<?xml version="1.0" encoding="ISO-8859-1"?>
+<mzXML xmlns="http://sashimi.sourceforge.net/schema_revision/mzXML_3.2">
+  <msRun scanCount="2">
+    <msInstrument msInstrumentID="1">
+      <msModel category="msModel" value="Q Exactive HF"/>
+      <msMassAnalyzer category="msMassAnalyzer" value="Orbitrap"/>
+    </msInstrument>
+    <scan num="1" msLevel="1" polarity="+" retentionTime="PT1M5.5S" centroided="1">
+      <peaks precision="32" byteOrder="network" compressionType="zlib">{b64_ms1}</peaks>
+      <scan num="2" msLevel="2" polarity="+" retentionTime="PT1M6.0S" centroided="1" collisionEnergy="30">
+        <precursorMz>300.123</precursorMz>
+        <peaks precision="32" byteOrder="network" compressionType="none">{b64_ms2}</peaks>
+      </scan>
+    </scan>
+  </msRun>
+</mzXML>
+"""
+    p = tmp_path / "Sample_QC_01.mzXML"
+    p.write_text(xml_text, encoding="utf-8")
+
+    is_prof, has_ms1 = _quick_probe_mzml(p)
+    assert is_prof is False
+    assert has_ms1 is True
+
+    run = read_mzml(p)
+    assert run.run_id == "Sample_QC_01"
+    assert run.polarity == "positive"
+    assert run.mass_analyzer == "orbitrap"
+    assert run.n_scans == 1
+    assert float(run.scan_rts_sec[0]) == pytest.approx(65.5)
+    assert run.mz.shape == (2,)
+    assert float(run.mz[1]) == pytest.approx(300.123, rel=1e-5)
+    assert len(run.ms2_spectra) == 1
+    assert run.ms2_spectra[0].precursor_mz == pytest.approx(300.123)
+    assert run.ms2_spectra[0].collision_energy == pytest.approx(30.0)
+    assert run.ms2_spectra[0].mz.shape == (2,)
