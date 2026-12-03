@@ -1,6 +1,7 @@
 """Command-line interface for ChromaFM."""
 
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Annotated
 
@@ -110,6 +111,14 @@ def harvest_mtbls(
         int,
         typer.Option(help="Max public MetaboLights studies to scan when --studies is omitted."),
     ] = 50,
+    order: Annotated[
+        str,
+        typer.Option(help="Study sampling order when --studies is omitted: stratified, newest, or oldest."),
+    ] = "stratified",
+    merge_catalog: Annotated[
+        str | None,
+        typer.Option(help="Optional existing runs.parquet (local or s3://) to merge and deduplicate into the output catalog."),
+    ] = None,
     s3_catalog_prefix: Annotated[
         str | None,
         typer.Option(help="Optional s3://.../catalog prefix to upload runs.parquet and studies.parquet."),
@@ -121,35 +130,66 @@ def harvest_mtbls(
     workers: Annotated[
         int,
         typer.Option(help="Concurrent HTTP worker threads for harvesting ISA-Tab metadata."),
-    ] = 4,
+    ] = 8,
 ) -> None:
     """Harvest 4-layer ISA-Tab metadata + verified mzML URLs from MetaboLights."""
     output_dir.mkdir(parents=True, exist_ok=True)
+    existing_runs: list[RunMetadata] = []
+    if merge_catalog:
+        src = Path(merge_catalog)
+        if merge_catalog.startswith("s3://"):
+            src = s3_download_file(merge_catalog, output_dir / "_prev_runs.parquet")
+        if src.exists():
+            existing_runs = dataframe_to_runs(pd.read_parquet(src))
+            console.print(f"[cyan]Loaded {len(existing_runs)} existing runs from {merge_catalog} for merge[/cyan]")
+
     if studies:
         study_ids = [s.strip() for s in studies.split(",") if s.strip()]
     else:
-        console.print(f"[cyan]Fetching public MetaboLights study index (limit={limit})...[/cyan]")
-        study_ids = list_public_metabolights_studies(limit=limit)
+        console.print(f"[cyan]Fetching public MetaboLights study index (limit={limit}, order={order})...[/cyan]")
+        study_ids = list_public_metabolights_studies(limit=limit, order=order)
 
-    all_runs: list[RunMetadata] = []
+    t0 = time.perf_counter()
+    new_runs: list[RunMetadata] = []
+    hits = 0
     if workers <= 1 or len(study_ids) <= 1:
         for idx, sid in enumerate(study_ids, start=1):
             cat = harvest_metabolights_study(sid, probe_file_size=not skip_size_probe)
-            console.print(f"[{idx}/{len(study_ids)}] {sid}: {len(cat.runs)} LC-HRMS mzML runs (title={cat.title or '-'})")
-            all_runs.extend(cat.runs)
+            if cat.runs:
+                hits += 1
+                new_runs.extend(cat.runs)
+                console.print(f"[{idx}/{len(study_ids)}] {sid}: {len(cat.runs)} LC-HRMS mzML runs (title={(cat.title or '-')[:70]})")
+            elif idx % 15 == 0 or idx == len(study_ids):
+                console.print(
+                    f"  [dim]progress {idx}/{len(study_ids)} ({hits} LC-HRMS studies, {len(new_runs)} runs, {time.perf_counter() - t0:.0f}s)[/dim]"
+                )
     else:
         with ThreadPoolExecutor(max_workers=min(workers, len(study_ids))) as pool:
-            futs = [
-                (sid, pool.submit(harvest_metabolights_study, sid, probe_file_size=not skip_size_probe))
+            fut_to_sid = {
+                pool.submit(harvest_metabolights_study, sid, probe_file_size=not skip_size_probe): sid
                 for sid in study_ids
-            ]
-            for idx, (sid, fut) in enumerate(futs, start=1):
+            }
+            for idx, fut in enumerate(as_completed(fut_to_sid), start=1):
+                sid = fut_to_sid[fut]
                 cat = fut.result()
                 if cat.runs:
+                    hits += 1
+                    new_runs.extend(cat.runs)
                     console.print(
                         f"[{idx}/{len(study_ids)}] {sid}: {len(cat.runs)} LC-HRMS mzML runs (title={(cat.title or '-')[:70]})"
                     )
-                all_runs.extend(cat.runs)
+                elif idx % 15 == 0 or idx == len(study_ids):
+                    console.print(
+                        f"  [dim]progress {idx}/{len(study_ids)} ({hits} LC-HRMS studies, {len(new_runs)} runs, {time.perf_counter() - t0:.0f}s)[/dim]"
+                    )
+
+    # Deduplicate merged runs by (repository, study_id, assay_id, filename), preferring newly harvested metadata.
+    dedup: dict[tuple[str, str, str, str], RunMetadata] = {}
+    for r in existing_runs:
+        dedup[(r.repository, r.study_id, r.assay_id, r.filename.lower())] = r
+    for r in new_runs:
+        dedup[(r.repository, r.study_id, r.assay_id, r.filename.lower())] = r
+    all_runs = list(dedup.values())
 
     runs_df = runs_to_dataframe(all_runs)
     studies_df = summarize_study_assays(all_runs)
@@ -158,7 +198,10 @@ def harvest_mtbls(
     runs_df.to_parquet(runs_path, index=False)
     studies_df.to_parquet(studies_path, index=False)
 
-    console.print(f"[bold green]Saved {len(runs_df)} runs across {len(studies_df)} study-assays to {output_dir}[/bold green]")
+    console.print(
+        f"[bold green]Saved {len(runs_df)} runs across {len(studies_df)} study-assays to {output_dir} "
+        f"({time.perf_counter() - t0:.1f}s)[/bold green]"
+    )
     if s3_catalog_prefix:
         prefix = s3_catalog_prefix.rstrip("/")
         s3_upload_file(runs_path, f"{prefix}/runs.parquet")

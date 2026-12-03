@@ -262,3 +262,15 @@ def test_streaming_worker_end_to_end_and_idempotency(tmp_path: Path) -> None:
         skip_existing=True,
     )
     assert res2["status"] == "skipped_exists"
+
+
+def test_metabolights_skips_vendor_raw_and_agilent_folders() -> None:
+    from chromafm.corpus.metabolights import _is_candidate_mzml_subdir
+
+    assert _is_candidate_mzml_subdir("FILES/") is True
+    assert _is_candidate_mzml_subdir("DERIVED_FILES/") is True
+    assert _is_candidate_mzml_subdir("HILIC_POS/") is True
+    assert _is_candidate_mzml_subdir("Sample_01_POS.raw/") is False
+    assert _is_candidate_mzml_subdir("Sample_02_NEG.d/") is False
+    assert _is_candidate_mzml_subdir("RAW_001.RAW/") is False
+    assert _is_candidate_mzml_subdir("Run01.wiff/") is False

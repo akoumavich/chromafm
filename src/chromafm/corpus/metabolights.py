@@ -8,6 +8,7 @@ import io
 import json
 import re
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -27,6 +28,22 @@ _USER_AGENT = "ChromaFM/0.1 (+https://github.com/akoumavich/chromafm)"
 
 _SKIP_ASSAY_RE = re.compile(r"(?:^|[_\-\s])(nmr|gc-?ms|maldi|fia|dims|icp-?ms)(?:$|[_\-\s.])", re.IGNORECASE)
 _TRIPLE_QUAD_RE = re.compile(r"(?:triple\s*quad|qqq|tsq|qtrap|xevo\s*tq|6495|6470|mrm|srm)", re.IGNORECASE)
+_VENDOR_DIR_SUFFIXES = (
+    ".raw/",
+    ".d/",
+    ".wiff/",
+    ".wiff2/",
+    ".baf/",
+    ".yep/",
+    ".fid/",
+    ".ser/",
+    ".lcd/",
+    ".qgd/",
+    ".cdf/",
+    ".mzxml/",
+    ".zip/",
+    ".tar/",
+)
 
 
 class _HrefParser(html.parser.HTMLParser):
@@ -41,12 +58,18 @@ class _HrefParser(html.parser.HTMLParser):
                     self.hrefs.append(v)
 
 
-def _http_get_text(url: str, *, retries: int = 4, timeout: int = 30) -> str | None:
+def _http_get_text(url: str, *, retries: int = 2, timeout: int = 20) -> str | None:
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read().decode("utf-8", errors="ignore")
+        except urllib.error.HTTPError as exc:
+            # Never waste backoff retries on permanent 4xx errors.
+            if exc.code in (400, 401, 403, 404, 410):
+                return None
+            if attempt + 1 < retries:
+                time.sleep(1.5 * (2**attempt))
         except Exception:
             if attempt + 1 < retries:
                 time.sleep(1.5 * (2**attempt))
@@ -57,9 +80,14 @@ def _http_head_size_mb(url: str) -> float | None:
     for attempt in range(2):
         try:
             req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": _USER_AGENT})
-            with urllib.request.urlopen(req, timeout=12) as resp:
+            with urllib.request.urlopen(req, timeout=10) as resp:
                 cl = resp.headers.get("Content-Length")
                 return round(int(cl) / (1024 * 1024), 2) if cl else None
+        except urllib.error.HTTPError as exc:
+            if exc.code in (400, 401, 403, 404, 410):
+                return None
+            if attempt == 0:
+                time.sleep(0.8)
         except Exception:
             if attempt == 0:
                 time.sleep(0.8)
@@ -75,12 +103,39 @@ def _list_directory_hrefs(url: str) -> list[str]:
     return [h for h in parser.hrefs if not h.startswith(("?", "/")) and h not in ("../", "./")]
 
 
-def _discover_study_mzml_index(study_url: str, max_depth: int = 2) -> dict[str, str]:
+def _is_candidate_mzml_subdir(href: str) -> bool:
+    """Return True only for organizing subfolders (never vendor .raw/.d sample folders)."""
+    if not href.endswith("/"):
+        return False
+    low = href.lower()
+    if low.endswith(_VENDOR_DIR_SUFFIXES):
+        return False
+    stem = low.rstrip("/")
+    # Exact/organizing subfolder names commonly used by MetaboLights studies.
+    return any(
+        k in stem
+        for k in ("files", "derived", "mzml", "pos", "neg", "hilic", "rp", "lc-ms", "lcms", "ms_data", "spectra")
+    )
+
+
+def _discover_study_mzml_index(
+    study_url: str,
+    *,
+    root_hrefs: list[str] | None = None,
+    max_depth: int = 2,
+    max_subdirs_per_dir: int = 12,
+    max_total_dirs: int = 16,
+) -> dict[str, str]:
     """Build a filename (basename, lowercase & exact) -> download URL index for a MetaboLights study."""
     index: dict[str, str] = {}
+    dirs_visited = 0
 
-    def _walk(url: str, depth: int) -> None:
-        hrefs = _list_directory_hrefs(url)
+    def _walk(url: str, depth: int, preloaded_hrefs: list[str] | None = None) -> None:
+        nonlocal dirs_visited
+        if dirs_visited >= max_total_dirs:
+            return
+        hrefs = preloaded_hrefs if preloaded_hrefs is not None else _list_directory_hrefs(url)
+        dirs_visited += 1
         subdirs: list[str] = []
         for h in hrefs:
             low = h.lower()
@@ -89,13 +144,17 @@ def _discover_study_mzml_index(study_url: str, max_depth: int = 2) -> dict[str, 
                 bname = Path(h).name
                 index[bname] = full
                 index[bname.lower()] = full
-            elif h.endswith("/") and depth < max_depth:
-                if any(k in low for k in ("files", "raw", "derived", "mzml", "pos", "neg", "hilic", "rp", "lc")):
-                    subdirs.append(full)
+            elif depth < max_depth and _is_candidate_mzml_subdir(h):
+                subdirs.append(full)
+        # If a directory contains dozens of subfolders (e.g. per-sample vendor folders), skip descending into them.
+        if len(subdirs) > max_subdirs_per_dir:
+            return
         for sd in subdirs:
+            if dirs_visited >= max_total_dirs:
+                break
             _walk(sd, depth + 1)
 
-    _walk(study_url, 0)
+    _walk(study_url, 0, preloaded_hrefs=root_hrefs)
     return index
 
 
@@ -367,6 +426,17 @@ def harvest_metabolights_study(
     if not root_hrefs:
         return StudyCatalog(study_id=study_id, repository="metabolights", runs=[])
 
+    # Early-exit pure NMR / GC-MS / MALDI / ICP-MS studies before inspecting FILES/ or ISA-Tab tables.
+    a_files = [h for h in root_hrefs if h.startswith("a_") and h.endswith(".txt")]
+    lcms_a_files = [h for h in a_files if not _SKIP_ASSAY_RE.search(h)]
+    if a_files and not lcms_a_files:
+        return StudyCatalog(study_id=study_id, repository="metabolights", runs=[])
+
+    # Build verified .mzML URL index reusing root_hrefs (skip studies with no .mzML files before downloading ISA-Tab).
+    mzml_index = _discover_study_mzml_index(study_url, root_hrefs=root_hrefs, max_depth=2)
+    if not mzml_index:
+        return StudyCatalog(study_id=study_id, repository="metabolights", runs=[])
+
     # Parse optional study title from i_Investigation.txt
     title: str | None = None
     inv_files = [h for h in root_hrefs if h.startswith("i_") and h.endswith(".txt")]
@@ -388,15 +458,9 @@ def harvest_metabolights_study(
         if s_txt:
             sample_map.update(parse_isa_sample_table(s_txt))
 
-    # Build verified .mzML URL index
-    mzml_index = _discover_study_mzml_index(study_url, max_depth=2)
-    if not mzml_index:
-        return StudyCatalog(study_id=study_id, repository="metabolights", title=title, runs=[])
-
-    # Parse all LC-MS a_*.txt assay tables
-    a_files = [h for h in root_hrefs if h.startswith("a_") and h.endswith(".txt")]
+    # Parse all candidate LC-MS a_*.txt assay tables
     all_runs: list[RunMetadata] = []
-    for af in a_files:
+    for af in lcms_a_files:
         a_txt = _http_get_text(study_url + af)
         if not a_txt:
             continue
@@ -436,15 +500,43 @@ def harvest_metabolights_study(
     return StudyCatalog(study_id=study_id, repository="metabolights", title=title, runs=all_runs)
 
 
-def list_public_metabolights_studies(limit: int | None = None) -> list[str]:
-    """Fetch the list of all public MetaboLights study accessions from the EBI REST API."""
+def _mtbls_num_key(study_id: str) -> int:
+    m = re.search(r"(\d+)$", study_id)
+    return int(m.group(1)) if m else 0
+
+
+def list_public_metabolights_studies(
+    limit: int | None = None,
+    *,
+    order: str = "stratified",
+) -> list[str]:
+    """Fetch public MetaboLights study accessions from the EBI REST API.
+
+    Args:
+        limit: Optional maximum number of study IDs to return.
+        order: Selection order when `limit` is set:
+            - "stratified" (default): evenly strided across the full archive (spans legacy + modern Orbitrap/Q-TOF/timsTOF).
+            - "newest": highest MTBLS numbers first.
+            - "oldest": lowest MTBLS numbers first.
+    """
     body = _http_get_text(MTBLS_REST_STUDIES, retries=3, timeout=30)
     if not body:
         return []
     try:
         payload = json.loads(body)
         studies = payload.get("content", []) if isinstance(payload, dict) else payload
-        ids = [str(s) for s in studies if str(s).startswith("MTBLS")]
-        return ids[:limit] if limit is not None else ids
+        ids = sorted({str(s) for s in studies if str(s).startswith("MTBLS")}, key=_mtbls_num_key)
+        if limit is None or limit >= len(ids):
+            return list(reversed(ids)) if order == "newest" else ids
+        if order == "oldest":
+            return ids[:limit]
+        if order == "newest":
+            return list(reversed(ids))[:limit]
+        # Stratified stride across the archive, skipping the oldest ~5% (mostly 2012 NMR/NetCDF).
+        pool = ids[max(0, len(ids) // 20) :]
+        if limit >= len(pool):
+            return pool
+        step = len(pool) / float(limit)
+        return [pool[int(i * step)] for i in range(limit)]
     except Exception:
         return []
