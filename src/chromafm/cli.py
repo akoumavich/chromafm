@@ -1,5 +1,6 @@
 """Command-line interface for ChromaFM."""
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated
 
@@ -117,6 +118,10 @@ def harvest_mtbls(
         bool,
         typer.Option(help="Skip HTTP HEAD file-size probing for faster metadata harvesting."),
     ] = False,
+    workers: Annotated[
+        int,
+        typer.Option(help="Concurrent HTTP worker threads for harvesting ISA-Tab metadata."),
+    ] = 4,
 ) -> None:
     """Harvest 4-layer ISA-Tab metadata + verified mzML URLs from MetaboLights."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -127,10 +132,24 @@ def harvest_mtbls(
         study_ids = list_public_metabolights_studies(limit=limit)
 
     all_runs: list[RunMetadata] = []
-    for idx, sid in enumerate(study_ids, start=1):
-        cat = harvest_metabolights_study(sid, probe_file_size=not skip_size_probe)
-        console.print(f"[{idx}/{len(study_ids)}] {sid}: {len(cat.runs)} LC-HRMS mzML runs (title={cat.title or '-'})")
-        all_runs.extend(cat.runs)
+    if workers <= 1 or len(study_ids) <= 1:
+        for idx, sid in enumerate(study_ids, start=1):
+            cat = harvest_metabolights_study(sid, probe_file_size=not skip_size_probe)
+            console.print(f"[{idx}/{len(study_ids)}] {sid}: {len(cat.runs)} LC-HRMS mzML runs (title={cat.title or '-'})")
+            all_runs.extend(cat.runs)
+    else:
+        with ThreadPoolExecutor(max_workers=min(workers, len(study_ids))) as pool:
+            futs = [
+                (sid, pool.submit(harvest_metabolights_study, sid, probe_file_size=not skip_size_probe))
+                for sid in study_ids
+            ]
+            for idx, (sid, fut) in enumerate(futs, start=1):
+                cat = fut.result()
+                if cat.runs:
+                    console.print(
+                        f"[{idx}/{len(study_ids)}] {sid}: {len(cat.runs)} LC-HRMS mzML runs (title={(cat.title or '-')[:70]})"
+                    )
+                all_runs.extend(cat.runs)
 
     runs_df = runs_to_dataframe(all_runs)
     studies_df = summarize_study_assays(all_runs)

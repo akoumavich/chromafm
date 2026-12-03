@@ -34,6 +34,7 @@ def main() -> None:
     parser.add_argument("--max-units", type=int, default=0, help="Optional cap on study-assays per shard (0=all).")
     parser.add_argument("--max-runs-per-unit", type=int, default=0, help="Optional cap on runs per assay (0=all).")
     parser.add_argument("--max-file-mb", type=float, default=150.0)
+    parser.add_argument("--workers", type=int, default=0, help="Extract workers per job (0=auto, capped at 8).")
     parser.add_argument("--skip-profile", action="store_true")
     parser.add_argument("--repo-url", default="https://github.com/akoumavich/chromafm.git")
     parser.add_argument("--branch", default="main")
@@ -99,6 +100,8 @@ def main() -> None:
             str(args.max_runs_per_unit),
             "--max-file-mb",
             str(args.max_file_mb),
+            "--workers",
+            str(args.workers),
             "--repo-url",
             args.repo_url,
             "--branch",

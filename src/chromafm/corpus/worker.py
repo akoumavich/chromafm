@@ -297,6 +297,8 @@ def process_study_assay(
             catalog_metadata=meta_lookup,
             min_dqs=min_dqs,
             max_workers=workers,
+            write_csv=s3_corpus_prefix is None,
+            patch_float16=s3_corpus_prefix is not None,
         )
 
         # Inject corpus provenance into summary.json

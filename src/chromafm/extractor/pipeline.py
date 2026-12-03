@@ -327,6 +327,8 @@ def extract_directory(
     audit_max_features: int = 24,
     load_ms2: bool = True,
     force_role: InjectionRole | None = None,
+    write_csv: bool = True,
+    patch_float16: bool = False,
 ) -> tuple[StudyExtraction, dict[str, Path]]:
     """Load an mzML study directory, execute Phase 1 extraction, and export tables + metadata + HTML audit."""
     in_path = Path(input_dir)
@@ -385,6 +387,8 @@ def extract_directory(
         run_metadata=enriched_meta,
         timings_sec=extraction.timings_sec,
         dilution_factors=dilution_factors,
+        write_csv=write_csv,
+        patch_float16=patch_float16,
     )
     html_path = export_html_audit(
         extraction.result,

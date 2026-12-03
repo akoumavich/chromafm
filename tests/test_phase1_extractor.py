@@ -31,6 +31,8 @@ from chromafm.extractor.pipeline import extract_directory, extract_study
         ("Solvent_Wash_01.mzML", InjectionRole.BLANK, None),
         ("NIST_SRM1950_01.mzML", InjectionRole.REFERENCE_STANDARD, None),
         ("QC1_002.mzML", InjectionRole.POOLED_QC, None),
+        ("QC_10_POS.mzML", InjectionRole.POOLED_QC, None),
+        ("QC_25_NEG.mzML", InjectionRole.POOLED_QC, None),
         ("Blanc04.mzML", InjectionRole.BLANK, None),
         ("QC_dil_1_4.mzML", InjectionRole.DILUTION_QC, 0.25),
         ("QC_dil_50pct.mzML", InjectionRole.DILUTION_QC, 0.50),

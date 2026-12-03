@@ -58,13 +58,17 @@ def main() -> None:
 
     _ensure_chromafm_installed(args.repo_url, args.branch)
 
+    from pathlib import Path
+
     from chromafm.corpus.worker import process_catalog_shard
 
-    n_workers = args.workers if args.workers > 0 else max(1, os.cpu_count() or 4)
+    n_workers = args.workers if args.workers > 0 else min(max(1, os.cpu_count() or 4), 8)
+    work_dir = "/opt/ml/processing/work" if Path("/opt/ml/processing").exists() else "/tmp/chromafm_proc"
+    print(f"[entrypoint] shard={args.shard_index}/{args.num_shards} workers={n_workers} work_dir={work_dir}", flush=True)
     process_catalog_shard(
         runs_catalog_path=args.runs_catalog,
         s3_corpus_prefix=args.s3_corpus_prefix,
-        work_dir="/tmp/chromafm_proc",
+        work_dir=work_dir,
         shard_index=args.shard_index,
         num_shards=args.num_shards,
         max_units=args.max_units if args.max_units > 0 else None,

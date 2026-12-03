@@ -137,27 +137,38 @@ def export_feature_outputs(
     run_metadata: list[RunMetadata] | None = None,
     timings_sec: dict[str, float] | None = None,
     dilution_factors: list[float | None] | None = None,
+    write_csv: bool = True,
+    patch_float16: bool = False,
 ) -> dict[str, Path]:
-    """Write Parquet feature table, MZmine-compatible CSV, 32-pt EIC patches, and JSON summary."""
+    """Write Parquet feature table, optional MZmine CSV, 32-pt EIC patches, and JSON summary."""
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
     df = build_feature_dataframe(result, groups=groups, paired_ms2_ids=paired_ms2_ids)
-    csv_path = out / "features_mzmine.csv"
     parquet_path = out / "features.parquet"
-    df.to_csv(csv_path, index=False)
     df.to_parquet(parquet_path, index=False)
+    csv_path: Path | None = None
+    if write_csv:
+        csv_path = out / "features_mzmine.csv"
+        df.to_csv(csv_path, index=False)
 
-    # Save compact 32-pt EIC patches for Phase 2 tokenization.
+    # Save compact 32-pt EIC patches for Phase 2 tokenization (optionally float16 for S3 corpus scale).
     patches_path = out / "eic_patches.npz"
     if result.features and result.features[0].eic_patches is not None:
         patches = np.stack([f.eic_patches for f in result.features], axis=0)  # (F, N, 32)
     else:
         patches = np.zeros((len(result.features), len(result.sample_ids), 32), dtype=np.float32)
 
+    if patch_float16 and patches.size > 0:
+        # Normalize each (feature, sample) patch to [0, 1] in float16; exact scale is in sample_areas.
+        pmax = np.max(patches, axis=-1, keepdims=True)
+        patches_save = np.where(pmax > 0.0, patches / np.maximum(pmax, 1e-12), 0.0).astype(np.float16)
+    else:
+        patches_save = patches
+
     np.savez_compressed(
         patches_path,
-        eic_patches=patches,
+        eic_patches=patches_save,
         feature_ids=np.array([f.feature_id for f in result.features]),
         sample_ids=np.array(result.sample_ids),
         consensus_mz=np.array([f.consensus_mz for f in result.features], dtype=np.float64),
@@ -242,11 +253,12 @@ def export_feature_outputs(
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
     outputs: dict[str, Path] = {
-        "csv": csv_path,
         "parquet": parquet_path,
         "patches": patches_path,
         "summary": summary_path,
     }
+    if csv_path is not None:
+        outputs["csv"] = csv_path
     if paired_ms2 is not None:
         outputs["paired_ms2"] = export_paired_ms2(result.features, paired_ms2, out / "paired_ms2.parquet")
     if run_metadata is not None:
@@ -334,7 +346,7 @@ def export_html_audit(
         sections_html.append(fig_warp.to_html(full_html=False, include_plotlyjs=include_plotlyjs))
         include_plotlyjs = False
 
-    # 2. Feature landscape (m/z vs RT colored by DQS) + Asymmetry distribution.
+    # 2. Feature landscape (m/z vs RT colored by DQS, downsampled to <= 5000 pts so audit.html stays <1 MB).
     if result.features:
         fig_land = make_subplots(
             rows=1,
@@ -342,14 +354,19 @@ def export_html_audit(
             subplot_titles=("Feature Map (RT vs m/z, colored by DQS)", "USP Peak Asymmetry Factor Distribution"),
             column_widths=[0.62, 0.38],
         )
-        mzs = [f.consensus_mz for f in result.features]
-        rts = [f.apex_rt_sec for f in result.features]
-        dqss = [f.dqs_score for f in result.features]
-        asyms = [f.asymmetry_factor for f in result.features]
+        feats_plot = result.features
+        if len(feats_plot) > 5000:
+            # Keep top 5000 by SNR/area for crisp, lightweight interactive scatter plots.
+            order = np.argsort([f.snr for f in feats_plot])[::-1][:5000]
+            feats_plot = [feats_plot[int(i)] for i in order]
+        mzs = [round(f.consensus_mz, 4) for f in feats_plot]
+        rts = [round(f.apex_rt_sec, 1) for f in feats_plot]
+        dqss = [round(f.dqs_score, 3) for f in feats_plot]
+        asyms = [round(f.asymmetry_factor, 2) for f in feats_plot]
         hover = [
-            f"{f.feature_id}<br>m/z={f.consensus_mz:.5f}<br>RT={f.apex_rt_sec:.1f}s"
-            f"<br>DQS={f.dqs_score:.2f} | As={f.asymmetry_factor:.2f} | Deconv={f.is_deconvolved}"
-            for f in result.features
+            f"{f.feature_id}<br>m/z={f.consensus_mz:.4f}<br>RT={f.apex_rt_sec:.1f}s"
+            f"<br>DQS={f.dqs_score:.2f} | As={f.asymmetry_factor:.2f}"
+            for f in feats_plot
         ]
         fig_land.add_trace(
             go.Scattergl(
