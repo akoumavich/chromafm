@@ -21,7 +21,7 @@ from torch.utils.data import DataLoader
 from chromafm.corpus.worker import s3_download_file, s3_object_exists
 from chromafm.model.alignment import evaluate_zero_shot_alignment
 from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
-from chromafm.model.dataset import ChromaFMDataset, make_collate_fn, sync_corpus_for_training
+from chromafm.model.dataset import DiskBackedChromaFMDataset, make_collate_fn, sync_corpus_for_training
 
 DEFAULT_CORPUS = "s3://sagemaker-eu-central-2-302263068870/mohsen_folder/chromafm/corpus"
 
@@ -147,11 +147,12 @@ def evaluate_checkpoint(
         allowed = set()
 
     assay_dirs = sync_corpus_for_training(corpus_location, cache_dir=cdir / "corpus")
-    ds = ChromaFMDataset.from_assay_dirs(
+    ds = DiskBackedChromaFMDataset.from_assay_dirs(
         assay_dirs,
         allowed_studies=allowed if allowed else None,
         max_tokens=max_tokens,
         min_dqs=min_dqs,
+        token_cache_dir=cdir / "_token_shards",
     )
     if len(ds) == 0:
         return {"error": f"No runs found for split={split!r} (allowed={sorted(allowed)})"}
@@ -192,7 +193,7 @@ def evaluate_checkpoint(
         sample_embs.append(out.sample_embedding.float().cpu().numpy())
         z_np = out.feature_embeddings.float().cpu().numpy()
         for off in range(b):
-            s = ds.samples[cursor + off]
+            s = ds[cursor + off]
             uid = s.unit_id or f"{s.study_id}__{s.assay_id}"
             if s.feature_ids:
                 for j, fid in enumerate(s.feature_ids):
@@ -206,19 +207,19 @@ def evaluate_checkpoint(
         cursor += b
 
     embs = np.concatenate(sample_embs, axis=0)
-    studies = [s.study_id for s in ds.samples]
-    assays = [s.assay_id for s in ds.samples]
-    bios = [s.biospecimen_id for s in ds.samples]
-    roles = [s.role for s in ds.samples]
+    studies = [s.study_id for s in ds.index_entries]
+    assays = [s.assay_id for s in ds.index_entries]
+    bios = [s.biospecimen_id for s in ds.index_entries]
+    roles = [s.role for s in ds.index_entries]
 
     # Goal 1: Within-study phenotype linear probes
     pheno_probes: dict[str, dict[str, float]] = {}
     by_unit_idx: dict[str, list[int]] = defaultdict(list)
-    for i, s in enumerate(ds.samples):
+    for i, s in enumerate(ds.index_entries):
         if s.phenotype_label and s.role == "biological":
             by_unit_idx[s.unit_id or f"{s.study_id}__{s.assay_id}"].append(i)
     for uid, idxs in sorted(by_unit_idx.items()):
-        res_p = _within_study_linear_probe(embs[idxs], [str(ds.samples[i].phenotype_label) for i in idxs])
+        res_p = _within_study_linear_probe(embs[idxs], [str(ds.index_entries[i].phenotype_label) for i in idxs])
         if res_p is not None:
             pheno_probes[uid] = res_p
 

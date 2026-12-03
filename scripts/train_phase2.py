@@ -26,6 +26,7 @@ from chromafm.corpus.worker import s3_upload_file
 from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
 from chromafm.model.dataset import (
     ChromaFMDataset,
+    DiskBackedChromaFMDataset,
     StudyAwareBatchSampler,
     load_alignment_cluster_map,
     make_collate_fn,
@@ -138,7 +139,7 @@ def evaluate_heldout_studies(
             targs_all.append(batch["abundance"].numpy()[active])
         embs_all.append(out.sample_embedding.float().cpu().numpy())
         for offset in range(b):
-            s = dataset.samples[idx_cursor + offset]
+            s = dataset.index_entries[idx_cursor + offset]
             meta_studies.append(s.study_id)
             meta_assays.append(s.assay_id)
             meta_bios.append(s.biospecimen_id)
@@ -238,11 +239,19 @@ def main() -> None:
             f"val={sorted(splits['val'])}, test={sorted(splits['test'])}",
             flush=True,
         )
-        train_ds = ChromaFMDataset.from_assay_dirs(
-            assay_dirs, allowed_studies=splits["train"], max_tokens=args.max_tokens, min_dqs=args.min_dqs
+        train_ds = DiskBackedChromaFMDataset.from_assay_dirs(
+            assay_dirs,
+            allowed_studies=splits["train"],
+            max_tokens=args.max_tokens,
+            min_dqs=args.min_dqs,
+            token_cache_dir=Path(args.cache_dir) / "_token_shards",
         )
-        val_ds = ChromaFMDataset.from_assay_dirs(
-            assay_dirs, allowed_studies=splits["val"], max_tokens=args.max_tokens, min_dqs=args.min_dqs
+        val_ds = DiskBackedChromaFMDataset.from_assay_dirs(
+            assay_dirs,
+            allowed_studies=splits["val"],
+            max_tokens=args.max_tokens,
+            min_dqs=args.min_dqs,
+            token_cache_dir=Path(args.cache_dir) / "_token_shards",
         )
         align_cluster_map = load_alignment_cluster_map(
             args.corpus, allowed_studies=splits["train"], cache_dir=args.cache_dir

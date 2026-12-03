@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import random
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -170,28 +171,129 @@ def sync_corpus_for_training(
     return local_dirs
 
 
+@dataclass(frozen=True)
+class RunIndexEntry:
+    """Lightweight metadata handle for a single run (holds zero feature arrays in RAM)."""
+
+    run_id: str
+    study_id: str
+    assay_id: str
+    unit_id: str
+    biospecimen_id: str | None
+    role: str
+    phenotype_label: str | None
+    cache_path: Path | None = None
+    local_idx: int = 0
+
+
+def _pack_token_compact(tok: SampleFeatureTokens) -> dict[str, object]:
+    """Pack SampleFeatureTokens into a compact float16 + sparse-MS2 dict (~200 KB/run)."""
+    ms2_idx: np.ndarray | None = None
+    ms2_vals: np.ndarray | None = None
+    ms2_dim = 0
+    if tok.paired_ms2_embeddings is not None and tok.paired_ms2_mask is not None:
+        ms2_dim = int(tok.paired_ms2_embeddings.shape[1])
+        nz = np.flatnonzero(tok.paired_ms2_mask)
+        if nz.size > 0:
+            ms2_idx = nz.astype(np.int32)
+            ms2_vals = tok.paired_ms2_embeddings[nz].astype(np.float16)
+    return {
+        "run_id": tok.run_id,
+        "study_id": tok.study_id,
+        "assay_id": tok.assay_id,
+        "unit_id": tok.unit_id,
+        "feature_ids": tok.feature_ids,
+        "mz": tok.mz.astype(np.float32),
+        "kmd": tok.kmd.astype(np.float16) if tok.kmd is not None else None,
+        "relative_rt": tok.relative_rt.astype(np.float16),
+        "normalized_abundance": tok.normalized_abundance.astype(np.float16),
+        "dqs_score": tok.dqs_score.astype(np.float16),
+        "eic_patches": tok.eic_patches.astype(np.float16) if tok.eic_patches is not None else None,
+        "isotope_features": tok.isotope_features.astype(np.float16) if tok.isotope_features is not None else None,
+        "ms2_idx": ms2_idx,
+        "ms2_vals": ms2_vals,
+        "ms2_dim": ms2_dim,
+        "modality_ids": tok.modality_ids,
+        "biospecimen_id": tok.biospecimen_id,
+        "role": tok.role,
+        "phenotype_label": tok.phenotype_label,
+    }
+
+
+def _unpack_token_compact(d: dict[str, object]) -> SampleFeatureTokens:
+    mz = np.asarray(d["mz"], dtype=np.float32)
+    m = int(mz.shape[0])
+    ms2_dim = int(d.get("ms2_dim", 0) or 0)
+    ms2_emb: np.ndarray | None = None
+    ms2_mask: np.ndarray | None = None
+    if ms2_dim > 0:
+        ms2_emb = np.zeros((m, ms2_dim), dtype=np.float32)
+        ms2_mask = np.zeros(m, dtype=bool)
+        if d.get("ms2_idx") is not None and d.get("ms2_vals") is not None:
+            idx = np.asarray(d["ms2_idx"], dtype=np.int64)
+            vals = np.asarray(d["ms2_vals"], dtype=np.float32)
+            ms2_emb[idx] = vals
+            ms2_mask[idx] = True
+    return SampleFeatureTokens(
+        run_id=str(d["run_id"]),
+        study_id=str(d["study_id"]),
+        assay_id=str(d["assay_id"]),
+        unit_id=str(d["unit_id"]),
+        feature_ids=d.get("feature_ids"),  # type: ignore[arg-type]
+        mz=mz,
+        kmd=np.asarray(d["kmd"], dtype=np.float32) if d.get("kmd") is not None else None,
+        relative_rt=np.asarray(d["relative_rt"], dtype=np.float32),
+        normalized_abundance=np.asarray(d["normalized_abundance"], dtype=np.float32),
+        dqs_score=np.asarray(d["dqs_score"], dtype=np.float32),
+        eic_patches=np.asarray(d["eic_patches"], dtype=np.float32) if d.get("eic_patches") is not None else None,
+        isotope_features=np.asarray(d["isotope_features"], dtype=np.float32) if d.get("isotope_features") is not None else None,
+        paired_ms2_embeddings=ms2_emb,
+        paired_ms2_mask=ms2_mask,
+        modality_ids=d.get("modality_ids"),  # type: ignore[arg-type]
+        biospecimen_id=d.get("biospecimen_id"),  # type: ignore[arg-type]
+        role=str(d.get("role") or "biological"),
+        phenotype_label=d.get("phenotype_label"),  # type: ignore[arg-type]
+    )
+
+
 class ChromaFMDataset(Dataset[SampleFeatureTokens]):
     """In-memory tokenized dataset of LC-MS1 runs with strict study-level metadata indexing."""
 
     def __init__(self, samples: list[SampleFeatureTokens]) -> None:
         self.samples = list(samples)
+        self.index_entries = [
+            RunIndexEntry(
+                run_id=s.run_id,
+                study_id=s.study_id,
+                assay_id=s.assay_id,
+                unit_id=s.unit_id or f"{s.study_id}__{s.assay_id}",
+                biospecimen_id=s.biospecimen_id,
+                role=s.role,
+                phenotype_label=s.phenotype_label,
+                local_idx=i,
+            )
+            for i, s in enumerate(self.samples)
+        ]
+        self._build_vocab()
+
+    def _build_vocab(self) -> None:
         self.study_to_int: dict[str, int] = {}
         self.assay_to_int: dict[str, int] = {}
         self.bio_to_int: dict[tuple[str, str], int] = {}
         self.pheno_to_int: dict[tuple[str, str], int] = {}
 
-        for s in self.samples:
-            if s.study_id not in self.study_to_int:
-                self.study_to_int[s.study_id] = len(self.study_to_int)
-            akey = f"{s.study_id}__{s.assay_id}"
+        for e in self.index_entries:
+            if e.study_id not in self.study_to_int:
+                self.study_to_int[e.study_id] = len(self.study_to_int)
+            akey = f"{e.study_id}__{e.assay_id}"
             if akey not in self.assay_to_int:
                 self.assay_to_int[akey] = len(self.assay_to_int)
-            if s.biospecimen_id:
-                bkey = (s.study_id, s.biospecimen_id)
+            if e.biospecimen_id:
+                bkey = (e.study_id, e.biospecimen_id)
                 if bkey not in self.bio_to_int:
                     self.bio_to_int[bkey] = len(self.bio_to_int)
-            if s.phenotype_label:
-                pkey = (s.study_id, s.phenotype_label.lower())
+            if e.phenotype_label:
+                pkey = (e.study_id, e.phenotype_label.lower())
                 if pkey not in self.pheno_to_int:
                     self.pheno_to_int[pkey] = len(self.pheno_to_int)
 
@@ -229,6 +331,105 @@ class ChromaFMDataset(Dataset[SampleFeatureTokens]):
         return 1024
 
 
+class DiskBackedChromaFMDataset(ChromaFMDataset):
+    """Scalable LRU-cached disk-backed dataset supporting 50k-500k+ runs in < 2 GiB RAM.
+
+    Pre-tokenizes each extracted assay once into a compact float16 + sparse-MS2 `.pt` shard
+    and streams assays lazily on demand through a bounded LRU cache.
+    """
+
+    def __init__(
+        self,
+        index_entries: list[RunIndexEntry],
+        *,
+        ms2_dim: int = 1024,
+        max_cached_assays: int = 32,
+    ) -> None:
+        self.samples = []
+        self.index_entries = list(index_entries)
+        self._ms2_dim = ms2_dim
+        self._max_cached = max(4, max_cached_assays)
+        self._lru: OrderedDict[Path, list[dict[str, object]]] = OrderedDict()
+        self._build_vocab()
+
+    @classmethod
+    def from_assay_dirs(
+        cls,
+        assay_dirs: list[Path],
+        *,
+        allowed_studies: set[str] | None = None,
+        max_tokens: int = 1024,
+        min_dqs: float = 0.35,
+        token_cache_dir: Path | str = "/tmp/chromafm_token_shards",
+        max_cached_assays: int = 32,
+    ) -> DiskBackedChromaFMDataset:
+        troot = Path(token_cache_dir)
+        troot.mkdir(parents=True, exist_ok=True)
+        entries: list[RunIndexEntry] = []
+        detected_ms2_dim = 0
+
+        for adir in assay_dirs:
+            study_guess = adir.name.split("__", 1)[0]
+            if allowed_studies is not None and study_guess not in allowed_studies:
+                continue
+            shard_p = troot / f"{adir.name}_m{max_tokens}_d{int(round(min_dqs * 100))}.pt"
+
+            # Rebuild token shard if missing or older than updated features/ms2_embeddings
+            src_mtime = max(
+                (p.stat().st_mtime for p in (adir / "features.parquet", adir / "ms2_embeddings.parquet") if p.exists()),
+                default=0.0,
+            )
+            if not shard_p.exists() or shard_p.stat().st_mtime < src_mtime:
+                toks = tokenize_extracted_assay(adir, max_tokens=max_tokens, min_dqs=min_dqs)
+                packed = [_pack_token_compact(t) for t in toks]
+                torch.save(packed, shard_p)
+            else:
+                packed = torch.load(shard_p, map_location="cpu", weights_only=False)
+
+            for loc_i, rec in enumerate(packed):
+                sid = str(rec["study_id"])
+                if allowed_studies is not None and sid not in allowed_studies:
+                    continue
+                md = int(rec.get("ms2_dim", 0) or 0)
+                if md > 0:
+                    detected_ms2_dim = md
+                entries.append(
+                    RunIndexEntry(
+                        run_id=str(rec["run_id"]),
+                        study_id=sid,
+                        assay_id=str(rec["assay_id"]),
+                        unit_id=str(rec["unit_id"]),
+                        biospecimen_id=rec.get("biospecimen_id"),  # type: ignore[arg-type]
+                        role=str(rec.get("role") or "biological"),
+                        phenotype_label=rec.get("phenotype_label"),  # type: ignore[arg-type]
+                        cache_path=shard_p,
+                        local_idx=loc_i,
+                    )
+                )
+
+        return cls(entries, ms2_dim=detected_ms2_dim or 1024, max_cached_assays=max_cached_assays)
+
+    def __len__(self) -> int:
+        return len(self.index_entries)
+
+    def __getitem__(self, idx: int) -> SampleFeatureTokens:
+        entry = self.index_entries[idx]
+        assert entry.cache_path is not None
+        packed_list = self._lru.get(entry.cache_path)
+        if packed_list is None:
+            packed_list = torch.load(entry.cache_path, map_location="cpu", weights_only=False)
+            self._lru[entry.cache_path] = packed_list
+            if len(self._lru) > self._max_cached:
+                self._lru.popitem(last=False)
+        else:
+            self._lru.move_to_end(entry.cache_path)
+        return _unpack_token_compact(packed_list[entry.local_idx])
+
+    @property
+    def ms2_embed_dim(self) -> int:
+        return self._ms2_dim
+
+
 class StudyAwareBatchSampler(Sampler[list[int]]):
     """Sample mini-batches containing 2-4 distinct studies with multiple runs per study.
 
@@ -255,7 +456,7 @@ class StudyAwareBatchSampler(Sampler[list[int]]):
 
         self.by_study: dict[str, list[int]] = defaultdict(list)
         self.twins_by_study: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
-        for idx, s in enumerate(dataset.samples):
+        for idx, s in enumerate(dataset.index_entries):
             self.by_study[s.study_id].append(idx)
             if s.biospecimen_id:
                 self.twins_by_study[s.study_id][s.biospecimen_id].append(idx)
@@ -264,7 +465,7 @@ class StudyAwareBatchSampler(Sampler[list[int]]):
             self.twins_by_study[sid] = {
                 bid: idxs
                 for bid, idxs in self.twins_by_study[sid].items()
-                if len({dataset.samples[i].assay_id for i in idxs}) >= 2
+                if len({dataset.index_entries[i].assay_id for i in idxs}) >= 2
             }
 
         self.study_keys = sorted(self.by_study.keys())
