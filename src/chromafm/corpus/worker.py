@@ -37,6 +37,27 @@ class _DownloadSizeExceeded(Exception):
     """Internal sentinel raised when a streamed download exceeds max_file_mb."""
 
 
+class _ReuseFTP_TLS(ftplib.FTP_TLS):
+    """Explicit FTPS client with TLS session reuse on passive data sockets (required by SFTPGo)."""
+
+    def ntransfercmd(self, cmd: str, rest: int | None = None):  # type: ignore[override]
+        conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
+        if self._prot_p:
+            session = getattr(self.sock, "session", None)
+            conn = self.context.wrap_socket(conn, server_hostname=self.host, session=session)
+        return conn, size
+
+
+def _open_massive_ftps(timeout: int = 60) -> _ReuseFTP_TLS:
+    """Open an authenticated anonymous explicit-FTPS connection to `massive-ftp.ucsd.edu`."""
+    ftp = _ReuseFTP_TLS(context=_SSL_CTX)
+    ftp.connect(_MASSIVE_FTP_HOST, 21, timeout=timeout)
+    ftp.login()
+    ftp.prot_p()
+    ftp.set_pasv(True)
+    return ftp
+
+
 def _parse_massive_file_spec(url: str) -> tuple[str, str] | None:
     """Extract `(study_id, rel_path)` from a MassIVE ProteoSAFe HTTPS download URL."""
     parsed = urllib.parse.urlsplit(url)
@@ -57,7 +78,7 @@ def _parse_massive_file_spec(url: str) -> tuple[str, str] | None:
 
 
 def _resolve_massive_ftp_study_dir(study_id: str) -> str | None:
-    """Resolve and cache `/vXX/MSV0000XXXXX` on `massive-ftp.ucsd.edu` via anonymous FTP."""
+    """Resolve and cache `/vXX/MSV0000XXXXX` on `massive-ftp.ucsd.edu` via explicit FTPS."""
     global _MASSIVE_FTP_VOLUMES
     sid = study_id.upper()
     with _MASSIVE_FTP_LOCK:
@@ -65,21 +86,22 @@ def _resolve_massive_ftp_study_dir(study_id: str) -> str | None:
             return _MASSIVE_STUDY_DIR_CACHE[sid]
 
     found: str | None = None
-    ftp: ftplib.FTP | None = None
+    ftp: _ReuseFTP_TLS | None = None
     try:
-        ftp = ftplib.FTP(_MASSIVE_FTP_HOST, timeout=30)
-        ftp.login()
-        ftp.set_pasv(True)
+        ftp = _open_massive_ftps(timeout=30)
         with _MASSIVE_FTP_LOCK:
             volumes = list(_MASSIVE_FTP_VOLUMES) if _MASSIVE_FTP_VOLUMES is not None else None
         if volumes is None:
-            entries = [e.strip().lstrip("/") for e in ftp.nlst("/")]
-            vols = sorted(
-                {e for e in entries if _MASSIVE_VOL_RE.match(e)},
-                key=lambda v: (0 if v.lower().startswith("v") else 1, v.lower()),
-            )
+            try:
+                entries = [e.strip().lstrip("/") for e in ftp.nlst("/")]
+                vols = sorted(
+                    {e for e in entries if _MASSIVE_VOL_RE.match(e)},
+                    key=lambda v: (0 if v.lower().startswith("v") else 1, v.lower()),
+                )
+            except Exception:
+                vols = []
             if not vols:
-                vols = [f"v{i:02d}" for i in range(1, 11)] + ["z01", "x01"]
+                vols = [f"v{i:02d}" for i in range(1, 13)] + ["z01", "x01"]
             with _MASSIVE_FTP_LOCK:
                 _MASSIVE_FTP_VOLUMES = vols
             volumes = vols
@@ -115,7 +137,7 @@ def _download_via_massive_ftp(
     out_f: Path,
     max_file_mb: float,
 ) -> tuple[str, Path | None]:
-    """Stream one MassIVE file from `massive-ftp.ucsd.edu`.
+    """Stream one MassIVE file from `massive-ftp.ucsd.edu` via explicit FTPS.
 
     Returns `("ok", path)`, `("too_large", None)`, or `("fallback", None)`.
     """
@@ -133,11 +155,9 @@ def _download_via_massive_ftp(
 
     with _MASSIVE_FTP_SEM:
         for attempt in range(3):
-            ftp: ftplib.FTP | None = None
+            ftp: _ReuseFTP_TLS | None = None
             try:
-                ftp = ftplib.FTP(_MASSIVE_FTP_HOST, timeout=60)
-                ftp.login()
-                ftp.set_pasv(True)
+                ftp = _open_massive_ftps(timeout=60)
                 ftp.voidcmd("TYPE I")
 
                 remote_path: str | None = None
@@ -157,7 +177,7 @@ def _download_via_massive_ftp(
 
                 if remote_size is not None and remote_size > max_bytes:
                     print(
-                        f"  [dl-ftp] skip {out_f.name}: {remote_size / (1024 * 1024):.1f} MB > {max_file_mb:.0f} MB cap",
+                        f"  [dl-ftps] skip {out_f.name}: {remote_size / (1024 * 1024):.1f} MB > {max_file_mb:.0f} MB cap",
                         flush=True,
                     )
                     return "too_large", None
@@ -178,7 +198,7 @@ def _download_via_massive_ftp(
             except _DownloadSizeExceeded:
                 part.unlink(missing_ok=True)
                 print(
-                    f"  [dl-ftp] abort {out_f.name}: exceeded {max_file_mb:.0f} MB streaming cap",
+                    f"  [dl-ftps] abort {out_f.name}: exceeded {max_file_mb:.0f} MB streaming cap",
                     flush=True,
                 )
                 return "too_large", None
