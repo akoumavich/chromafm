@@ -132,20 +132,22 @@ def _http_request(
     method: str = "GET",
     retries: int = 3,
     timeout: int = 20,
+    user_agent: str | None = None,
 ) -> tuple[int, dict[str, str], bytes] | None:
     """Perform an IPv4 Keep-Alive HTTPS request (falling back to urllib if proxy/non-HTTPS)."""
+    ua = user_agent or _USER_AGENT
     use_proxy = bool(os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy"))
     parsed = urllib.parse.urlsplit(url)
     if use_proxy or parsed.scheme != "https":
         for attempt in range(retries):
             try:
-                req = urllib.request.Request(url, method=method, headers={"User-Agent": _USER_AGENT})
+                req = urllib.request.Request(url, method=method, headers={"User-Agent": ua, "Accept": "*/*"})
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     headers = {k.lower(): v for k, v in resp.headers.items()}
                     body = b"" if method == "HEAD" else resp.read()
                     return int(resp.status), headers, body
             except urllib.error.HTTPError as exc:
-                if exc.code in (400, 401, 403, 404, 410):
+                if exc.code in (400, 401, 403, 404, 406, 410):
                     return None
                 if attempt + 1 < retries:
                     time.sleep(1.5 * (2**attempt))
@@ -168,7 +170,7 @@ def _http_request(
                 path,
                 headers={
                     "Host": host,
-                    "User-Agent": _USER_AGENT,
+                    "User-Agent": ua,
                     "Connection": "keep-alive",
                     "Accept": "*/*",
                 },
@@ -181,8 +183,8 @@ def _http_request(
                 _drop_keepalive_conn(host, port)
             if status in (301, 302, 303, 307, 308) and headers.get("location"):
                 loc = urllib.parse.urljoin(url, headers["location"])
-                return _http_request(loc, method=method, retries=max(1, retries - 1), timeout=timeout)
-            if status in (400, 401, 403, 404, 410):
+                return _http_request(loc, method=method, retries=max(1, retries - 1), timeout=timeout, user_agent=ua)
+            if status in (400, 401, 403, 404, 406, 410):
                 return None
             if status == 429 or status >= 500:
                 _drop_keepalive_conn(host, port)
@@ -197,16 +199,16 @@ def _http_request(
     return None
 
 
-def _http_get_text(url: str, *, retries: int = 3, timeout: int = 20) -> str | None:
-    res = _http_request(url, method="GET", retries=retries, timeout=timeout)
+def _http_get_text(url: str, *, retries: int = 3, timeout: int = 20, user_agent: str | None = None) -> str | None:
+    res = _http_request(url, method="GET", retries=retries, timeout=timeout, user_agent=user_agent)
     if res is None:
         return None
     _, _, body = res
     return body.decode("utf-8", errors="ignore")
 
 
-def _http_head_size_mb(url: str) -> float | None:
-    res = _http_request(url, method="HEAD", retries=2, timeout=10)
+def _http_head_size_mb(url: str, *, user_agent: str | None = None) -> float | None:
+    res = _http_request(url, method="HEAD", retries=2, timeout=10, user_agent=user_agent)
     if res is None:
         return None
     _, headers, _ = res

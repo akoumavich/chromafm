@@ -19,7 +19,8 @@ from chromafm.extractor.io import infer_injection_role, infer_mass_analyzer
 
 MW_REST_BASE = "https://www.metabolomicsworkbench.org/rest/study"
 MW_RAW_ZIP_BASE = "https://www.metabolomicsworkbench.org/studydownload"
-_SKIP_MODALITY_RE = re.compile(r"(?:gc-?ms|nmr|triple\s*quad|qqq|mrm|maldi)", re.IGNORECASE)
+_MW_USER_AGENT = "Mozilla/5.0"
+_SKIP_MODALITY_RE = re.compile(r"(?:gc-?ms|ce-?ms|nmr|triple\s*quad|qqq|mrm|maldi|fia|icp-?ms)", re.IGNORECASE)
 _LCMS_HINT_RE = re.compile(r"(?:lc-?ms|uhplc|uplc|hplc|orbitrap|q-?tof|tof|hilic|reverse|c18|fticr|timstof)", re.IGNORECASE)
 
 
@@ -159,7 +160,12 @@ def list_public_mw_studies(
     order: str = "stratified",
 ) -> list[str]:
     """Query Metabolomics Workbench REST summary index and return LC-HRMS study IDs."""
-    body = _http_get_text(f"{MW_REST_BASE}/study_id/ST/summary", retries=3, timeout=45)
+    body = _http_get_text(
+        f"{MW_REST_BASE}/study_id/ST/summary",
+        retries=3,
+        timeout=45,
+        user_agent=_MW_USER_AGENT,
+    )
     if not body:
         return []
     try:
@@ -175,13 +181,16 @@ def list_public_mw_studies(
         sid = str(rec.get("study_id") or "").strip()
         if not sid.startswith("ST"):
             continue
+        analysis_type = str(rec.get("analysis_type") or "")
         summary_txt = " ".join(
-            str(rec.get(k) or "") for k in ("analysis_summary", "study_type", "study_title")
+            str(rec.get(k) or "") for k in ("analysis_type", "analysis_summary", "study_type", "study_title")
         )
-        # Keep studies with LC-MS / HRMS hints (and skip pure NMR / GC-MS / triple-quad studies).
+        # Skip pure NMR / GC-MS / CE-MS / triple-quad studies.
+        if _SKIP_MODALITY_RE.search(analysis_type) and not _LCMS_HINT_RE.search(analysis_type):
+            continue
         if _SKIP_MODALITY_RE.search(summary_txt) and not _LCMS_HINT_RE.search(summary_txt):
             continue
-        if _LCMS_HINT_RE.search(summary_txt) or "ms" in summary_txt.lower():
+        if _LCMS_HINT_RE.search(summary_txt) or "ms" in analysis_type.lower():
             lcms_ids.append(sid)
 
     ids = sorted(set(lcms_ids), key=_st_num_key)
@@ -197,7 +206,7 @@ def list_public_mw_studies(
 
 def harvest_mw_study(study_id: str, *, probe_raw_zip: bool = True) -> StudyCatalog:
     """Fetch all LC-HRMS analyses for one Metabolomics Workbench study via REST API."""
-    an_txt = _http_get_text(f"{MW_REST_BASE}/study_id/{study_id}/analysis")
+    an_txt = _http_get_text(f"{MW_REST_BASE}/study_id/{study_id}/analysis", user_agent=_MW_USER_AGENT)
     analysis_ids: list[str] = []
     if an_txt:
         try:
@@ -215,7 +224,7 @@ def harvest_mw_study(study_id: str, *, probe_raw_zip: bool = True) -> StudyCatal
     all_runs: list[RunMetadata] = []
     title: str | None = None
     if not analysis_ids:
-        mw_txt = _http_get_text(f"{MW_REST_BASE}/study_id/{study_id}/mwtab/txt")
+        mw_txt = _http_get_text(f"{MW_REST_BASE}/study_id/{study_id}/mwtab/txt", user_agent=_MW_USER_AGENT)
         if not mw_txt:
             return StudyCatalog(study_id=study_id, repository="metabolomics_workbench", runs=[])
         cat = parse_mwtab_text(study_id, mw_txt)
@@ -223,7 +232,7 @@ def harvest_mw_study(study_id: str, *, probe_raw_zip: bool = True) -> StudyCatal
         all_runs.extend(cat.runs)
     else:
         for an_id in sorted(set(analysis_ids)):
-            mw_txt = _http_get_text(f"{MW_REST_BASE}/analysis_id/{an_id}/mwtab/txt")
+            mw_txt = _http_get_text(f"{MW_REST_BASE}/analysis_id/{an_id}/mwtab/txt", user_agent=_MW_USER_AGENT)
             if not mw_txt:
                 continue
             cat = parse_mwtab_text(study_id, mw_txt, assay_id=an_id)
@@ -234,7 +243,7 @@ def harvest_mw_study(study_id: str, *, probe_raw_zip: bool = True) -> StudyCatal
     # Probe downloadable raw-files ZIP on NMDR so workers know which MW studies have direct raw archives.
     if probe_raw_zip and all_runs:
         zip_url = f"{MW_RAW_ZIP_BASE}/{study_id}_Rawfiles.zip"
-        zip_mb = _http_head_size_mb(zip_url)
+        zip_mb = _http_head_size_mb(zip_url, user_agent=_MW_USER_AGENT)
         if zip_mb is not None and zip_mb > 0:
             per_run_mb = round(zip_mb / max(1, len(all_runs)), 2)
             for r in all_runs:
