@@ -102,7 +102,9 @@ def main() -> None:
         default="ml.m5.4xlarge",
         help="CPU instance type (ml.m5.4xlarge = 16 vCPU / 64 GiB, ml.c5.4xlarge = 16 vCPU / 32 GiB).",
     )
-    parser.add_argument("--num-shards", type=int, default=2, help="Number of parallel Processing Jobs to launch.")
+    parser.add_argument("--num-shards", type=int, default=2, help="Total number of deterministic shards.")
+    parser.add_argument("--start-shard", type=int, default=0, help="First shard index to submit (inclusive).")
+    parser.add_argument("--end-shard", type=int, default=-1, help="Last shard index to submit (exclusive; -1 = num-shards).")
     parser.add_argument("--volume-size-gb", type=int, default=60, help="Ephemeral EBS volume size per job.")
     parser.add_argument("--max-runtime-sec", type=int, default=14400, help="Max runtime per shard (default 4h).")
     parser.add_argument("--max-units", type=int, default=0, help="Optional cap on study-assays per shard (0=all).")
@@ -125,9 +127,11 @@ def main() -> None:
         raise FileNotFoundError(f"Entrypoint not found: {entrypoint}")
 
     ts = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    end_shard = args.num_shards if args.end_shard < 0 else min(args.end_shard, args.num_shards)
+    shard_range = range(max(0, args.start_shard), end_shard)
 
     if args.dry_run:
-        for shard in range(args.num_shards):
+        for shard in shard_range:
             job_name = f"chromafm-p0-s{shard}of{args.num_shards}-{ts}"
             print(
                 f"[DRY-RUN] {job_name} | {args.instance_type} | catalog={args.runs_catalog} "
@@ -155,7 +159,7 @@ def main() -> None:
     sm_client = session.client("sagemaker", region_name=region)
     submitted_jobs: list[str] = []
 
-    for shard in range(args.num_shards):
+    for shard in shard_range:
         job_name = f"chromafm-p0-s{shard}of{args.num_shards}-{ts}"
         job_args = [
             "--runs-catalog",
