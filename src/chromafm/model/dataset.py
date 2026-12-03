@@ -142,16 +142,16 @@ def sync_corpus_for_training(
     client = boto3.client("s3")
     paginator = client.get_paginator("list_objects_v2")
 
-    unit_keys: dict[str, dict[str, str]] = defaultdict(dict)
+    unit_keys: dict[str, dict[str, tuple[str, int]]] = defaultdict(dict)
     for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
         for obj in page.get("Contents", []):
             key = str(obj["Key"])
-            if "/_logs/" in key:
+            if "/_logs/" in key or "/_ledgers/" in key:
                 continue
             fname = key.rsplit("/", 1)[-1]
             if fname in _TRAIN_ARTIFACTS:
                 unit_id = key.rsplit("/", 2)[-2]
-                unit_keys[unit_id][fname] = f"s3://{bucket}/{key}"
+                unit_keys[unit_id][fname] = (f"s3://{bucket}/{key}", int(obj.get("Size", 0)))
 
     croot = Path(cache_dir)
     croot.mkdir(parents=True, exist_ok=True)
@@ -162,9 +162,9 @@ def sync_corpus_for_training(
             continue
         udir = croot / unit_id
         udir.mkdir(parents=True, exist_ok=True)
-        for fname, uri in files.items():
+        for fname, (uri, remote_sz) in files.items():
             dst = udir / fname
-            if not dst.exists() or dst.stat().st_size == 0:
+            if not dst.exists() or dst.stat().st_size == 0 or (remote_sz > 0 and dst.stat().st_size != remote_sz):
                 s3_download_file(uri, dst)
         local_dirs.append(udir)
     return local_dirs

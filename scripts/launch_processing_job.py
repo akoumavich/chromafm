@@ -107,8 +107,10 @@ def main() -> None:
     parser.add_argument("--max-runtime-sec", type=int, default=14400, help="Max runtime per shard (default 4h).")
     parser.add_argument("--max-units", type=int, default=0, help="Optional cap on study-assays per shard (0=all).")
     parser.add_argument("--max-runs-per-unit", type=int, default=0, help="Optional cap on runs per assay (0=all).")
+    parser.add_argument("--unit-filter", default="", help="Optional substring filter on unit_id (e.g. MSV or MTBLS).")
     parser.add_argument("--max-file-mb", type=float, default=150.0)
     parser.add_argument("--workers", type=int, default=0, help="Extract workers per job (0=auto, capped at 8).")
+    parser.add_argument("--download-workers", type=int, default=6, help="Concurrent HTTP download threads per shard.")
     parser.add_argument("--skip-profile", action="store_true")
     parser.add_argument("--repo-url", default="https://github.com/akoumavich/chromafm.git")
     parser.add_argument("--branch", default="main")
@@ -172,11 +174,15 @@ def main() -> None:
             str(args.max_file_mb),
             "--workers",
             str(args.workers),
+            "--download-workers",
+            str(args.download_workers),
             "--repo-url",
             args.repo_url,
             "--branch",
             args.branch,
         ]
+        if args.unit_filter:
+            job_args.extend(["--unit-filter", args.unit_filter])
         if args.skip_profile:
             job_args.append("--skip-profile")
 

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+import urllib.parse
 from pathlib import Path
 
 import pandas as pd
 
+from chromafm.corpus.metabolights import _SSL_CTX, _IPv4HTTPSConnection
 from chromafm.corpus.schema import (
     InjectionRole,
     ModalityTag,
@@ -16,9 +18,59 @@ from chromafm.corpus.schema import (
 )
 from chromafm.extractor.io import infer_injection_role, infer_mass_analyzer
 
+REDU_DUMP_URL = "https://redu.gnps2.org/dump"
+MASSIVE_HTTPS_BASE = "https://massive.ucsd.edu/ProteoSAFe/DownloadFile?path="
 _VALID_ANALYZERS = {"orbitrap", "qtof", "timstof", "fticr"}
 _ACCESSION_RE = re.compile(r"(MTBLS\d+|ST\d{6}|MSV\d{9})", re.IGNORECASE)
 _NOT_SPECIFIED = {"not applicable", "not collected", "not specified", "missing", "none", "na", "n/a", ""}
+
+
+def download_redu_dump(dest_path: Path | str, *, url: str = REDU_DUMP_URL) -> Path:
+    """Stream the global ReDU harmonized metadata dump TSV (`redu.gnps2.org/dump`) to disk."""
+    out = Path(dest_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    part = out.with_suffix(out.suffix + ".part")
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname or "redu.gnps2.org"
+    port = parsed.port or 443
+    path = parsed.path or "/dump"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    conn = _IPv4HTTPSConnection(host, port, timeout=120, context=_SSL_CTX)
+    try:
+        conn.request("GET", path, headers={"Host": host, "User-Agent": "Mozilla/5.0", "Accept": "*/*"})
+        resp = conn.getresponse()
+        if resp.status in (301, 302, 303, 307, 308) and resp.getheader("Location"):
+            loc = urllib.parse.urljoin(url, resp.getheader("Location") or "")
+            conn.close()
+            return download_redu_dump(dest_path, url=loc)
+        if resp.status != 200:
+            raise OSError(f"Failed to download ReDU dump from {url}: HTTP {resp.status}")
+        with open(part, "wb") as fh:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                fh.write(chunk)
+    finally:
+        conn.close()
+    part.replace(out)
+    return out
+
+
+def _build_massive_download_url(raw_path: str, accession: str) -> str | None:
+    """Build direct MassIVE HTTPS download URL from a ReDU `filename` path (e.g. f.MSV000084900/ccms_peak/...mzML)."""
+    cleaned = raw_path.strip().lstrip("/")
+    if cleaned.startswith("f."):
+        cleaned = cleaned[2:]
+    if not cleaned.lower().endswith((".mzml", ".mzml.gz")):
+        return None
+    if cleaned.upper().startswith("MSV"):
+        return MASSIVE_HTTPS_BASE + urllib.parse.quote(cleaned, safe="/")
+    if accession.upper().startswith("MSV") and "/" in cleaned:
+        return MASSIVE_HTTPS_BASE + urllib.parse.quote(f"{accession.upper()}/{cleaned}", safe="/")
+    return None
 
 
 def _clean_cv(val: object) -> str | None:
@@ -60,6 +112,8 @@ def ingest_panredu_tsv(
     *,
     min_runs_per_study: int = 5,
     max_rows: int | None = None,
+    mzml_only: bool = False,
+    massive_only: bool = False,
 ) -> list[RunMetadata]:
     """Ingest a Pan-ReDU / ReDU sample-information TSV and apply Phase 0 LC-HRMS attrition filters.
 
@@ -107,6 +161,8 @@ def ingest_panredu_tsv(
         # Drop MS2-only .mgf or non-LC-MS formats.
         if low_f.endswith((".mgf", ".msp", ".cdf", ".nmr", ".imzml")):
             continue
+        if mzml_only and not low_f.endswith((".mzml", ".mzml.gz")):
+            continue
 
         ms_str = _clean_cv(row.get(c_ms)) if c_ms else None
         chrom_str = _clean_cv(row.get(c_chrom)) if c_chrom else None
@@ -121,6 +177,12 @@ def ingest_panredu_tsv(
         if not acc:
             m = _ACCESSION_RE.search(raw_path)
             acc = m.group(1).upper() if m else "UNKNOWN_STUDY"
+        if massive_only and not acc.upper().startswith("MSV"):
+            continue
+
+        dl_url = _build_massive_download_url(raw_path, acc)
+        if massive_only and not dl_url:
+            continue
 
         pol_str = _clean_cv(row.get(c_pol)) if c_pol else None
         polarity = infer_polarity(pol_str or "")
@@ -141,6 +203,7 @@ def ingest_panredu_tsv(
                 assay_id=assay_id,
                 repository=_infer_repo_from_accession(acc),
                 filename=fname,
+                download_url=dl_url,
                 biospecimen_id=_clean_cv(row.get(c_bio)) if c_bio else None,
                 role=role,
                 dilution_factor=dil,

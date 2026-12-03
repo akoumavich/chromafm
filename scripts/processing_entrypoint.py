@@ -48,6 +48,7 @@ def main() -> None:
     parser.add_argument("--num-shards", type=int, default=1)
     parser.add_argument("--max-units", type=int, default=0, help="0 = unlimited")
     parser.add_argument("--max-runs-per-unit", type=int, default=0, help="0 = unlimited")
+    parser.add_argument("--unit-filter", default="", help="Optional substring filter on unit_id")
     parser.add_argument("--max-file-mb", type=float, default=150.0)
     parser.add_argument("--skip-profile", action="store_true")
     parser.add_argument("--workers", type=int, default=0, help="0 = auto (all vCPUs)")
@@ -73,6 +74,7 @@ def main() -> None:
         num_shards=args.num_shards,
         max_units=args.max_units if args.max_units > 0 else None,
         max_runs_per_unit=args.max_runs_per_unit if args.max_runs_per_unit > 0 else None,
+        unit_filter=args.unit_filter or None,
         max_file_mb=args.max_file_mb,
         allow_profile=not args.skip_profile,
         workers=n_workers,

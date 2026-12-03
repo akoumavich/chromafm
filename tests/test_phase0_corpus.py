@@ -420,3 +420,11 @@ def test_worker_zip_archive_study_extraction(tmp_path: Path) -> None:
     assert res["status"] == "ok"
     assert res["n_runs"] == 4
     assert (tmp_path / "zip_corpus" / "ST000999__AN000001" / "features.parquet").exists()
+
+
+def test_redu_massive_https_url_builder() -> None:
+    from chromafm.corpus.panredu import _build_massive_download_url
+
+    u1 = _build_massive_download_url("f.MSV000084900/ccms_peak/raw/sample 01.mzML", "MSV000084900")
+    assert u1 == "https://massive.ucsd.edu/ProteoSAFe/DownloadFile?path=MSV000084900/ccms_peak/raw/sample%2001.mzML"
+    assert _build_massive_download_url("f.MSV000084900/raw/sample.raw", "MSV000084900") is None

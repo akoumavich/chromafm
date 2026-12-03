@@ -14,6 +14,7 @@ from chromafm import __version__
 from chromafm.corpus.metabolights import harvest_metabolights_study, list_public_metabolights_studies
 from chromafm.corpus.metabolomics_workbench import harvest_mw_study, list_public_mw_studies
 from chromafm.corpus.ms2_embed import run_corpus_ms2_pipeline
+from chromafm.corpus.panredu import download_redu_dump, ingest_panredu_tsv
 from chromafm.corpus.schema import RunMetadata, dataframe_to_runs, runs_to_dataframe, summarize_study_assays
 from chromafm.corpus.worker import list_corpus_summaries, process_catalog_shard, s3_download_file, s3_upload_file
 from chromafm.extractor.pipeline import extract_directory
@@ -299,6 +300,82 @@ def harvest_mw(
 
     console.print(
         f"[bold green]Saved {len(runs_df)} runs across {len(studies_df)} study-assays to {output_dir} "
+        f"({time.perf_counter() - t0:.1f}s)[/bold green]"
+    )
+    if s3_catalog_prefix:
+        prefix = s3_catalog_prefix.rstrip("/")
+        s3_upload_file(runs_path, f"{prefix}/runs.parquet")
+        s3_upload_file(studies_path, f"{prefix}/studies.parquet")
+        console.print(f"[bold cyan]Uploaded catalog to {prefix}/[/bold cyan]")
+
+
+@app.command("harvest-redu")
+def harvest_redu(
+    output_dir: Annotated[
+        Path,
+        typer.Argument(help="Local directory to write harvested runs.parquet and studies.parquet."),
+    ],
+    tsv_path: Annotated[
+        Path | None,
+        typer.Option(help="Optional local ReDU TSV path. If omitted, downloads https://redu.gnps2.org/dump."),
+    ] = None,
+    min_runs_per_study: Annotated[int, typer.Option(help="Minimum runs per single-method study-assay.")] = 5,
+    massive_only: Annotated[
+        bool,
+        typer.Option(help="Keep only MassIVE/GNPS MSV* studies with direct HTTPS .mzML download URLs."),
+    ] = True,
+    merge_catalog: Annotated[
+        str | None,
+        typer.Option(help="Optional existing runs.parquet (local or s3://) to merge and deduplicate into the output catalog."),
+    ] = None,
+    s3_catalog_prefix: Annotated[
+        str | None,
+        typer.Option(help="Optional s3://.../catalog prefix to upload runs.parquet and studies.parquet."),
+    ] = None,
+) -> None:
+    """Download & ingest the global ReDU/GNPS MassIVE LC-HRMS metadata dump (100k+ DDA-rich mzML runs)."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+
+    existing_runs: list[RunMetadata] = []
+    if merge_catalog:
+        src = Path(merge_catalog)
+        if merge_catalog.startswith("s3://"):
+            src = s3_download_file(merge_catalog, output_dir / "_prev_runs.parquet")
+        if src.exists():
+            existing_runs = dataframe_to_runs(pd.read_parquet(src))
+            console.print(f"[cyan]Loaded {len(existing_runs)} existing runs from {merge_catalog} for merge[/cyan]")
+
+    local_tsv = tsv_path if tsv_path is not None else (output_dir / "redu_all_sampleinformation.tsv")
+    if tsv_path is None:
+        console.print("[cyan]Downloading global ReDU metadata dump (https://redu.gnps2.org/dump)...[/cyan]")
+        download_redu_dump(local_tsv)
+        console.print(f"[green]Downloaded ReDU dump ({local_tsv.stat().st_size / (1024 * 1024):.1f} MB in {time.perf_counter() - t0:.1f}s)[/green]")
+
+    new_runs = ingest_panredu_tsv(
+        local_tsv,
+        min_runs_per_study=min_runs_per_study,
+        mzml_only=True,
+        massive_only=massive_only,
+    )
+    console.print(f"[cyan]Filtered ReDU dump -> {len(new_runs):,} untargeted LC-HRMS .mzML runs[/cyan]")
+
+    dedup: dict[tuple[str, str, str, str], RunMetadata] = {}
+    for r in existing_runs:
+        dedup[(r.repository, r.study_id, r.assay_id, r.filename.lower())] = r
+    for r in new_runs:
+        dedup[(r.repository, r.study_id, r.assay_id, r.filename.lower())] = r
+    all_runs = list(dedup.values())
+
+    runs_df = runs_to_dataframe(all_runs)
+    studies_df = summarize_study_assays(all_runs)
+    runs_path = output_dir / "runs.parquet"
+    studies_path = output_dir / "studies.parquet"
+    runs_df.to_parquet(runs_path, index=False)
+    studies_df.to_parquet(studies_path, index=False)
+
+    console.print(
+        f"[bold green]Saved {len(runs_df):,} runs across {len(studies_df):,} study-assays to {output_dir} "
         f"({time.perf_counter() - t0:.1f}s)[/bold green]"
     )
     if s3_catalog_prefix:
