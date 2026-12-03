@@ -159,7 +159,7 @@ def list_public_mw_studies(
     order: str = "stratified",
 ) -> list[str]:
     """Query Metabolomics Workbench REST summary index and return LC-HRMS study IDs."""
-    body = _http_get_text(f"{MW_REST_BASE}/study_id/all/summary", retries=3, timeout=45)
+    body = _http_get_text(f"{MW_REST_BASE}/study_id/ST/summary", retries=3, timeout=45)
     if not body:
         return []
     try:
