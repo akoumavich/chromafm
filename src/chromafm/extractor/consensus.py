@@ -1006,9 +1006,11 @@ def extract_features_from_tensor(
 
     min_island_pts = max(4, int(round(0.55 * fwhm_pts)))
     pad_pts = max(2, int(round(0.60 * fwhm_pts)))
-    features: list[ConsensusFeature] = []
-    island_counter = 0
+    n_active_cohort = int(np.sum(active_sample_mask))
+    single_run_island_thr = max(15.0 * local_noise, 1.0)
 
+    # Pre-screen candidate islands and cap per-track islands to prevent baseline-ripple explosions.
+    cand_islands: list[tuple[float, int, int]] = []
     for raw_st, raw_en in zip(starts, ends, strict=True):
         if raw_en - raw_st < min_island_pts:
             continue
@@ -1018,7 +1020,16 @@ def extract_features_from_tensor(
             continue
         if (raw_en - raw_st) > 0.5 * n_t and float(np.percentile(seg, 20.0)) > 0.45 * seg_max:
             continue
+        cand_islands.append((seg_max, int(raw_st), int(raw_en)))
 
+    if len(cand_islands) > 15:
+        cand_islands.sort(key=lambda x: x[0], reverse=True)
+        cand_islands = sorted(cand_islands[:15], key=lambda x: x[1])
+
+    features: list[ConsensusFeature] = []
+    island_counter = 0
+
+    for _seg_max, raw_st, raw_en in cand_islands:
         w_start = max(0, int(raw_st) - pad_pts)
         w_end = min(n_t, int(raw_en) + pad_pts)
         win_len = w_end - w_start
@@ -1031,6 +1042,9 @@ def extract_features_from_tensor(
         if act_rows.size == 0:
             act_rows = np.flatnonzero(row_max >= max(3.5 * local_noise, 1.0))
         if act_rows.size == 0:
+            continue
+        # Reject single-run low-SNR noise bumps in multi-run cohorts while preserving strong unique analytes.
+        if n_active_cohort >= 4 and act_rows.size < 2 and float(np.max(row_max[act_rows])) < single_run_island_thr:
             continue
 
         y_rep = np.mean(X_win[act_rows], axis=0)
