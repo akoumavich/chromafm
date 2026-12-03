@@ -51,8 +51,8 @@ def main() -> None:
     parser.add_argument("--unit-filter", default="", help="Optional substring filter on unit_id")
     parser.add_argument("--max-file-mb", type=float, default=150.0)
     parser.add_argument("--skip-profile", action="store_true")
-    parser.add_argument("--workers", type=int, default=0, help="0 = auto (all vCPUs)")
-    parser.add_argument("--download-workers", type=int, default=3)
+    parser.add_argument("--workers", type=int, default=0, help="0 = auto (capped at 12 on 16-vCPU/64GiB nodes)")
+    parser.add_argument("--download-workers", type=int, default=8)
     parser.add_argument("--repo-url", default="https://github.com/akoumavich/chromafm.git")
     parser.add_argument("--branch", default="main")
     args = parser.parse_args()
@@ -63,7 +63,7 @@ def main() -> None:
 
     from chromafm.corpus.worker import process_catalog_shard
 
-    n_workers = args.workers if args.workers > 0 else min(max(1, os.cpu_count() or 4), 8)
+    n_workers = args.workers if args.workers > 0 else min(max(1, os.cpu_count() or 4), 12)
     work_dir = "/opt/ml/processing/work" if Path("/opt/ml/processing").exists() else "/tmp/chromafm_proc"
     print(f"[entrypoint] shard={args.shard_index}/{args.num_shards} workers={n_workers} work_dir={work_dir}", flush=True)
     process_catalog_shard(

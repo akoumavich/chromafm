@@ -447,6 +447,7 @@ def process_study_assay(
             min_dqs=min_dqs,
             max_workers=workers,
             write_csv=s3_corpus_prefix is None,
+            write_html=s3_corpus_prefix is None,
             patch_float16=s3_corpus_prefix is not None,
         )
 

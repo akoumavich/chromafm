@@ -328,6 +328,7 @@ def extract_directory(
     load_ms2: bool = True,
     force_role: InjectionRole | None = None,
     write_csv: bool = True,
+    write_html: bool = True,
     patch_float16: bool = False,
 ) -> tuple[StudyExtraction, dict[str, Path]]:
     """Load an mzML study directory, execute Phase 1 extraction, and export tables + metadata + HTML audit."""
@@ -373,6 +374,7 @@ def extract_directory(
         study_id=sid,
         min_dqs=min_dqs,
         max_workers=max_workers,
+        keep_audit_overlays=write_html,
         release_raw_arrays=True,
     )
     extraction.timings_sec["io_read"] = io_sec
@@ -390,12 +392,13 @@ def extract_directory(
         write_csv=write_csv,
         patch_float16=patch_float16,
     )
-    html_path = export_html_audit(
-        extraction.result,
-        out_path / "audit.html",
-        max_features=audit_max_features,
-        warps=extraction.warps,
-        raw_eic_overlays=extraction.audit_overlays,
-    )
-    paths["audit_html"] = html_path
+    if write_html:
+        html_path = export_html_audit(
+            extraction.result,
+            out_path / "audit.html",
+            max_features=audit_max_features,
+            warps=extraction.warps,
+            raw_eic_overlays=extraction.audit_overlays,
+        )
+        paths["audit_html"] = html_path
     return extraction, paths

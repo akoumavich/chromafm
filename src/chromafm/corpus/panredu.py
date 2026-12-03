@@ -19,7 +19,7 @@ from chromafm.corpus.schema import (
 from chromafm.extractor.io import infer_injection_role, infer_mass_analyzer
 
 REDU_DUMP_URL = "https://redu.gnps2.org/dump"
-MASSIVE_HTTPS_BASE = "https://massive.ucsd.edu/ProteoSAFe/DownloadFile?path="
+MASSIVE_HTTPS_BASE = "https://massive.ucsd.edu/ProteoSAFe/DownloadResultFile?forceDownload=true&file="
 _VALID_ANALYZERS = {"orbitrap", "qtof", "timstof", "fticr"}
 _ACCESSION_RE = re.compile(r"(MTBLS\d+|ST\d{6}|MSV\d{9})", re.IGNORECASE)
 _NOT_SPECIFIED = {"not applicable", "not collected", "not specified", "missing", "none", "na", "n/a", ""}
@@ -60,16 +60,16 @@ def download_redu_dump(dest_path: Path | str, *, url: str = REDU_DUMP_URL) -> Pa
 
 
 def _build_massive_download_url(raw_path: str, accession: str) -> str | None:
-    """Build direct MassIVE HTTPS download URL from a ReDU `filename` path (e.g. f.MSV000084900/ccms_peak/...mzML)."""
+    """Build direct MassIVE ProteoSAFe HTTPS download URL from a ReDU `filename` path."""
     cleaned = raw_path.strip().lstrip("/")
-    if cleaned.startswith("f."):
-        cleaned = cleaned[2:]
     if not cleaned.lower().endswith((".mzml", ".mzml.gz")):
         return None
+    if cleaned.startswith("f.") and cleaned[2:].upper().startswith("MSV"):
+        return MASSIVE_HTTPS_BASE + urllib.parse.quote(cleaned, safe="/.")
     if cleaned.upper().startswith("MSV"):
-        return MASSIVE_HTTPS_BASE + urllib.parse.quote(cleaned, safe="/")
+        return MASSIVE_HTTPS_BASE + urllib.parse.quote(f"f.{cleaned}", safe="/.")
     if accession.upper().startswith("MSV") and "/" in cleaned:
-        return MASSIVE_HTTPS_BASE + urllib.parse.quote(f"{accession.upper()}/{cleaned}", safe="/")
+        return MASSIVE_HTTPS_BASE + urllib.parse.quote(f"f.{accession.upper()}/{cleaned}", safe="/.")
     return None
 
 

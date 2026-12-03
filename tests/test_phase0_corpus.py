@@ -426,5 +426,8 @@ def test_redu_massive_https_url_builder() -> None:
     from chromafm.corpus.panredu import _build_massive_download_url
 
     u1 = _build_massive_download_url("f.MSV000084900/ccms_peak/raw/sample 01.mzML", "MSV000084900")
-    assert u1 == "https://massive.ucsd.edu/ProteoSAFe/DownloadFile?path=MSV000084900/ccms_peak/raw/sample%2001.mzML"
+    assert (
+        u1
+        == "https://massive.ucsd.edu/ProteoSAFe/DownloadResultFile?forceDownload=true&file=f.MSV000084900/ccms_peak/raw/sample%2001.mzML"
+    )
     assert _build_massive_download_url("f.MSV000084900/raw/sample.raw", "MSV000084900") is None
