@@ -370,7 +370,19 @@ def process_study_assay(
                 with zipfile.ZipFile(zip_path, "r") as zf:
                     mzml_members = [m for m in zf.namelist() if m.lower().endswith((".mzml", ".mzml.gz")) and not m.endswith("/")]
                     matched = [m for m in mzml_members if Path(m).name.lower() in wanted]
-                    chosen_members = (matched if len(matched) >= min_runs else mzml_members)[: len(selected)]
+                    if len(matched) >= min_runs:
+                        pool_members = matched
+                    else:
+                        # Filter by assay polarity when unpacking a multi-analysis MW ZIP archive.
+                        pol = (selected[0].modality.polarity or "").lower()
+                        if pol == "positive":
+                            pol_m = [m for m in mzml_members if "pos" in m.lower() and "neg" not in m.lower()]
+                        elif pol == "negative":
+                            pol_m = [m for m in mzml_members if "neg" in m.lower() and "pos" not in m.lower()]
+                        else:
+                            pol_m = []
+                        pool_members = pol_m if len(pol_m) >= min_runs else mzml_members
+                    chosen_members = pool_members[: len(selected)]
                     for member in chosen_members:
                         out_f = raw_dir / Path(member).name
                         with zf.open(member) as src, open(out_f, "wb") as dst:
@@ -544,7 +556,10 @@ def process_catalog_shard(
         print(f"  -> {json.dumps(rec)}", flush=True)
         with open(ledger_path, "a", encoding="utf-8") as lf:
             lf.write(json.dumps(rec) + "\n")
+        if s3_corpus_prefix and ledger_path.exists():
+            try:
+                s3_upload_file(ledger_path, f"{s3_corpus_prefix.rstrip('/')}/_ledgers/{ledger_path.name}")
+            except Exception:
+                pass
 
-    if s3_corpus_prefix and ledger_path.exists():
-        s3_upload_file(ledger_path, f"{s3_corpus_prefix.rstrip('/')}/_ledgers/{ledger_path.name}")
     return results

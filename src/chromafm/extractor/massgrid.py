@@ -263,6 +263,7 @@ def build_mass_grid(
     n_sigma_within: float = 3.5,
     n_sigma_cohort: float = 4.5,
     max_workers: int = 4,
+    max_tracks: int = 120_000,
 ) -> list[MassGridRow]:
     """Perform m/z-first cohort alignment across all runs to create the MassGrid."""
     total_centroids = sum(r.n_centroids for r in runs)
@@ -354,20 +355,28 @@ def build_mass_grid(
         else:
             groups = [np.arange(c_mz.size)]
 
+        single_run_floor = max(12.0 * metrology.noise_floor_mad, 1.0)
+        require_recurrence = len(runs) >= 4
         for grp in groups:
             run_map: dict[int, RunMassTrack] = {}
             w_sum = 0.0
             mz_w_sum = 0.0
+            peak_max = 0.0
             for idx in grp:
                 r_i = int(c_run[idx])
                 tr = per_run_tracks[r_i][int(c_tidx[idx])]
                 w = float(tr.max_intensity)
+                if w > peak_max:
+                    peak_max = w
                 w_sum += w
                 mz_w_sum += tr.rep_mz * w
                 if r_i in run_map:
                     run_map[r_i] = _merge_two_tracks(run_map[r_i], tr)
                 else:
                     run_map[r_i] = tr
+            # Drop single-run low-SNR electronic grass while retaining strong single-sample xenobiotics.
+            if require_recurrence and len(run_map) < 2 and peak_max < single_run_floor:
+                continue
             consensus_mz = mz_w_sum / max(w_sum, 1e-12)
             rows.append(
                 MassGridRow(
@@ -377,6 +386,14 @@ def build_mass_grid(
                 )
             )
             track_id += 1
+
+    # Guard against pathological million-track noisy files exhausting worker RAM.
+    if max_tracks > 0 and len(rows) > max_tracks:
+        rows.sort(
+            key=lambda r: len(r.run_tracks) * max((t.max_intensity for t in r.run_tracks.values()), default=0.0),
+            reverse=True,
+        )
+        rows = rows[:max_tracks]
 
     rows.sort(key=lambda r: r.consensus_mz)
     for new_id, row in enumerate(rows):
