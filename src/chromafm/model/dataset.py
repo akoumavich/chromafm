@@ -14,13 +14,75 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
 from torch.utils.data import Dataset, Sampler
 
-from chromafm.corpus.worker import _parse_s3_uri, s3_download_file
+from chromafm.corpus.worker import _parse_s3_uri, s3_download_file, s3_object_exists
 from chromafm.model.tokenizer import SampleFeatureTokens, tokenize_extracted_assay
 
 _TRAIN_ARTIFACTS = ("features.parquet", "eic_patches.npz", "runs_metadata.parquet", "ms2_embeddings.parquet")
+
+
+def load_alignment_cluster_map(
+    corpus_location: str,
+    *,
+    allowed_studies: set[str] | None = None,
+    cache_dir: Path | str = "/tmp/chromafm_train_cache",
+) -> dict[tuple[str, str], int]:
+    """Load `cross_study_alignment_pairs.parquet` and assign union-find chemical cluster IDs.
+
+    STRICT GUARDRAIL: When `allowed_studies` is set (e.g. train split), drops any pair touching a
+    held-out validation/test study so zero cross-split leakage occurs.
+    """
+    if corpus_location.startswith("s3://"):
+        uri = f"{corpus_location.rstrip('/')}/cross_study_alignment_pairs.parquet"
+        if not s3_object_exists(uri):
+            return {}
+        p = Path(cache_dir) / "cross_study_alignment_pairs.parquet"
+        s3_download_file(uri, p)
+    else:
+        p = Path(corpus_location) / "cross_study_alignment_pairs.parquet"
+        if not p.exists():
+            return {}
+
+    df = pd.read_parquet(p)
+    if df.empty:
+        return {}
+    if allowed_studies is not None:
+        df = df[df["study_a"].isin(allowed_studies) & df["study_b"].isin(allowed_studies)]
+        if df.empty:
+            return {}
+
+    parent: dict[tuple[str, str], tuple[str, str]] = {}
+
+    def _find(x: tuple[str, str]) -> tuple[str, str]:
+        while parent.get(x, x) != x:
+            parent[x] = parent.get(parent[x], parent[x])
+            x = parent[x]
+        return x
+
+    def _union(a: tuple[str, str], b: tuple[str, str]) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    nodes: set[tuple[str, str]] = set()
+    for row in df.itertuples(index=False):
+        na = (str(row.unit_a), str(row.feature_a))
+        nb = (str(row.unit_b), str(row.feature_b))
+        nodes.add(na)
+        nodes.add(nb)
+        _union(na, nb)
+
+    root_to_cid: dict[tuple[str, str], int] = {}
+    out: dict[tuple[str, str], int] = {}
+    for nd in sorted(nodes):
+        rt = _find(nd)
+        if rt not in root_to_cid:
+            root_to_cid[rt] = len(root_to_cid)
+        out[nd] = root_to_cid[rt]
+    return out
 
 
 def split_studies_strict(
@@ -256,6 +318,7 @@ def make_collate_fn(
     *,
     mask_ratio: float = 0.15,
     ms2_embed_dim: int = 1024,
+    alignment_cluster_map: dict[tuple[str, str], int] | None = None,
     training: bool = True,
 ):
     """Build a PyTorch DataLoader collate_fn producing padded continuous-physics batch tensors."""
@@ -274,6 +337,7 @@ def make_collate_fn(
         iso = torch.zeros((b, max_m, 8), dtype=torch.float32)
         token_mask = torch.zeros((b, max_m), dtype=torch.bool)
         abund_mask = torch.zeros((b, max_m), dtype=torch.bool)
+        align_cids = torch.full((b, max_m), -1, dtype=torch.long)
 
         target_ms2 = torch.zeros((b, max_m, ms2_embed_dim), dtype=torch.float32)
         ms2_mask = torch.zeros((b, max_m), dtype=torch.bool)
@@ -313,6 +377,13 @@ def make_collate_fn(
                     target_ms2[i, :m] = torch.from_numpy(s.paired_ms2_embeddings.astype(np.float32, copy=False))
                     ms2_mask[i, :m] = torch.from_numpy(s.paired_ms2_mask.astype(bool, copy=False))
 
+            if alignment_cluster_map and s.feature_ids:
+                uid = s.unit_id or f"{s.study_id}__{s.assay_id}"
+                for j_tok, fid in enumerate(s.feature_ids[:m]):
+                    cid = alignment_cluster_map.get((uid, fid))
+                    if cid is not None:
+                        align_cids[i, j_tok] = cid
+
             mods = s.modality_ids or {}
             analyzer_id[i] = int(mods.get("analyzer", 0))
             polarity_id[i] = int(mods.get("polarity", 0))
@@ -335,6 +406,7 @@ def make_collate_fn(
             "iso_features": iso,
             "token_mask": token_mask,
             "abundance_mask": abund_mask,
+            "align_cluster_ids": align_cids,
             "target_ms2": target_ms2,
             "paired_ms2_mask": ms2_mask,
             "analyzer_id": analyzer_id,

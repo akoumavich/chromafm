@@ -499,13 +499,14 @@ def process_catalog_shard(
 
     units = sorted(grouped.items(), key=_unit_sort_key)
     shard_units = [u for idx, u in enumerate(units) if idx % max(num_shards, 1) == shard_index]
-    if max_units is not None:
-        shard_units = shard_units[:max_units]
 
     ledger_path = wroot / f"shard_{shard_index:03d}_ledger.jsonl"
     results: list[dict[str, object]] = []
+    attempted_new = 0
 
     for u_idx, ((sid, aid), r_list) in enumerate(shard_units, start=1):
+        if max_units is not None and attempted_new >= max_units:
+            break
         print(f"[shard {shard_index}/{num_shards}] ({u_idx}/{len(shard_units)}) Processing {sid}__{aid} ({len(r_list)} runs)...", flush=True)
         rec = process_study_assay(
             r_list,
@@ -520,6 +521,8 @@ def process_catalog_shard(
             skip_existing=skip_existing,
         )
         results.append(rec)
+        if rec.get("status") != "skipped_exists":
+            attempted_new += 1
         print(f"  -> {json.dumps(rec)}", flush=True)
         with open(ledger_path, "a", encoding="utf-8") as lf:
             lf.write(json.dumps(rec) + "\n")

@@ -26,6 +26,7 @@ class LossWeights:
 
     masked_abundance: float = 1.0
     ms2_distillation: float = 1.0
+    cross_study_feature: float = 0.5
     twin_clip: float = 0.5
     qc_invariance: float = 0.25
     study_adversary: float = 0.20
@@ -62,6 +63,54 @@ def ms2_distillation_loss(
     t = F.normalize(target_ms2[active].to(dtype=p.dtype), p=2, dim=-1)
     cos = torch.sum(p * t, dim=-1)
     return torch.mean(1.0 - cos)
+
+
+def cross_study_feature_contrastive_loss(
+    feature_embeddings: torch.Tensor,
+    align_cluster_ids: torch.Tensor | None,
+    study_int_ids: torch.Tensor,
+    token_mask: torch.Tensor,
+    *,
+    temperature: float = 0.10,
+    max_anchors: int = 512,
+) -> torch.Tensor:
+    """L3: Cross-study MS1 feature InfoNCE using MS2-verified chemical alignment cluster IDs.
+
+    Positives are tokens in DIFFERENT studies sharing the same MS2-verified chemical cluster ID;
+    negatives are tokens with different chemical cluster IDs (including hard mass-nearby ions).
+    """
+    if align_cluster_ids is None:
+        return feature_embeddings.sum() * 0.0
+
+    b, m, d = feature_embeddings.shape
+    active = token_mask & (align_cluster_ids >= 0)
+    idx = torch.nonzero(active, as_tuple=False)  # (K, 2) -> (batch_i, tok_j)
+    if idx.shape[0] < 2:
+        return feature_embeddings.sum() * 0.0
+    if idx.shape[0] > max_anchors:
+        perm = torch.randperm(idx.shape[0], device=idx.device)[:max_anchors]
+        idx = idx[perm]
+
+    z = F.normalize(feature_embeddings[idx[:, 0], idx[:, 1]], p=2, dim=-1)  # (K, D)
+    cids = align_cluster_ids[idx[:, 0], idx[:, 1]]
+    sids = study_int_ids[idx[:, 0]]
+
+    same_chem = cids[:, None] == cids[None, :]
+    diff_study = sids[:, None] != sids[None, :]
+    pos_mask = same_chem & diff_study
+    has_pos = pos_mask.any(dim=1)
+    if not bool(has_pos.any()):
+        return feature_embeddings.sum() * 0.0
+
+    sim = (z @ z.T) / max(temperature, 1e-3)
+    eye = torch.eye(z.shape[0], dtype=torch.bool, device=z.device)
+    # Exclude self and same-study copies of the same feature from the denominator
+    denom_exclude = eye | (same_chem & (~diff_study))
+    sim = sim.masked_fill(denom_exclude, -1e4)
+    log_prob = F.log_softmax(sim, dim=-1)
+    pos_counts = pos_mask.float().sum(dim=-1).clamp(min=1.0)
+    per_anchor = -(log_prob * pos_mask.float()).sum(dim=-1) / pos_counts
+    return per_anchor[has_pos].mean()
 
 
 def multi_method_twin_clip_loss(
@@ -195,9 +244,17 @@ class ChromaFMMultiTaskLoss(nn.Module):
         phenotype_int_ids: torch.Tensor,
         target_ms2: torch.Tensor | None = None,
         paired_ms2_mask: torch.Tensor | None = None,
+        align_cluster_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         l_abund = masked_abundance_loss(out.pred_abundance, target_abundance, abundance_mask, token_mask)
         l_ms2 = ms2_distillation_loss(out.pred_ms2, target_ms2, paired_ms2_mask, token_mask)
+        l_align = cross_study_feature_contrastive_loss(
+            out.feature_embeddings,
+            align_cluster_ids,
+            study_int_ids,
+            token_mask,
+            temperature=self.w.temperature,
+        )
         l_twin = multi_method_twin_clip_loss(
             out.sample_embedding,
             study_int_ids,
@@ -218,6 +275,7 @@ class ChromaFMMultiTaskLoss(nn.Module):
         total = (
             self.w.masked_abundance * l_abund
             + self.w.ms2_distillation * l_ms2
+            + self.w.cross_study_feature * l_align
             + self.w.twin_clip * l_twin
             + self.w.qc_invariance * l_qc
             + self.w.study_adversary * l_adv
@@ -227,6 +285,7 @@ class ChromaFMMultiTaskLoss(nn.Module):
             "loss_total": float(total.detach().item()),
             "loss_abund": float(l_abund.detach().item()),
             "loss_ms2": float(l_ms2.detach().item()),
+            "loss_align": float(l_align.detach().item()),
             "loss_twin": float(l_twin.detach().item()),
             "loss_qc": float(l_qc.detach().item()),
             "loss_adv": float(l_adv.detach().item()),

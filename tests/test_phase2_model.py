@@ -212,3 +212,20 @@ def test_strict_study_level_split_and_pytorch_model() -> None:
     assert mdict["loss_abund"] > 0.0
     assert mdict["loss_ms2"] > 0.0
     assert mdict["loss_twin"] > 0.0
+
+    # 4. Verify L3 cross-study feature contrastive loss activates across distinct studies
+    from chromafm.model.losses import cross_study_feature_contrastive_loss
+
+    align_cids = torch.full((b, m), -1, dtype=torch.long)
+    # Study 0 (samples 0,1) and Study 1 (samples 2,3) share chemical clusters 0 and 1
+    align_cids[0, 0] = 0
+    align_cids[2, 0] = 0
+    align_cids[0, 1] = 1
+    align_cids[3, 1] = 1
+    l_align = cross_study_feature_contrastive_loss(
+        out_tr.feature_embeddings,
+        align_cids,
+        torch.tensor([0, 0, 1, 1]),
+        tok_mask,
+    )
+    assert float(l_align.item()) > 0.0

@@ -27,6 +27,7 @@ from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
 from chromafm.model.dataset import (
     ChromaFMDataset,
     StudyAwareBatchSampler,
+    load_alignment_cluster_map,
     make_collate_fn,
     split_studies_strict,
     sync_corpus_for_training,
@@ -243,9 +244,15 @@ def main() -> None:
         val_ds = ChromaFMDataset.from_assay_dirs(
             assay_dirs, allowed_studies=splits["val"], max_tokens=args.max_tokens, min_dqs=args.min_dqs
         )
+        align_cluster_map = load_alignment_cluster_map(
+            args.corpus, allowed_studies=splits["train"], cache_dir=args.cache_dir
+        )
+    if args.synthetic_smoke:
+        align_cluster_map = {}
 
     print(
-        f"Loaded train={len(train_ds)} runs ({len(train_ds.study_to_int)} studies) | "
+        f"Loaded train={len(train_ds)} runs ({len(train_ds.study_to_int)} studies, "
+        f"{len(align_cluster_map)} L3 aligned feature nodes) | "
         f"val={len(val_ds)} runs ({len(val_ds.study_to_int)} studies)",
         flush=True,
     )
@@ -275,7 +282,13 @@ def main() -> None:
     train_loader = DataLoader(
         train_ds,
         batch_sampler=sampler,
-        collate_fn=make_collate_fn(train_ds, mask_ratio=args.mask_ratio, ms2_embed_dim=ms2_dim, training=True),
+        collate_fn=make_collate_fn(
+            train_ds,
+            mask_ratio=args.mask_ratio,
+            ms2_embed_dim=ms2_dim,
+            alignment_cluster_map=align_cluster_map,
+            training=True,
+        ),
         num_workers=0,
     )
 
@@ -337,6 +350,7 @@ def main() -> None:
                     phenotype_int_ids=batch_dev["phenotype_int_ids"],
                     target_ms2=batch_dev["target_ms2"],
                     paired_ms2_mask=batch_dev["paired_ms2_mask"],
+                    align_cluster_ids=batch_dev["align_cluster_ids"],
                 )
 
             loss.backward()
@@ -358,7 +372,7 @@ def main() -> None:
         print(
             f"[Epoch {epoch:03d}/{args.epochs:03d}] {row['epoch_sec']:.1f}s | "
             f"tot={row['loss_total']:.3f} abund={row['loss_abund']:.3f} ms2={row['loss_ms2']:.3f} "
-            f"twin={row['loss_twin']:.3f} qc={row['loss_qc']:.3f} pheno={row['loss_pheno']:.3f} | "
+            f"align={row['loss_align']:.3f} twin={row['loss_twin']:.3f} qc={row['loss_qc']:.3f} pheno={row['loss_pheno']:.3f} | "
             f"val={val_m}",
             flush=True,
         )
