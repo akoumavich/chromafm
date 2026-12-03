@@ -129,8 +129,8 @@ def harvest_mtbls(
     ] = False,
     workers: Annotated[
         int,
-        typer.Option(help="Concurrent HTTP worker threads for harvesting ISA-Tab metadata."),
-    ] = 8,
+        typer.Option(help="Concurrent HTTP worker threads (keep-alive pooled) for harvesting ISA-Tab metadata."),
+    ] = 4,
 ) -> None:
     """Harvest 4-layer ISA-Tab metadata + verified mzML URLs from MetaboLights."""
     output_dir.mkdir(parents=True, exist_ok=True)

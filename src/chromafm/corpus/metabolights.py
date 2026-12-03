@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import csv
 import html.parser
+import http.client
 import io
 import json
+import os
 import re
+import socket
+import ssl
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -58,40 +64,154 @@ class _HrefParser(html.parser.HTMLParser):
                     self.hrefs.append(v)
 
 
-def _http_get_text(url: str, *, retries: int = 2, timeout: int = 20) -> str | None:
+_TLS_LOCAL = threading.local()
+_SSL_CTX = ssl.create_default_context()
+
+
+class _IPv4HTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection preferring IPv4 (avoids stalled IPv6 routes in cloud VPCs) with full TLS SNI."""
+
+    def connect(self) -> None:
+        infos = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM)
+        if not infos:
+            super().connect()
+            return
+        last_err: OSError | None = None
+        sock: socket.socket | None = None
+        for af, socktype, proto, _, sa in infos:
+            s = socket.socket(af, socktype, proto)
+            try:
+                if self.timeout is not None:
+                    s.settimeout(self.timeout)
+                s.connect(sa)
+                sock = s
+                break
+            except OSError as exc:
+                last_err = exc
+                s.close()
+        if sock is None:
+            if last_err is not None:
+                raise last_err
+            super().connect()
+            return
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def _get_keepalive_conn(host: str, port: int, timeout: int) -> _IPv4HTTPSConnection:
+    conns: dict[tuple[str, int], _IPv4HTTPSConnection] = getattr(_TLS_LOCAL, "conns", None)
+    if conns is None:
+        conns = {}
+        _TLS_LOCAL.conns = conns
+    key = (host, port)
+    conn = conns.get(key)
+    if conn is None:
+        conn = _IPv4HTTPSConnection(host, port, timeout=timeout, context=_SSL_CTX)
+        conns[key] = conn
+    else:
+        conn.timeout = timeout
+        if conn.sock is not None:
+            conn.sock.settimeout(timeout)
+    return conn
+
+
+def _drop_keepalive_conn(host: str, port: int) -> None:
+    conns: dict[tuple[str, int], _IPv4HTTPSConnection] | None = getattr(_TLS_LOCAL, "conns", None)
+    if conns is None:
+        return
+    conn = conns.pop((host, port), None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _http_request(
+    url: str,
+    *,
+    method: str = "GET",
+    retries: int = 3,
+    timeout: int = 20,
+) -> tuple[int, dict[str, str], bytes] | None:
+    """Perform an IPv4 Keep-Alive HTTPS request (falling back to urllib if proxy/non-HTTPS)."""
+    use_proxy = bool(os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy"))
+    parsed = urllib.parse.urlsplit(url)
+    if use_proxy or parsed.scheme != "https":
+        for attempt in range(retries):
+            try:
+                req = urllib.request.Request(url, method=method, headers={"User-Agent": _USER_AGENT})
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    headers = {k.lower(): v for k, v in resp.headers.items()}
+                    body = b"" if method == "HEAD" else resp.read()
+                    return int(resp.status), headers, body
+            except urllib.error.HTTPError as exc:
+                if exc.code in (400, 401, 403, 404, 410):
+                    return None
+                if attempt + 1 < retries:
+                    time.sleep(1.5 * (2**attempt))
+            except Exception:
+                if attempt + 1 < retries:
+                    time.sleep(1.5 * (2**attempt))
+        return None
+
+    host = parsed.hostname or ""
+    port = parsed.port or 443
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
     for attempt in range(retries):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read().decode("utf-8", errors="ignore")
-        except urllib.error.HTTPError as exc:
-            # Never waste backoff retries on permanent 4xx errors.
-            if exc.code in (400, 401, 403, 404, 410):
+            conn = _get_keepalive_conn(host, port, timeout)
+            conn.request(
+                method,
+                path,
+                headers={
+                    "Host": host,
+                    "User-Agent": _USER_AGENT,
+                    "Connection": "keep-alive",
+                    "Accept": "*/*",
+                },
+            )
+            resp = conn.getresponse()
+            body = resp.read()
+            status = int(resp.status)
+            headers = {k.lower(): v for k, v in resp.getheaders()}
+            if headers.get("connection", "").lower() == "close":
+                _drop_keepalive_conn(host, port)
+            if status in (301, 302, 303, 307, 308) and headers.get("location"):
+                loc = urllib.parse.urljoin(url, headers["location"])
+                return _http_request(loc, method=method, retries=max(1, retries - 1), timeout=timeout)
+            if status in (400, 401, 403, 404, 410):
                 return None
-            if attempt + 1 < retries:
-                time.sleep(1.5 * (2**attempt))
+            if status == 429 or status >= 500:
+                _drop_keepalive_conn(host, port)
+                if attempt + 1 < retries:
+                    time.sleep(1.5 * (2**attempt))
+                continue
+            return status, headers, body
         except Exception:
+            _drop_keepalive_conn(host, port)
             if attempt + 1 < retries:
-                time.sleep(1.5 * (2**attempt))
+                time.sleep(1.0 * (2**attempt))
     return None
+
+
+def _http_get_text(url: str, *, retries: int = 3, timeout: int = 20) -> str | None:
+    res = _http_request(url, method="GET", retries=retries, timeout=timeout)
+    if res is None:
+        return None
+    _, _, body = res
+    return body.decode("utf-8", errors="ignore")
 
 
 def _http_head_size_mb(url: str) -> float | None:
-    for attempt in range(2):
-        try:
-            req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": _USER_AGENT})
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                cl = resp.headers.get("Content-Length")
-                return round(int(cl) / (1024 * 1024), 2) if cl else None
-        except urllib.error.HTTPError as exc:
-            if exc.code in (400, 401, 403, 404, 410):
-                return None
-            if attempt == 0:
-                time.sleep(0.8)
-        except Exception:
-            if attempt == 0:
-                time.sleep(0.8)
-    return None
+    res = _http_request(url, method="HEAD", retries=2, timeout=10)
+    if res is None:
+        return None
+    _, headers, _ = res
+    cl = headers.get("content-length")
+    return round(int(cl) / (1024 * 1024), 2) if cl and cl.isdigit() else None
 
 
 def _list_directory_hrefs(url: str) -> list[str]:
