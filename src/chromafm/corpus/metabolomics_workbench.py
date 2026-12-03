@@ -159,13 +159,17 @@ def list_public_mw_studies(
     *,
     order: str = "stratified",
 ) -> list[str]:
-    """Query Metabolomics Workbench REST summary index and return LC-HRMS study IDs."""
-    body = _http_get_text(
-        f"{MW_REST_BASE}/study_id/ST/summary",
-        retries=3,
-        timeout=45,
-        user_agent=_MW_USER_AGENT,
-    )
+    """Query Metabolomics Workbench REST available/summary index and return LC-HRMS study IDs."""
+    body: str | None = None
+    for endpoint in (
+        f"{MW_REST_BASE}/study_id/ST/available",
+        f"{MW_REST_BASE}/study_id/ST/available/json",
+        f"{MW_REST_BASE}/study_id/ST/summary/json",
+    ):
+        body = _http_get_text(endpoint, retries=2, timeout=45, user_agent=_MW_USER_AGENT)
+        if body and body.strip().startswith(("{", "[")):
+            break
+        body = None
     if not body:
         return []
     try:
@@ -184,14 +188,16 @@ def list_public_mw_studies(
         analysis_type = str(rec.get("analysis_type") or "")
         summary_txt = " ".join(
             str(rec.get(k) or "") for k in ("analysis_type", "analysis_summary", "study_type", "study_title")
-        )
-        # Skip pure NMR / GC-MS / CE-MS / triple-quad studies.
-        if _SKIP_MODALITY_RE.search(analysis_type) and not _LCMS_HINT_RE.search(analysis_type):
-            continue
-        if _SKIP_MODALITY_RE.search(summary_txt) and not _LCMS_HINT_RE.search(summary_txt):
-            continue
-        if _LCMS_HINT_RE.search(summary_txt) or "ms" in analysis_type.lower():
-            lcms_ids.append(sid)
+        ).strip()
+        if summary_txt:
+            # Skip pure NMR / GC-MS / CE-MS / triple-quad studies when modality metadata is present.
+            if _SKIP_MODALITY_RE.search(analysis_type) and not _LCMS_HINT_RE.search(analysis_type):
+                continue
+            if _SKIP_MODALITY_RE.search(summary_txt) and not _LCMS_HINT_RE.search(summary_txt):
+                continue
+            if not (_LCMS_HINT_RE.search(summary_txt) or "ms" in analysis_type.lower()):
+                continue
+        lcms_ids.append(sid)
 
     ids = sorted(set(lcms_ids), key=_st_num_key)
     if limit is None or limit >= len(ids):
