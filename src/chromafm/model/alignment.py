@@ -193,9 +193,19 @@ def evaluate_zero_shot_alignment(
     *,
     mass_tol_ppm: float = 10.0,
 ) -> dict[str, float]:
-    """Evaluate MS1-only contextual embeddings on held-out MS2 ground-truth cross-study pairs."""
+    """Evaluate MS1-only contextual embeddings vs exact-mass-only baseline on held-out MS2 pairs."""
+    empty = {
+        "n_gt": 0.0,
+        "recall_at_1": 0.0,
+        "recall_at_5": 0.0,
+        "mrr": 0.0,
+        "mass_only_recall_at_1": 0.0,
+        "mass_only_mrr": 0.0,
+        "random_recall_at_1": 0.0,
+        "mean_mass_candidates": 0.0,
+    }
     if not ground_truth_pairs or mz_a.size == 0 or mz_b.size == 0:
-        return {"n_gt": 0.0, "recall_at_1": 0.0, "recall_at_5": 0.0, "mrr": 0.0}
+        return empty
 
     ea = emb_a / np.maximum(np.linalg.norm(emb_a, axis=1, keepdims=True), 1e-12)
     eb = emb_b / np.maximum(np.linalg.norm(emb_b, axis=1, keepdims=True), 1e-12)
@@ -205,6 +215,10 @@ def evaluate_zero_shot_alignment(
     r1 = 0
     r5 = 0
     mrr_sum = 0.0
+    mass_r1 = 0
+    mass_mrr_sum = 0.0
+    rand_r1_sum = 0.0
+    cand_count_sum = 0.0
     evaluated = 0
     for fa, fb in ground_truth_pairs:
         if fa not in fid_to_a or fb not in fid_to_b:
@@ -216,6 +230,10 @@ def evaluate_zero_shot_alignment(
         cand_b = np.flatnonzero(np.abs(mz_b - mz_a[ia]) <= tol_da)
         if cand_b.size == 0 or ib not in cand_b:
             continue
+        cand_count_sum += float(cand_b.size)
+        rand_r1_sum += 1.0 / float(cand_b.size)
+
+        # ChromaFM contextual MS1 embedding ranking
         sims = eb[cand_b] @ ea[ia]
         ranked = cand_b[np.argsort(sims)[::-1]]
         rank_pos = int(np.flatnonzero(ranked == ib)[0]) + 1
@@ -225,11 +243,24 @@ def evaluate_zero_shot_alignment(
             r5 += 1
         mrr_sum += 1.0 / float(rank_pos)
 
+        # Pure exact-mass baseline: rank solely by closest |m/z_a - m/z_b|
+        dmz = np.abs(mz_b[cand_b] - mz_a[ia])
+        mass_ranked = cand_b[np.argsort(dmz)]
+        mass_pos = int(np.flatnonzero(mass_ranked == ib)[0]) + 1
+        if mass_pos == 1:
+            mass_r1 += 1
+        mass_mrr_sum += 1.0 / float(mass_pos)
+
     if evaluated == 0:
-        return {"n_gt": 0.0, "recall_at_1": 0.0, "recall_at_5": 0.0, "mrr": 0.0}
+        return empty
+    denom = float(evaluated)
     return {
-        "n_gt": float(evaluated),
-        "recall_at_1": r1 / float(evaluated),
-        "recall_at_5": r5 / float(evaluated),
-        "mrr": mrr_sum / float(evaluated),
+        "n_gt": denom,
+        "recall_at_1": r1 / denom,
+        "recall_at_5": r5 / denom,
+        "mrr": mrr_sum / denom,
+        "mass_only_recall_at_1": mass_r1 / denom,
+        "mass_only_mrr": mass_mrr_sum / denom,
+        "random_recall_at_1": rand_r1_sum / denom,
+        "mean_mass_candidates": cand_count_sum / denom,
     }

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import ftplib
 import json
 import os
+import random
+import re
 import shutil
 import subprocess
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -20,6 +24,178 @@ from chromafm.corpus.metabolights import _SSL_CTX, _IPv4HTTPSConnection
 from chromafm.corpus.schema import InjectionRole, RunMetadata, dataframe_to_runs
 
 _USER_AGENT = "ChromaFM/0.1 (+https://github.com/akoumavich/chromafm)"
+_MASSIVE_FTP_HOST = "massive-ftp.ucsd.edu"
+_MASSIVE_FTP_LOCK = threading.Lock()
+_MASSIVE_FTP_VOLUMES: list[str] | None = None
+_MASSIVE_STUDY_DIR_CACHE: dict[str, str | None] = {}
+_MASSIVE_FTP_SEM = threading.Semaphore(4)
+_MASSIVE_HTTP_SEM = threading.Semaphore(2)
+_MASSIVE_VOL_RE = re.compile(r"^[vxzmb]\d{2}$", re.IGNORECASE)
+
+
+class _DownloadSizeExceeded(Exception):
+    """Internal sentinel raised when a streamed download exceeds max_file_mb."""
+
+
+def _parse_massive_file_spec(url: str) -> tuple[str, str] | None:
+    """Extract `(study_id, rel_path)` from a MassIVE ProteoSAFe HTTPS download URL."""
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if "massive.ucsd.edu" not in host:
+        return None
+    qs = urllib.parse.parse_qs(parsed.query)
+    raw_file = (qs.get("file") or [""])[0]
+    if not raw_file:
+        return None
+    unquoted = urllib.parse.unquote(raw_file).strip().lstrip("/")
+    if unquoted.startswith("f."):
+        unquoted = unquoted[2:]
+    study_id, sep, rel_path = unquoted.partition("/")
+    if not sep or not study_id.upper().startswith("MSV") or not rel_path:
+        return None
+    return study_id.upper(), rel_path
+
+
+def _resolve_massive_ftp_study_dir(study_id: str) -> str | None:
+    """Resolve and cache `/vXX/MSV0000XXXXX` on `massive-ftp.ucsd.edu` via anonymous FTP."""
+    global _MASSIVE_FTP_VOLUMES
+    sid = study_id.upper()
+    with _MASSIVE_FTP_LOCK:
+        if sid in _MASSIVE_STUDY_DIR_CACHE:
+            return _MASSIVE_STUDY_DIR_CACHE[sid]
+
+    found: str | None = None
+    ftp: ftplib.FTP | None = None
+    try:
+        ftp = ftplib.FTP(_MASSIVE_FTP_HOST, timeout=30)
+        ftp.login()
+        ftp.set_pasv(True)
+        with _MASSIVE_FTP_LOCK:
+            volumes = list(_MASSIVE_FTP_VOLUMES) if _MASSIVE_FTP_VOLUMES is not None else None
+        if volumes is None:
+            entries = [e.strip().lstrip("/") for e in ftp.nlst("/")]
+            vols = sorted(
+                {e for e in entries if _MASSIVE_VOL_RE.match(e)},
+                key=lambda v: (0 if v.lower().startswith("v") else 1, v.lower()),
+            )
+            if not vols:
+                vols = [f"v{i:02d}" for i in range(1, 11)] + ["z01", "x01"]
+            with _MASSIVE_FTP_LOCK:
+                _MASSIVE_FTP_VOLUMES = vols
+            volumes = vols
+
+        for vol in volumes:
+            candidate = f"/{vol}/{sid}"
+            try:
+                ftp.cwd(candidate)
+                found = candidate
+                break
+            except ftplib.error_perm:
+                continue
+    except Exception:
+        return None
+    finally:
+        if ftp is not None:
+            try:
+                ftp.quit()
+            except Exception:
+                try:
+                    ftp.close()
+                except Exception:
+                    pass
+
+    with _MASSIVE_FTP_LOCK:
+        _MASSIVE_STUDY_DIR_CACHE[sid] = found
+    return found
+
+
+def _download_via_massive_ftp(
+    study_id: str,
+    rel_path: str,
+    out_f: Path,
+    max_file_mb: float,
+) -> tuple[str, Path | None]:
+    """Stream one MassIVE file from `massive-ftp.ucsd.edu`.
+
+    Returns `("ok", path)`, `("too_large", None)`, or `("fallback", None)`.
+    """
+    base_dir = _resolve_massive_ftp_study_dir(study_id)
+    if not base_dir:
+        return "fallback", None
+
+    max_bytes = int(max_file_mb * 1024 * 1024)
+    part = out_f.with_suffix(out_f.suffix + ".part")
+    candidates = [f"{base_dir}/{rel_path.lstrip('/')}"]
+    if rel_path.startswith("ccms_peak/"):
+        tail = rel_path[len("ccms_peak/") :]
+        candidates.append(f"{base_dir}/peak/{tail}")
+        candidates.append(f"{base_dir}/{tail}")
+
+    with _MASSIVE_FTP_SEM:
+        for attempt in range(3):
+            ftp: ftplib.FTP | None = None
+            try:
+                ftp = ftplib.FTP(_MASSIVE_FTP_HOST, timeout=60)
+                ftp.login()
+                ftp.set_pasv(True)
+                ftp.voidcmd("TYPE I")
+
+                remote_path: str | None = None
+                remote_size: int | None = None
+                for cand in candidates:
+                    try:
+                        sz = ftp.size(cand)
+                        if sz is not None:
+                            remote_path = cand
+                            remote_size = int(sz)
+                            break
+                    except ftplib.error_perm:
+                        continue
+
+                if remote_path is None:
+                    return "fallback", None
+
+                if remote_size is not None and remote_size > max_bytes:
+                    print(
+                        f"  [dl-ftp] skip {out_f.name}: {remote_size / (1024 * 1024):.1f} MB > {max_file_mb:.0f} MB cap",
+                        flush=True,
+                    )
+                    return "too_large", None
+
+                written = 0
+                with open(part, "wb") as dst:
+                    def _on_chunk(chunk: bytes) -> None:
+                        nonlocal written
+                        written += len(chunk)
+                        if written > max_bytes:
+                            raise _DownloadSizeExceeded()
+                        dst.write(chunk)
+
+                    ftp.retrbinary(f"RETR {remote_path}", _on_chunk, blocksize=262144)
+
+                part.replace(out_f)
+                return "ok", out_f
+            except _DownloadSizeExceeded:
+                part.unlink(missing_ok=True)
+                print(
+                    f"  [dl-ftp] abort {out_f.name}: exceeded {max_file_mb:.0f} MB streaming cap",
+                    flush=True,
+                )
+                return "too_large", None
+            except Exception:
+                part.unlink(missing_ok=True)
+                if attempt + 1 < 3:
+                    time.sleep(1.5 * (2**attempt) + random.uniform(0.0, 1.0))
+            finally:
+                if ftp is not None:
+                    try:
+                        ftp.quit()
+                    except Exception:
+                        try:
+                            ftp.close()
+                        except Exception:
+                            pass
+    return "fallback", None
 
 
 def _parse_s3_uri(uri: str) -> tuple[str, str]:
@@ -179,7 +355,7 @@ def _download_run_file(
     dest_dir: Path,
     max_file_mb: float,
 ) -> Path | None:
-    """Download one mzML file with retry/backoff, atomic .part writes, and strict streaming byte cap."""
+    """Download one mzML file with MassIVE FTP acceleration, 429 backoff, and streaming byte cap."""
     url = run_meta.download_url
     if not url:
         return None
@@ -190,14 +366,29 @@ def _download_run_file(
     if url.startswith("s3://"):
         return s3_download_file(url, out_f)
 
+    # Prefer official anonymous bulk FTP (`massive-ftp.ucsd.edu`) for MassIVE studies to avoid
+    # ProteoSAFe web-servlet HTTP 429 rate-limiting and to check file sizes before streaming.
+    massive_spec = _parse_massive_file_spec(url)
+    if massive_spec is not None:
+        m_study, m_rel = massive_spec
+        ftp_status, ftp_path = _download_via_massive_ftp(m_study, m_rel, out_f, max_file_mb)
+        if ftp_status == "ok":
+            return ftp_path
+        if ftp_status == "too_large":
+            return None
+
     max_bytes = int(max_file_mb * 1024 * 1024)
     part = out_f.with_suffix(out_f.suffix + ".part")
     use_proxy = bool(os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy"))
     parsed = urllib.parse.urlsplit(url)
     use_ipv4_https = parsed.scheme == "https" and not use_proxy
+    is_massive_http = "massive.ucsd.edu" in (parsed.hostname or "").lower()
 
-    for attempt in range(4):
+    for attempt in range(5):
         conn: _IPv4HTTPSConnection | None = None
+        retry_after_sec: float | None = None
+        if is_massive_http:
+            _MASSIVE_HTTP_SEM.acquire()
         try:
             if use_ipv4_https:
                 host = parsed.hostname or ""
@@ -218,6 +409,17 @@ def _download_run_file(
                     continue
                 if resp.status in (400, 401, 403, 404, 410):
                     return None
+                if resp.status in (429, 503):
+                    ra = resp.getheader("Retry-After")
+                    if ra and ra.strip().isdigit():
+                        retry_after_sec = float(min(max(int(ra.strip()), 5), 90))
+                    else:
+                        retry_after_sec = min(60.0, 5.0 * (2**attempt) + random.uniform(1.0, 5.0))
+                    print(
+                        f"  [dl] HTTP {resp.status} on {host} for {run_meta.filename}; backing off {retry_after_sec:.1f}s",
+                        flush=True,
+                    )
+                    raise OSError(f"HTTP {resp.status}")
                 if resp.status >= 400:
                     raise OSError(f"HTTP {resp.status}")
                 cl = resp.getheader("Content-Length")
@@ -263,8 +465,12 @@ def _download_run_file(
                 except Exception:
                     pass
             part.unlink(missing_ok=True)
-            if attempt + 1 < 4:
-                time.sleep(2.0 * (2**attempt))
+            if attempt + 1 < 5:
+                sleep_s = retry_after_sec if retry_after_sec is not None else (2.0 * (2**attempt))
+                time.sleep(sleep_s)
+        finally:
+            if is_massive_http:
+                _MASSIVE_HTTP_SEM.release()
     return None
 
 

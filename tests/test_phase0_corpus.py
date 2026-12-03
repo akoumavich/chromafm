@@ -424,10 +424,13 @@ def test_worker_zip_archive_study_extraction(tmp_path: Path) -> None:
 
 def test_redu_massive_https_url_builder() -> None:
     from chromafm.corpus.panredu import _build_massive_download_url
+    from chromafm.corpus.worker import _parse_massive_file_spec
 
     u1 = _build_massive_download_url("f.MSV000084900/ccms_peak/raw/sample 01.mzML", "MSV000084900")
     assert (
         u1
         == "https://massive.ucsd.edu/ProteoSAFe/DownloadResultFile?forceDownload=true&file=f.MSV000084900/ccms_peak/raw/sample%2001.mzML"
     )
+    assert _parse_massive_file_spec(u1) == ("MSV000084900", "ccms_peak/raw/sample 01.mzML")
+    assert _parse_massive_file_spec("https://ftp.ebi.ac.uk/pub/databases/metabolights/x.mzML") is None
     assert _build_massive_download_url("f.MSV000084900/raw/sample.raw", "MSV000084900") is None

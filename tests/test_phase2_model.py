@@ -87,6 +87,9 @@ def test_sinkhorn_alignment_isomer_disambiguation_and_dustbin() -> None:
     )
     assert metrics["recall_at_1"] == pytest.approx(1.0)
     assert metrics["mrr"] == pytest.approx(1.0)
+    # Isomer pair has FB1 closer to FA0? Let's verify baseline metrics are computed & bounded.
+    assert 0.0 <= metrics["mass_only_recall_at_1"] <= 1.0
+    assert metrics["mean_mass_candidates"] >= 1.5
 
 
 def test_kendrick_mass_defect_homologous_series() -> None:
