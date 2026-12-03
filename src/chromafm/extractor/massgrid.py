@@ -263,7 +263,7 @@ def build_mass_grid(
     n_sigma_within: float = 3.5,
     n_sigma_cohort: float = 4.5,
     max_workers: int = 4,
-    max_tracks: int = 120_000,
+    max_tracks: int = 60_000,
 ) -> list[MassGridRow]:
     """Perform m/z-first cohort alignment across all runs to create the MassGrid."""
     total_centroids = sum(r.n_centroids for r in runs)

@@ -471,6 +471,11 @@ def read_mzml(
                             order = np.argsort(mz_np, kind="mergesort")
                             mz_np = mz_np[order]
                             int_np = int_np[order]
+                        if not is_profile_spec and ms_level == 1 and mz_np.size >= 4000:
+                            # Detect mislabeled profile scans (missing MS:1000128): >65% of adjacent points <0.015 Da apart.
+                            if float(np.mean(np.diff(mz_np) < 0.015)) > 0.65:
+                                is_profile_spec = True
+                                was_profile = True
                         if is_profile_spec and mz_np.size >= 3:
                             mz_np, int_np = _centroid_profile_scan(mz_np, int_np, min_intensity=min_intensity)
 
