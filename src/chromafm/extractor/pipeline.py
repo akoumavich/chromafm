@@ -111,6 +111,7 @@ def extract_study(
     max_workers: int | None = None,
     keep_audit_overlays: bool = True,
     max_overlay_features: int = 80,
+    release_raw_arrays: bool = False,
 ) -> StudyExtraction:
     """Run the full parameter-free Phase 1 consensus extraction pipeline on in-memory MS1Runs."""
     if not runs:
@@ -127,7 +128,7 @@ def extract_study(
     metrology = estimate_study_metrology(runs)
     timings["metrology"] = round(time.perf_counter() - t0, 3)
 
-    # 2. m/z-first MassGrid (multi-threaded per-run track extraction)
+    # 2. m/z-first MassGrid (bounded-RAM multi-process per-run track extraction)
     t0 = time.perf_counter()
     grid = build_mass_grid(runs, metrology, max_workers=n_workers)
     timings["massgrid"] = round(time.perf_counter() - t0, 3)
@@ -141,6 +142,20 @@ def extract_study(
         for run, warp in zip(runs, warps, strict=True)
     ]
     timings["rt_warp"] = round(time.perf_counter() - t0, 3)
+
+    # Guard against runaway profile/noise explosions exhausting RAM on small containers.
+    print(
+        f"  [extract] {study_id}: {len(runs)} runs | {len(grid)} tracks | "
+        f"σ_mz={metrology.mass_error_ppm_median:.2f}ppm, FWHM={metrology.median_fwhm_sec:.2f}s "
+        f"(met={timings['metrology']}s, grid={timings['massgrid']}s, warp={timings['rt_warp']}s)",
+        flush=True,
+    )
+
+    if release_raw_arrays:
+        # Free raw MS1 centroid arrays before forking consensus workers (cuts peak RAM by ~50%).
+        for r in runs:
+            r.mz = np.empty(0, dtype=np.float64)
+            r.intensity = np.empty(0, dtype=np.float32)
 
     # 4. Multi-core chunked non-Gaussian consensus segmentation & MCR-ALS
     t0 = time.perf_counter()
@@ -320,6 +335,12 @@ def extract_directory(
 
     t0 = time.perf_counter()
     runs = load_study(in_path, load_ms2=load_ms2, max_workers=max_workers)
+    n_prof = sum(1 for r in runs if r.was_profile)
+    total_c = sum(r.n_centroids for r in runs)
+    print(
+        f"  [io] loaded {len(runs)} runs ({total_c:,} centroids, profile={n_prof}) in {time.perf_counter() - t0:.2f}s",
+        flush=True,
+    )
     # Apply authoritative roles & dilution factors from repository catalog (ISA-Tab / mwTab / Pan-ReDU) if supplied.
     if catalog_metadata:
         for r in runs:
@@ -335,10 +356,7 @@ def extract_directory(
             r.role = force_role
     io_sec = round(time.perf_counter() - t0, 3)
 
-    extraction = extract_study(runs, study_id=sid, min_dqs=min_dqs, max_workers=max_workers)
-    extraction.timings_sec["io_read"] = io_sec
-    extraction.timings_sec["wall_total"] = round(io_sec + extraction.timings_sec["total"], 3)
-
+    # Capture run metadata BEFORE releasing raw arrays inside extract_study.
     enriched_meta = _build_enriched_run_metadata(
         runs,
         study_id=sid,
@@ -346,6 +364,18 @@ def extract_directory(
         repository=repository,
         catalog_metadata=catalog_metadata,
     )
+    dilution_factors = [r.dilution_factor for r in runs]
+
+    extraction = extract_study(
+        runs,
+        study_id=sid,
+        min_dqs=min_dqs,
+        max_workers=max_workers,
+        release_raw_arrays=True,
+    )
+    extraction.timings_sec["io_read"] = io_sec
+    extraction.timings_sec["wall_total"] = round(io_sec + extraction.timings_sec["total"], 3)
+
     paths = export_feature_outputs(
         extraction.result,
         out_path,
@@ -354,7 +384,7 @@ def extract_directory(
         paired_ms2=extraction.paired_ms2,
         run_metadata=enriched_meta,
         timings_sec=extraction.timings_sec,
-        dilution_factors=[r.dilution_factor for r in runs],
+        dilution_factors=dilution_factors,
     )
     html_path = export_html_audit(
         extraction.result,

@@ -122,7 +122,7 @@ def _download_run_file(
     dest_dir: Path,
     max_file_mb: float,
 ) -> Path | None:
-    """Download one mzML file with retry/backoff, atomic .part writes, and size guard."""
+    """Download one mzML file with retry/backoff, atomic .part writes, and strict streaming byte cap."""
     url = run_meta.download_url
     if not url:
         return None
@@ -133,16 +133,35 @@ def _download_run_file(
     if url.startswith("s3://"):
         return s3_download_file(url, out_f)
 
+    max_bytes = int(max_file_mb * 1024 * 1024)
     part = out_f.with_suffix(out_f.suffix + ".part")
     for attempt in range(4):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
-            with urllib.request.urlopen(req, timeout=120) as resp:
+            with urllib.request.urlopen(req, timeout=90) as resp:
                 cl = resp.headers.get("Content-Length")
-                if cl and (int(cl) / (1024 * 1024)) > max_file_mb:
+                if cl and int(cl) > max_bytes:
+                    print(
+                        f"  [dl] skip {run_meta.filename}: {int(cl) / (1024 * 1024):.1f} MB > {max_file_mb:.0f} MB cap",
+                        flush=True,
+                    )
                     return None
+                written = 0
                 with open(part, "wb") as dst:
-                    shutil.copyfileobj(resp, dst, length=1024 * 1024)
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > max_bytes:
+                            print(
+                                f"  [dl] abort {run_meta.filename}: exceeded {max_file_mb:.0f} MB streaming cap",
+                                flush=True,
+                            )
+                            dst.close()
+                            part.unlink(missing_ok=True)
+                            return None
+                        dst.write(chunk)
             part.replace(out_f)
             return out_f
         except Exception:
@@ -233,12 +252,18 @@ def process_study_assay(
     t0 = time.perf_counter()
     try:
         # Probe first file to check profile-mode policy & size before downloading whole cohort.
+        print(f"  [dl] probing 1/{len(selected)}: {selected[0].filename} ...", flush=True)
         first_file = _download_run_file(selected[0], raw_dir, max_file_mb=max_file_mb)
         if first_file is None:
             return {"unit_id": unit_id, "status": "skipped_download_or_size_limit"}
         is_profile = _quick_check_is_profile(first_file)
+        probe_mb = first_file.stat().st_size / (1024 * 1024)
+        print(
+            f"  [dl] probe ok: {first_file.name} ({probe_mb:.1f} MB, {'profile' if is_profile else 'centroided'})",
+            flush=True,
+        )
         if is_profile and not allow_profile:
-            return {"unit_id": unit_id, "status": "skipped_profile_mode"}
+            return {"unit_id": unit_id, "status": "skipped_profile_mode", "probe_mb": round(probe_mb, 1)}
 
         downloaded = [first_file]
         remaining = selected[1:]
@@ -251,6 +276,8 @@ def process_study_assay(
             return {"unit_id": unit_id, "status": "failed_incomplete_download", "n_downloaded": len(downloaded)}
 
         dl_sec = round(time.perf_counter() - t0, 2)
+        tot_mb = sum(p.stat().st_size for p in downloaded) / (1024 * 1024)
+        print(f"  [dl] ready: {len(downloaded)}/{len(selected)} files ({tot_mb:.1f} MB in {dl_sec:.1f}s)", flush=True)
 
         # Lazy import avoids circular extractor <-> corpus imports under multiprocessing spawn.
         from chromafm.extractor.pipeline import extract_directory
@@ -315,6 +342,7 @@ def process_catalog_shard(
     num_shards: int = 1,
     max_units: int | None = None,
     max_runs_per_unit: int | None = None,
+    unit_filter: str | None = None,
     max_file_mb: float = 150.0,
     allow_profile: bool = True,
     workers: int = 4,
@@ -337,9 +365,18 @@ def process_catalog_shard(
     grouped: dict[tuple[str, str], list[RunMetadata]] = {}
     for r in all_runs:
         if r.download_url:
+            if unit_filter and unit_filter.lower() not in f"{r.study_id}__{r.assay_id}".lower():
+                continue
             grouped.setdefault((r.study_id, r.assay_id), []).append(r)
 
-    units = sorted(grouped.items(), key=lambda kv: kv[0])
+    # Prioritize compact known-size studies first (smallest median_file_size_mb first, unknown last).
+    def _unit_sort_key(item: tuple[tuple[str, str], list[RunMetadata]]) -> tuple[float, str, str]:
+        (sid, aid), rlist = item
+        sizes = [r.file_size_mb for r in rlist if r.file_size_mb is not None]
+        med_sz = float(pd.Series(sizes).median()) if sizes else 1e9
+        return (med_sz, sid, aid)
+
+    units = sorted(grouped.items(), key=_unit_sort_key)
     shard_units = [u for idx, u in enumerate(units) if idx % max(num_shards, 1) == shard_index]
     if max_units is not None:
         shard_units = shard_units[:max_units]

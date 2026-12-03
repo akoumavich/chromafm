@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -267,9 +267,23 @@ def build_mass_grid(
     """Perform m/z-first cohort alignment across all runs to create the MassGrid."""
     total_centroids = sum(r.n_centroids for r in runs)
     if len(runs) > 1 and max_workers > 1 and total_centroids >= 100_000:
-        tasks = [(r, metrology, min_scans, n_sigma_within) for r in runs]
-        with ProcessPoolExecutor(max_workers=min(max_workers, len(runs))) as pool:
-            per_run_tracks = list(pool.map(_extract_run_tracks_worker, tasks))
+        n_w = min(max_workers, len(runs))
+        per_run_tracks: list[list[RunMassTrack]] = [[] for _ in range(len(runs))]
+        # Bound in-flight futures to n_w to avoid pickling all runs into IPC memory simultaneously.
+        with ProcessPoolExecutor(max_workers=n_w) as pool:
+            in_flight: dict[object, int] = {}
+            next_idx = 0
+            while next_idx < len(runs) or in_flight:
+                while next_idx < len(runs) and len(in_flight) < n_w:
+                    fut = pool.submit(
+                        _extract_run_tracks_worker,
+                        (runs[next_idx], metrology, min_scans, n_sigma_within),
+                    )
+                    in_flight[fut] = next_idx
+                    next_idx += 1
+                done_futs = next(as_completed(list(in_flight.keys())))
+                r_idx = in_flight.pop(done_futs)
+                per_run_tracks[r_idx] = done_futs.result()
     else:
         per_run_tracks = [
             extract_run_mass_tracks(run, metrology, min_scans=min_scans, n_sigma_within=n_sigma_within)
