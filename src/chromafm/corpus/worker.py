@@ -134,30 +134,44 @@ def list_corpus_summaries(corpus_location: str) -> list[dict[str, object]]:
     return summaries
 
 
-def _quick_check_is_profile(mzml_path: Path) -> bool:
-    """Inspect the first 3 spectra of a local mzML to determine if it is profile-mode (MS:1000128)."""
+def _quick_probe_mzml(mzml_path: Path) -> tuple[bool, bool]:
+    """Inspect the first 25 spectra of a local mzML to detect (is_profile, has_ms1_spectra)."""
     import gzip
 
     opener = gzip.open if mzml_path.suffix.lower() == ".gz" else open
+    is_profile = False
+    saw_mode = False
+    has_ms1 = False
     seen = 0
     try:
         with opener(mzml_path, "rb") as fh:
             for _, elem in etree.iterparse(fh, events=("end",)):
                 if elem.tag.endswith("}spectrum") or elem.tag == "spectrum":
+                    ms_level: str | None = None
                     for child in elem:
                         if child.tag.endswith("}cvParam") or child.tag == "cvParam":
                             acc = child.attrib.get("accession")
-                            if acc == "MS:1000128":
-                                return True
-                            if acc == "MS:1000127":
-                                return False
+                            if acc == "MS:1000511":
+                                ms_level = child.attrib.get("value")
+                            elif acc == "MS:1000579":
+                                ms_level = "1"
+                            elif not saw_mode and acc == "MS:1000128":
+                                is_profile = True
+                                saw_mode = True
+                            elif not saw_mode and acc == "MS:1000127":
+                                is_profile = False
+                                saw_mode = True
+                    if ms_level == "1":
+                        has_ms1 = True
                     elem.clear()
                     seen += 1
-                    if seen >= 3:
+                    if has_ms1 and saw_mode:
+                        break
+                    if seen >= 25:
                         break
     except Exception:
-        return False
-    return False
+        return False, False
+    return is_profile, has_ms1
 
 
 def _download_run_file(
@@ -366,21 +380,25 @@ def process_study_assay(
                 zip_path.unlink(missing_ok=True)
             if len(downloaded) < min_runs:
                 return {"unit_id": unit_id, "status": "skipped_no_mzml_in_zip", "n_downloaded": len(downloaded)}
-            is_profile = _quick_check_is_profile(downloaded[0])
+            is_profile, has_ms1 = _quick_probe_mzml(downloaded[0])
+            if not has_ms1:
+                return {"unit_id": unit_id, "status": "skipped_no_ms1_spectra"}
             if is_profile and not allow_profile:
                 return {"unit_id": unit_id, "status": "skipped_profile_mode"}
         else:
-            # Probe first file to check profile-mode policy & size before downloading whole cohort.
+            # Probe first file to check MS1 presence, profile-mode policy & size before downloading whole cohort.
             print(f"  [dl] probing 1/{len(selected)}: {selected[0].filename} ...", flush=True)
             first_file = _download_run_file(selected[0], raw_dir, max_file_mb=max_file_mb)
             if first_file is None:
                 return {"unit_id": unit_id, "status": "skipped_download_or_size_limit"}
-            is_profile = _quick_check_is_profile(first_file)
+            is_profile, has_ms1 = _quick_probe_mzml(first_file)
             probe_mb = first_file.stat().st_size / (1024 * 1024)
             print(
-                f"  [dl] probe ok: {first_file.name} ({probe_mb:.1f} MB, {'profile' if is_profile else 'centroided'})",
+                f"  [dl] probe ok: {first_file.name} ({probe_mb:.1f} MB, {'profile' if is_profile else 'centroided'}, ms1={has_ms1})",
                 flush=True,
             )
+            if not has_ms1:
+                return {"unit_id": unit_id, "status": "skipped_no_ms1_spectra", "probe_mb": round(probe_mb, 1)}
             if is_profile and not allow_profile:
                 return {"unit_id": unit_id, "status": "skipped_profile_mode", "probe_mb": round(probe_mb, 1)}
 

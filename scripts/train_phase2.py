@@ -377,7 +377,7 @@ def main() -> None:
             flush=True,
         )
 
-        val_score = float(val_m.get("val_masked_r2", -row["loss_total"]))
+        val_score = float(val_m.get("val_masked_r2", -row["loss_total"])) + 0.5 * float(val_m.get("val_twin_r1", 0.0))
         if val_score >= best_val_r2:
             best_val_r2 = val_score
             ckpt_path = out_dir / "chromafm_best.pt"
