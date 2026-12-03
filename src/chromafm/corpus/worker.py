@@ -184,14 +184,24 @@ def _download_via_massive_ftp(
 
                 written = 0
                 with open(part, "wb") as dst:
-                    def _on_chunk(chunk: bytes) -> None:
-                        nonlocal written
-                        written += len(chunk)
-                        if written > max_bytes:
-                            raise _DownloadSizeExceeded()
-                        dst.write(chunk)
+                    with ftp.transfercmd(f"RETR {remote_path}") as conn:
+                        while True:
+                            chunk = conn.recv(262144)
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if written > max_bytes:
+                                raise _DownloadSizeExceeded()
+                            dst.write(chunk)
+                try:
+                    ftp.voidresp()
+                except Exception:
+                    # SFTPGo / FTPS servers may close TLS data channel without strict close_notify.
+                    if remote_size is not None and written != remote_size:
+                        raise
 
-                    ftp.retrbinary(f"RETR {remote_path}", _on_chunk, blocksize=262144)
+                if remote_size is not None and written != remote_size:
+                    raise OSError(f"Incomplete FTPS transfer: {written} != {remote_size} bytes")
 
                 part.replace(out_f)
                 return "ok", out_f
@@ -202,10 +212,15 @@ def _download_via_massive_ftp(
                     flush=True,
                 )
                 return "too_large", None
-            except Exception:
+            except Exception as exc:
                 part.unlink(missing_ok=True)
                 if attempt + 1 < 3:
                     time.sleep(1.5 * (2**attempt) + random.uniform(0.0, 1.0))
+                else:
+                    print(
+                        f"  [dl-ftps] fallback {out_f.name}: {type(exc).__name__}: {exc}",
+                        flush=True,
+                    )
             finally:
                 if ftp is not None:
                     try:
