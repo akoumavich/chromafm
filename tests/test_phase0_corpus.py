@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -274,3 +275,148 @@ def test_metabolights_skips_vendor_raw_and_agilent_folders() -> None:
     assert _is_candidate_mzml_subdir("Sample_02_NEG.d/") is False
     assert _is_candidate_mzml_subdir("RAW_001.RAW/") is False
     assert _is_candidate_mzml_subdir("Run01.wiff/") is False
+
+
+def test_ms2_mgf_export_and_modified_cosine(tmp_path: Path) -> None:
+    from chromafm.corpus.ms2_embed import modified_cosine_similarity, write_paired_ms2_mgf
+
+    df = pd.DataFrame(
+        [
+            {
+                "feature_id": "F00001",
+                "precursor_mz": 205.0972,
+                "apex_rt_sec": 240.0,
+                "ms2_rt_sec": 240.5,
+                "fragment_mzs": [118.0651, 146.0600, 159.0917, 188.0706],
+                "fragment_intensities": [1200.0, 4500.0, 2200.0, 9500.0],
+            }
+        ]
+    )
+    mgf_p = tmp_path / "test.mgf"
+    written = write_paired_ms2_mgf(df, mgf_p, polarity="positive")
+    assert written == ["F00001"]
+    txt = mgf_p.read_text(encoding="utf-8")
+    assert "BEGIN IONS" in txt
+    assert "PEPMASS=205.097200" in txt
+    assert "CHARGE=1+" in txt
+
+    mz_a = np.array([118.0651, 146.0600, 159.0917, 188.0706], dtype=np.float64)
+    int_a = np.array([1200.0, 4500.0, 2200.0, 9500.0], dtype=np.float32)
+    # Near-identical spectrum from a different instrument (slight m/z + intensity jitter)
+    mz_b = mz_a + np.array([0.0012, -0.0008, 0.0015, -0.0005])
+    int_b = int_a * np.array([0.9, 1.1, 0.85, 1.05], dtype=np.float32)
+    score_same, n_same = modified_cosine_similarity(mz_a, int_a, 205.0972, mz_b, int_b, 205.0978)
+    assert score_same > 0.98
+    assert n_same == 4
+
+    # Unrelated spectrum
+    mz_c = np.array([85.0290, 102.0550, 132.1020, 175.1190], dtype=np.float64)
+    int_c = np.array([3000.0, 5000.0, 1500.0, 8000.0], dtype=np.float32)
+    score_diff, n_diff = modified_cosine_similarity(mz_a, int_a, 205.0972, mz_c, int_c, 205.0975)
+    assert score_diff < 0.10
+    assert n_diff == 0
+
+
+def test_cross_study_alignment_pairs_end_to_end(tmp_path: Path) -> None:
+    from chromafm.corpus.ms2_embed import run_corpus_ms2_pipeline
+
+    corpus_dir = tmp_path / "corpus"
+    u_a = corpus_dir / "STUDY_A__rp_pos"
+    u_b = corpus_dir / "STUDY_B__hilic_pos"
+    u_neg = corpus_dir / "STUDY_B__hilic_neg"
+    for d in (u_a, u_b, u_neg):
+        d.mkdir(parents=True)
+
+    # Two shared molecules across STUDY_A (RP) and STUDY_B (HILIC), plus decoys & opposite polarity.
+    trp_mz = [118.0651, 146.0600, 159.0917, 188.0706]
+    trp_int = [1500.0, 4800.0, 2500.0, 9900.0]
+    phe_mz = [91.0542, 103.0542, 120.0808, 149.0233]
+    phe_int = [1800.0, 2200.0, 9500.0, 1200.0]
+    decoy_mz = [72.0810, 98.0600, 142.0860, 181.0950]
+    decoy_int = [3000.0, 5500.0, 4200.0, 7100.0]
+
+    pd.DataFrame(
+        [
+            {"feature_id": "FA1", "precursor_mz": 205.0972, "apex_rt_sec": 210.0, "ms2_rt_sec": 210.2, "fragment_mzs": trp_mz, "fragment_intensities": trp_int},
+            {"feature_id": "FA2", "precursor_mz": 166.0863, "apex_rt_sec": 150.0, "ms2_rt_sec": 150.1, "fragment_mzs": phe_mz, "fragment_intensities": phe_int},
+            {"feature_id": "FA3", "precursor_mz": 205.0975, "apex_rt_sec": 310.0, "ms2_rt_sec": 310.0, "fragment_mzs": decoy_mz, "fragment_intensities": decoy_int},
+        ]
+    ).to_parquet(u_a / "paired_ms2.parquet", index=False)
+
+    pd.DataFrame(
+        [
+            {"feature_id": "FB1", "precursor_mz": 205.0979, "apex_rt_sec": 440.0, "ms2_rt_sec": 440.3, "fragment_mzs": [m + 0.0006 for m in trp_mz], "fragment_intensities": [x * 0.92 for x in trp_int]},
+            {"feature_id": "FB2", "precursor_mz": 166.0868, "apex_rt_sec": 390.0, "ms2_rt_sec": 390.2, "fragment_mzs": [m - 0.0004 for m in phe_mz], "fragment_intensities": [x * 1.08 for x in phe_int]},
+        ]
+    ).to_parquet(u_b / "paired_ms2.parquet", index=False)
+
+    # Opposite polarity with identical m/z must NOT be paired with STUDY_A__rp_pos!
+    pd.DataFrame(
+        [
+            {"feature_id": "FN1", "precursor_mz": 205.0972, "apex_rt_sec": 440.0, "ms2_rt_sec": 440.0, "fragment_mzs": trp_mz, "fragment_intensities": trp_int},
+        ]
+    ).to_parquet(u_neg / "paired_ms2.parquet", index=False)
+
+    res = run_corpus_ms2_pipeline(
+        str(corpus_dir),
+        backend="highres_proj",
+        precursor_tol_ppm=10.0,
+        min_embed_cosine=0.85,
+        min_mod_cosine=0.70,
+        work_dir=tmp_path / "work_ms2",
+    )
+    assert res["n_embedded_spectra"] == 6
+    assert res["n_alignment_pairs"] == 2
+    assert (u_a / "ms2_embeddings.parquet").exists()
+    assert (u_b / "ms2_embeddings.parquet").exists()
+
+    pairs = pd.read_parquet(corpus_dir / "cross_study_alignment_pairs.parquet")
+    assert len(pairs) == 2
+    assert (pairs["study_a"] != pairs["study_b"]).all()
+    assert set(zip(pairs["feature_a"], pairs["feature_b"], strict=True)) | set(
+        zip(pairs["feature_b"], pairs["feature_a"], strict=True)
+    ) >= {("FA1", "FB1"), ("FA2", "FB2")}
+    assert (pairs["mod_cosine"] >= 0.95).all()
+
+
+def test_worker_zip_archive_study_extraction(tmp_path: Path) -> None:
+    import zipfile
+
+    cohort = generate_synthetic_cohort(
+        n_bio=2,
+        n_qc=2,
+        dilution_factors=(),
+        n_blank=0,
+        n_background_peaks=3,
+        seed=77,
+    )
+    src_dir = tmp_path / "zip_src"
+    zip_path = tmp_path / "ST000999_Rawfiles.zip"
+    runs_meta: list[RunMetadata] = []
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        for idx, r in enumerate(cohort.runs):
+            mzml_p = write_mzml(r, src_dir / f"{r.run_id}.mzML", compress=True)
+            zf.write(mzml_p, arcname=f"mzML/{mzml_p.name}")
+            runs_meta.append(
+                RunMetadata(
+                    run_id=r.run_id,
+                    study_id="ST000999",
+                    assay_id="AN000001",
+                    repository="metabolomics_workbench",
+                    filename=mzml_p.name,
+                    download_url=zip_path.resolve().as_uri(),
+                    role=r.role,
+                    injection_order=idx,
+                    modality=ModalityTag(chromatography="rp_c18", polarity="positive"),
+                )
+            )
+
+    res = process_study_assay(
+        runs_meta,
+        work_dir=tmp_path / "zip_work",
+        local_corpus_dir=tmp_path / "zip_corpus",
+        workers=2,
+    )
+    assert res["status"] == "ok"
+    assert res["n_runs"] == 4
+    assert (tmp_path / "zip_corpus" / "ST000999__AN000001" / "features.parquet").exists()

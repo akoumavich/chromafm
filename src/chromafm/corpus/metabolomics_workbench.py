@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import json
 import re
-import time
-import urllib.request
 from pathlib import Path
 
+from chromafm.corpus.metabolights import _http_get_text, _http_head_size_mb
 from chromafm.corpus.schema import (
     InjectionRole,
     ModalityTag,
@@ -19,20 +18,9 @@ from chromafm.corpus.schema import (
 from chromafm.extractor.io import infer_injection_role, infer_mass_analyzer
 
 MW_REST_BASE = "https://www.metabolomicsworkbench.org/rest/study"
-_USER_AGENT = "ChromaFM/0.1 (+https://github.com/akoumavich/chromafm)"
+MW_RAW_ZIP_BASE = "https://www.metabolomicsworkbench.org/studydownload"
 _SKIP_MODALITY_RE = re.compile(r"(?:gc-?ms|nmr|triple\s*quad|qqq|mrm|maldi)", re.IGNORECASE)
-
-
-def _http_get_text(url: str, *, retries: int = 3, timeout: int = 30) -> str | None:
-    for attempt in range(retries):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read().decode("utf-8", errors="ignore")
-        except Exception:
-            if attempt + 1 < retries:
-                time.sleep(1.5 * (2**attempt))
-    return None
+_LCMS_HINT_RE = re.compile(r"(?:lc-?ms|uhplc|uplc|hplc|orbitrap|q-?tof|tof|hilic|reverse|c18|fticr|timstof)", re.IGNORECASE)
 
 
 def _parse_factor_string(raw: str) -> dict[str, str]:
@@ -99,12 +87,15 @@ def parse_mwtab_text(study_id: str, mwtab_text: str, assay_id: str = "AN000001")
 
         role, dil = infer_injection_role(f"{samp_id}_{raw_fname}")
         if role == InjectionRole.BIOLOGICAL:
-            fac_text = " ".join(merged_factors.values())
-            h_role, h_dil = infer_injection_role(fac_text)
-            if h_role != InjectionRole.BIOLOGICAL:
-                role = h_role
-                if dil is None:
-                    dil = h_dil
+            role_hints = [
+                v for k, v in merged_factors.items() if any(w in k.lower() for w in ("sample_type", "sample type", "role", "qc"))
+            ]
+            if role_hints:
+                h_role, h_dil = infer_injection_role(" ".join(role_hints))
+                if h_role != InjectionRole.BIOLOGICAL:
+                    role = h_role
+                    if dil is None:
+                        dil = h_dil
 
         sex = None
         age = None
@@ -157,9 +148,55 @@ def parse_mwtab_text(study_id: str, mwtab_text: str, assay_id: str = "AN000001")
     )
 
 
-def harvest_mw_study(study_id: str) -> StudyCatalog:
+def _st_num_key(study_id: str) -> int:
+    m = re.search(r"(\d+)$", study_id)
+    return int(m.group(1)) if m else 0
+
+
+def list_public_mw_studies(
+    limit: int | None = None,
+    *,
+    order: str = "stratified",
+) -> list[str]:
+    """Query Metabolomics Workbench REST summary index and return LC-HRMS study IDs."""
+    body = _http_get_text(f"{MW_REST_BASE}/study_id/all/summary", retries=3, timeout=45)
+    if not body:
+        return []
+    try:
+        payload = json.loads(body)
+    except Exception:
+        return []
+
+    records = list(payload.values()) if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+    lcms_ids: list[str] = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        sid = str(rec.get("study_id") or "").strip()
+        if not sid.startswith("ST"):
+            continue
+        summary_txt = " ".join(
+            str(rec.get(k) or "") for k in ("analysis_summary", "study_type", "study_title")
+        )
+        # Keep studies with LC-MS / HRMS hints (and skip pure NMR / GC-MS / triple-quad studies).
+        if _SKIP_MODALITY_RE.search(summary_txt) and not _LCMS_HINT_RE.search(summary_txt):
+            continue
+        if _LCMS_HINT_RE.search(summary_txt) or "ms" in summary_txt.lower():
+            lcms_ids.append(sid)
+
+    ids = sorted(set(lcms_ids), key=_st_num_key)
+    if limit is None or limit >= len(ids):
+        return list(reversed(ids)) if order == "newest" else ids
+    if order == "oldest":
+        return ids[:limit]
+    if order == "newest":
+        return list(reversed(ids))[:limit]
+    step = len(ids) / float(limit)
+    return [ids[int(i * step)] for i in range(limit)]
+
+
+def harvest_mw_study(study_id: str, *, probe_raw_zip: bool = True) -> StudyCatalog:
     """Fetch all LC-HRMS analyses for one Metabolomics Workbench study via REST API."""
-    # First discover all analysis IDs (ANxxxxxx) under this ST study.
     an_txt = _http_get_text(f"{MW_REST_BASE}/study_id/{study_id}/analysis")
     analysis_ids: list[str] = []
     if an_txt:
@@ -175,22 +212,34 @@ def harvest_mw_study(study_id: str) -> StudyCatalog:
         except Exception:
             pass
 
+    all_runs: list[RunMetadata] = []
+    title: str | None = None
     if not analysis_ids:
         mw_txt = _http_get_text(f"{MW_REST_BASE}/study_id/{study_id}/mwtab/txt")
         if not mw_txt:
             return StudyCatalog(study_id=study_id, repository="metabolomics_workbench", runs=[])
-        return parse_mwtab_text(study_id, mw_txt)
-
-    all_runs: list[RunMetadata] = []
-    title: str | None = None
-    for an_id in sorted(set(analysis_ids)):
-        mw_txt = _http_get_text(f"{MW_REST_BASE}/analysis_id/{an_id}/mwtab/txt")
-        if not mw_txt:
-            continue
-        cat = parse_mwtab_text(study_id, mw_txt, assay_id=an_id)
-        if cat.title and not title:
-            title = cat.title
+        cat = parse_mwtab_text(study_id, mw_txt)
+        title = cat.title
         all_runs.extend(cat.runs)
+    else:
+        for an_id in sorted(set(analysis_ids)):
+            mw_txt = _http_get_text(f"{MW_REST_BASE}/analysis_id/{an_id}/mwtab/txt")
+            if not mw_txt:
+                continue
+            cat = parse_mwtab_text(study_id, mw_txt, assay_id=an_id)
+            if cat.title and not title:
+                title = cat.title
+            all_runs.extend(cat.runs)
+
+    # Probe downloadable raw-files ZIP on NMDR so workers know which MW studies have direct raw archives.
+    if probe_raw_zip and all_runs:
+        zip_url = f"{MW_RAW_ZIP_BASE}/{study_id}_Rawfiles.zip"
+        zip_mb = _http_head_size_mb(zip_url)
+        if zip_mb is not None and zip_mb > 0:
+            per_run_mb = round(zip_mb / max(1, len(all_runs)), 2)
+            for r in all_runs:
+                r.download_url = zip_url
+                r.file_size_mb = per_run_mb
 
     return StudyCatalog(
         study_id=study_id,

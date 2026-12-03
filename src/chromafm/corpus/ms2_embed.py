@@ -1,0 +1,579 @@
+"""Frozen MS2 embedding bridge (DreaMS + high-res spectral projection) and cross-study alignment pairs.
+
+Used ONLY during Phase 2 pretraining & evaluation:
+1. Embeds paired DDA MS2 spectra (`paired_ms2.parquet`) per study-assay into `ms2_embeddings.parquet`
+   for MS1 -> MS2 chemical distillation (inference stays 100% MS1-only).
+2. Discovers ground-truth cross-study feature alignment pairs (`cross_study_alignment_pairs.parquet`)
+   across distinct studies via O(N log N) precursor m/z windowing + MS2 embedding cosine + exact
+   Modified Cosine verification.
+"""
+
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from chromafm.corpus.worker import _parse_s3_uri, s3_download_file, s3_object_exists, s3_upload_file
+
+
+def write_paired_ms2_mgf(
+    df: pd.DataFrame,
+    mgf_path: Path,
+    *,
+    polarity: str = "positive",
+    max_peaks: int = 100,
+    min_peaks: int = 2,
+) -> list[str]:
+    """Export paired_ms2 DataFrame rows to a standard .mgf file for DreaMS / GNPS interoperability.
+
+    Returns the ordered list of feature_ids written to the MGF file.
+    """
+    charge = "1-" if polarity.lower().startswith("neg") else "1+"
+    written_ids: list[str] = []
+    mgf_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(mgf_path, "w", encoding="utf-8") as fh:
+        for idx, row in enumerate(df.itertuples(index=False)):
+            fid = str(getattr(row, "feature_id", f"F{idx}"))
+            prec_mz = float(getattr(row, "precursor_mz", 0.0) or 0.0)
+            rt_sec = float(getattr(row, "ms2_rt_sec", getattr(row, "apex_rt_sec", 0.0)) or 0.0)
+            mzs_raw = getattr(row, "fragment_mzs", None)
+            ints_raw = getattr(row, "fragment_intensities", None)
+            if prec_mz <= 0.0 or mzs_raw is None or ints_raw is None:
+                continue
+
+            mzs = np.asarray(mzs_raw, dtype=np.float64)
+            ints = np.asarray(ints_raw, dtype=np.float64)
+            valid = np.isfinite(mzs) & np.isfinite(ints) & (mzs > 0.0) & (ints > 0.0)
+            mzs, ints = mzs[valid], ints[valid]
+            if mzs.size < min_peaks:
+                continue
+
+            if mzs.size > max_peaks:
+                top_idx = np.argpartition(ints, -max_peaks)[-max_peaks:]
+                mzs = mzs[top_idx]
+                ints = ints[top_idx]
+            order = np.argsort(mzs)
+            mzs = mzs[order]
+            ints = ints[order]
+            max_i = float(np.max(ints))
+            if max_i <= 0.0:
+                continue
+            ints = (ints / max_i) * 100.0
+
+            fh.write("BEGIN IONS\n")
+            fh.write(f"TITLE={fid}\n")
+            fh.write(f"FEATURE_ID={fid}\n")
+            fh.write(f"SCANS={idx + 1}\n")
+            fh.write(f"PEPMASS={prec_mz:.6f}\n")
+            fh.write(f"RTINSECONDS={rt_sec:.3f}\n")
+            fh.write(f"CHARGE={charge}\n")
+            for mz_v, int_v in zip(mzs, ints, strict=True):
+                fh.write(f"{mz_v:.6f} {int_v:.4f}\n")
+            fh.write("END IONS\n\n")
+            written_ids.append(fid)
+
+    return written_ids
+
+
+def dreams_available() -> bool:
+    """Return True if the official Pluskal Lab `dreams` package is importable."""
+    try:
+        import dreams.api  # noqa: F401  # type: ignore[import-not-found]
+
+        return True
+    except Exception:
+        return False
+
+
+def embed_mgf_with_dreams(mgf_path: Path, *, batch_size: int = 256) -> np.ndarray:
+    """Compute frozen L2-normalized DreaMS embeddings (N, 1024) from an MGF file."""
+    import dreams.api as dapi  # type: ignore[import-not-found]
+
+    fn = getattr(dapi, "dreams_embeddings", None) or getattr(dapi, "compute_dreams_embeddings", None)
+    if fn is None:
+        raise RuntimeError("Installed `dreams.api` exposes neither `dreams_embeddings` nor `compute_dreams_embeddings`.")
+
+    try:
+        embs = fn(str(mgf_path), batch_size=batch_size)
+    except TypeError:
+        embs = fn(str(mgf_path))
+
+    arr = np.asarray(embs, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    return arr / np.maximum(norms, 1e-12)
+
+
+def embed_spectra_highres_projection(
+    df: pd.DataFrame,
+    *,
+    dim: int = 256,
+    seed: int = 42,
+    min_peaks: int = 2,
+) -> tuple[list[str], np.ndarray]:
+    """Zero-dependency high-res fragment + neutral-loss continuous Fourier/hash spectral embedder.
+
+    Uses multi-scale continuous sinusoidal projections of both fragment m/z and neutral losses
+    (precursor_mz - fragment_mz), weighted by sqrt(rel_intensity). Serves as a deterministic
+    CPU fallback and secondary physical check alongside frozen DreaMS embeddings.
+    """
+    rng = np.random.default_rng(seed)
+    half = dim // 2
+    # Multi-scale frequencies spanning 0.01 Da mass defects up to 200 Da structural blocks.
+    frag_freqs = np.exp(rng.uniform(np.log(0.005), np.log(25.0), size=half // 2)).astype(np.float64)
+    loss_freqs = np.exp(rng.uniform(np.log(0.005), np.log(25.0), size=half // 2)).astype(np.float64)
+    frag_phase = rng.uniform(0.0, 2.0 * np.pi, size=half // 2).astype(np.float64)
+    loss_phase = rng.uniform(0.0, 2.0 * np.pi, size=half // 2).astype(np.float64)
+
+    fids: list[str] = []
+    vecs: list[np.ndarray] = []
+
+    for idx, row in enumerate(df.itertuples(index=False)):
+        fid = str(getattr(row, "feature_id", f"F{idx}"))
+        prec_mz = float(getattr(row, "precursor_mz", 0.0) or 0.0)
+        mzs_raw = getattr(row, "fragment_mzs", None)
+        ints_raw = getattr(row, "fragment_intensities", None)
+        if prec_mz <= 0.0 or mzs_raw is None or ints_raw is None:
+            continue
+        mzs = np.asarray(mzs_raw, dtype=np.float64)
+        ints = np.asarray(ints_raw, dtype=np.float64)
+        valid = np.isfinite(mzs) & np.isfinite(ints) & (mzs > 0.0) & (ints > 0.0)
+        mzs, ints = mzs[valid], ints[valid]
+        if mzs.size < min_peaks:
+            continue
+        if mzs.size > 100:
+            top_idx = np.argpartition(ints, -100)[-100:]
+            mzs, ints = mzs[top_idx], ints[top_idx]
+
+        w = np.sqrt(ints / max(float(np.max(ints)), 1e-12))
+        w = w / max(float(np.sum(w)), 1e-12)
+
+        # Fragment m/z continuous Fourier features
+        ang_f = np.outer(mzs, frag_freqs) + frag_phase[None, :]
+        vf = np.concatenate([w @ np.cos(ang_f), w @ np.sin(ang_f)])
+
+        # Neutral-loss (precursor - fragment) continuous Fourier features
+        losses = np.clip(prec_mz - mzs, 0.0, 1500.0)
+        ang_l = np.outer(losses, loss_freqs) + loss_phase[None, :]
+        vl = np.concatenate([w @ np.cos(ang_l), w @ np.sin(ang_l)])
+
+        vec = np.concatenate([vf, vl]).astype(np.float32)
+        norm = float(np.linalg.norm(vec))
+        if norm > 0.0:
+            vec /= norm
+        fids.append(fid)
+        vecs.append(vec)
+
+    if not vecs:
+        return [], np.zeros((0, dim), dtype=np.float32)
+    return fids, np.stack(vecs, axis=0)
+
+
+def modified_cosine_similarity(
+    mz_a: np.ndarray,
+    int_a: np.ndarray,
+    prec_a: float,
+    mz_b: np.ndarray,
+    int_b: np.ndarray,
+    prec_b: float,
+    *,
+    tol_da: float = 0.015,
+) -> tuple[float, int]:
+    """Exact greedy 1-to-1 Modified Cosine similarity (direct + precursor-shifted peaks, sqrt-weighted)."""
+    if mz_a.size == 0 or mz_b.size == 0:
+        return 0.0, 0
+
+    wa = np.sqrt(np.maximum(int_a.astype(np.float64), 0.0))
+    wb = np.sqrt(np.maximum(int_b.astype(np.float64), 0.0))
+    na = float(np.linalg.norm(wa))
+    nb = float(np.linalg.norm(wb))
+    if na <= 0.0 or nb <= 0.0:
+        return 0.0, 0
+    wa = wa / na
+    wb = wb / nb
+
+    shift = float(prec_b - prec_a)
+    candidates: list[tuple[float, int, int]] = []
+    # Direct peak matches and precursor-mass-shifted matches
+    shifts = (0.0,) if abs(shift) <= tol_da * 0.5 else (0.0, shift)
+    order_b = np.argsort(mz_b)
+    sb = mz_b[order_b]
+
+    for s in shifts:
+        shifted_a = mz_a + s
+        lo = np.searchsorted(sb, shifted_a - tol_da, side="left")
+        hi = np.searchsorted(sb, shifted_a + tol_da, side="right")
+        for i in range(mz_a.size):
+            if hi[i] <= lo[i]:
+                continue
+            for pos in range(int(lo[i]), int(hi[i])):
+                j = int(order_b[pos])
+                candidates.append((float(wa[i] * wb[j]), i, j))
+
+    if not candidates:
+        return 0.0, 0
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    used_a: set[int] = set()
+    used_b: set[int] = set()
+    score = 0.0
+    matched = 0
+    for prod, i, j in candidates:
+        if i in used_a or j in used_b:
+            continue
+        used_a.add(i)
+        used_b.add(j)
+        score += prod
+        matched += 1
+    return float(min(score, 1.0)), matched
+
+
+def embed_paired_ms2_df(
+    df: pd.DataFrame,
+    *,
+    study_id: str,
+    unit_id: str,
+    polarity: str = "positive",
+    backend: str = "auto",
+    batch_size: int = 256,
+    fallback_dim: int = 256,
+) -> tuple[pd.DataFrame, str]:
+    """Embed all valid spectra in one study-assay's paired_ms2 DataFrame.
+
+    Args:
+        backend: "auto" (DreaMS if installed else highres_proj), "dreams", or "highres_proj".
+    """
+    if df.empty:
+        empty = pd.DataFrame(
+            columns=["unit_id", "study_id", "feature_id", "polarity", "precursor_mz", "apex_rt_sec", "embed_model", "embedding"]
+        )
+        return empty, backend
+
+    use_dreams = (backend == "dreams") or (backend == "auto" and dreams_available())
+    if backend == "dreams" and not dreams_available():
+        raise ImportError(
+            "Requested backend='dreams' but `dreams` is not installed. "
+            "Install Pluskal Lab DreaMS (`pip install git+https://github.com/pluskal-lab/DreaMS.git`) or use --backend highres_proj."
+        )
+
+    if use_dreams:
+        with tempfile.TemporaryDirectory(prefix="chromafm_mgf_") as tmp:
+            mgf_p = Path(tmp) / f"{unit_id}.mgf"
+            fids = write_paired_ms2_mgf(df, mgf_p, polarity=polarity)
+            if not fids:
+                return pd.DataFrame(), "dreams"
+            embs = embed_mgf_with_dreams(mgf_p, batch_size=batch_size)
+            model_name = "dreams"
+    else:
+        fids, embs = embed_spectra_highres_projection(df, dim=fallback_dim)
+        model_name = f"highres_proj_{fallback_dim}"
+
+    if not fids:
+        return pd.DataFrame(), model_name
+
+    fid_to_row = {str(r.feature_id): r for r in df.itertuples(index=False)}
+    out_rows: list[dict[str, object]] = []
+    for fid, vec in zip(fids, embs, strict=True):
+        r = fid_to_row[fid]
+        out_rows.append(
+            {
+                "unit_id": unit_id,
+                "study_id": study_id,
+                "feature_id": fid,
+                "polarity": polarity,
+                "precursor_mz": float(r.precursor_mz),
+                "apex_rt_sec": float(getattr(r, "apex_rt_sec", getattr(r, "ms2_rt_sec", 0.0))),
+                "embed_model": model_name,
+                # Store float16 list for compact S3 Parquet storage (~2 KB/spectrum for 1024-d DreaMS).
+                "embedding": vec.astype(np.float16).tolist(),
+            }
+        )
+    return pd.DataFrame(out_rows), model_name
+
+
+def build_cross_study_alignment_pairs(
+    embeddings_df: pd.DataFrame,
+    spectra_lookup: dict[tuple[str, str], tuple[np.ndarray, np.ndarray, float]] | None = None,
+    *,
+    precursor_tol_ppm: float = 10.0,
+    min_precursor_tol_da: float = 0.005,
+    min_embed_cosine: float = 0.85,
+    min_mod_cosine: float = 0.60,
+    min_matched_peaks: int = 3,
+    max_pairs_per_feature: int = 10,
+) -> pd.DataFrame:
+    """Discover ground-truth cross-study chemical alignment pairs via O(N log N) precursor windowing.
+
+    Never pairs features from the same study (`study_a != study_b`) and never pairs opposite polarities.
+    When `spectra_lookup` is provided, verifies every candidate pair with exact Modified Cosine.
+    """
+    cols = [
+        "study_a",
+        "unit_a",
+        "feature_a",
+        "mz_a",
+        "rt_sec_a",
+        "study_b",
+        "unit_b",
+        "feature_b",
+        "mz_b",
+        "rt_sec_b",
+        "delta_ppm",
+        "embed_cosine",
+        "mod_cosine",
+        "n_matched_peaks",
+        "embed_model",
+    ]
+    if embeddings_df.empty or len(embeddings_df) < 2:
+        return pd.DataFrame(columns=cols)
+
+    df = embeddings_df.sort_values("precursor_mz", kind="mergesort").reset_index(drop=True)
+    mzs = df["precursor_mz"].to_numpy(dtype=np.float64)
+    rts = df["apex_rt_sec"].to_numpy(dtype=np.float64)
+    studies = df["study_id"].astype(str).to_numpy()
+    units = df["unit_id"].astype(str).to_numpy()
+    fids = df["feature_id"].astype(str).to_numpy()
+    pols = df["polarity"].astype(str).to_numpy()
+    models = df["embed_model"].astype(str).to_numpy()
+
+    emb_mat = np.stack([np.asarray(v, dtype=np.float32) for v in df["embedding"]], axis=0)
+    emb_norms = np.linalg.norm(emb_mat, axis=1, keepdims=True)
+    emb_mat = emb_mat / np.maximum(emb_norms, 1e-12)
+
+    n = len(df)
+    tol_da = np.maximum(mzs * (precursor_tol_ppm * 1e-6), min_precursor_tol_da)
+    right_idx = np.searchsorted(mzs, mzs + tol_da, side="right")
+
+    raw_pairs: list[dict[str, object]] = []
+    for i in range(n):
+        hi = int(right_idx[i])
+        if hi <= i + 1:
+            continue
+        # Candidate indices j in (i+1 .. hi-1) within precursor mass window
+        js = np.arange(i + 1, hi, dtype=np.int64)
+        # Filter strictly to distinct studies and compatible polarity
+        mask = studies[js] != studies[i]
+        if pols[i] in ("positive", "negative"):
+            mask &= (pols[js] == pols[i]) | (pols[js] == "unknown")
+        js = js[mask]
+        if js.size == 0:
+            continue
+
+        cos_vals = emb_mat[js] @ emb_mat[i]
+        hit_mask = cos_vals >= min_embed_cosine
+        if not np.any(hit_mask):
+            continue
+
+        hit_js = js[hit_mask]
+        hit_cos = cos_vals[hit_mask]
+        order = np.argsort(hit_cos)[::-1][:max_pairs_per_feature]
+
+        spec_a = spectra_lookup.get((units[i], fids[i])) if spectra_lookup is not None else None
+        for idx_k in order:
+            j = int(hit_js[idx_k])
+            e_cos = float(hit_cos[idx_k])
+            mod_cos: float | None = None
+            n_match: int | None = None
+            if spectra_lookup is not None and spec_a is not None:
+                spec_b = spectra_lookup.get((units[j], fids[j]))
+                if spec_b is not None:
+                    mod_cos, n_match = modified_cosine_similarity(
+                        spec_a[0], spec_a[1], spec_a[2], spec_b[0], spec_b[1], spec_b[2]
+                    )
+                    if mod_cos < min_mod_cosine or n_match < min_matched_peaks:
+                        continue
+
+            delta_ppm = abs(mzs[j] - mzs[i]) / max(mzs[i], 1.0) * 1e6
+            raw_pairs.append(
+                {
+                    "study_a": studies[i],
+                    "unit_a": units[i],
+                    "feature_a": fids[i],
+                    "mz_a": round(float(mzs[i]), 6),
+                    "rt_sec_a": round(float(rts[i]), 3),
+                    "study_b": studies[j],
+                    "unit_b": units[j],
+                    "feature_b": fids[j],
+                    "mz_b": round(float(mzs[j]), 6),
+                    "rt_sec_b": round(float(rts[j]), 3),
+                    "delta_ppm": round(float(delta_ppm), 3),
+                    "embed_cosine": round(e_cos, 4),
+                    "mod_cosine": round(mod_cos, 4) if mod_cos is not None else None,
+                    "n_matched_peaks": n_match,
+                    "embed_model": models[i],
+                }
+            )
+
+    if not raw_pairs:
+        return pd.DataFrame(columns=cols)
+    out = pd.DataFrame(raw_pairs)
+    return out.sort_values(["embed_cosine", "delta_ppm"], ascending=[False, True]).reset_index(drop=True)
+
+
+def _discover_paired_ms2_units(corpus_location: str) -> list[tuple[str, str]]:
+    """Return list of (unit_id, paired_ms2_uri_or_path) under an s3:// or local corpus."""
+    units: list[tuple[str, str]] = []
+    if corpus_location.startswith("s3://"):
+        import boto3  # type: ignore[import-not-found]
+
+        bucket, base_key = _parse_s3_uri(corpus_location)
+        prefix = f"{base_key}/" if base_key else ""
+        client = boto3.client("s3")
+        paginator = client.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+            for obj in page.get("Contents", []):
+                key = str(obj["Key"])
+                if key.endswith("/paired_ms2.parquet") and "/_logs/" not in key:
+                    unit_id = key.rsplit("/", 2)[-2]
+                    units.append((unit_id, f"s3://{bucket}/{key}"))
+        return sorted(units)
+
+    root = Path(corpus_location)
+    if not root.exists():
+        return []
+    for p in sorted(root.glob("*/paired_ms2.parquet")):
+        units.append((p.parent.name, str(p)))
+    return units
+
+
+def _infer_unit_polarity(unit_id: str, runs_meta_path: Path | None) -> str:
+    if runs_meta_path is not None and runs_meta_path.exists():
+        try:
+            mdf = pd.read_parquet(runs_meta_path, columns=["polarity"])
+            pols = [str(p) for p in mdf["polarity"].dropna().unique() if str(p) in ("positive", "negative")]
+            if len(pols) == 1:
+                return pols[0]
+        except Exception:
+            pass
+    low = unit_id.lower()
+    if "neg" in low and "pos" not in low:
+        return "negative"
+    if "pos" in low and "neg" not in low:
+        return "positive"
+    return "unknown"
+
+
+def run_corpus_ms2_pipeline(
+    corpus_location: str,
+    *,
+    backend: str = "auto",
+    batch_size: int = 256,
+    skip_existing: bool = True,
+    precursor_tol_ppm: float = 10.0,
+    min_embed_cosine: float = 0.85,
+    min_mod_cosine: float = 0.60,
+    verify_mod_cosine: bool = True,
+    work_dir: Path | str = "/tmp/chromafm_ms2_embed",
+) -> dict[str, object]:
+    """End-to-end S3/local MS2 embedding + cross-study alignment pair generator."""
+    is_s3 = corpus_location.startswith("s3://")
+    base = corpus_location.rstrip("/")
+    wroot = Path(work_dir)
+    wroot.mkdir(parents=True, exist_ok=True)
+
+    units = _discover_paired_ms2_units(corpus_location)
+    if not units:
+        return {"n_units": 0, "n_embedded_spectra": 0, "n_alignment_pairs": 0, "backend": backend}
+
+    all_embs: list[pd.DataFrame] = []
+    spectra_lookup: dict[tuple[str, str], tuple[np.ndarray, np.ndarray, float]] = {}
+    used_model = backend
+
+    for idx, (unit_id, ms2_loc) in enumerate(units, start=1):
+        study_id = unit_id.split("__", 1)[0]
+        unit_work = wroot / unit_id
+        unit_work.mkdir(parents=True, exist_ok=True)
+
+        local_ms2 = unit_work / "paired_ms2.parquet"
+        local_meta = unit_work / "runs_metadata.parquet"
+        if is_s3:
+            s3_download_file(ms2_loc, local_ms2)
+            meta_uri = f"{base}/{unit_id}/runs_metadata.parquet"
+            if s3_object_exists(meta_uri):
+                s3_download_file(meta_uri, local_meta)
+        else:
+            local_ms2 = Path(ms2_loc)
+            local_meta = local_ms2.parent / "runs_metadata.parquet"
+
+        ms2_df = pd.read_parquet(local_ms2)
+        if ms2_df.empty:
+            continue
+
+        if verify_mod_cosine:
+            for row in ms2_df.itertuples(index=False):
+                mzs_r = getattr(row, "fragment_mzs", None)
+                ints_r = getattr(row, "fragment_intensities", None)
+                if mzs_r is not None and ints_r is not None:
+                    spectra_lookup[(unit_id, str(row.feature_id))] = (
+                        np.asarray(mzs_r, dtype=np.float64),
+                        np.asarray(ints_r, dtype=np.float32),
+                        float(row.precursor_mz),
+                    )
+
+        emb_s3_uri = f"{base}/{unit_id}/ms2_embeddings.parquet"
+        emb_local = (unit_work / "ms2_embeddings.parquet") if is_s3 else (local_ms2.parent / "ms2_embeddings.parquet")
+
+        if skip_existing and is_s3 and s3_object_exists(emb_s3_uri):
+            s3_download_file(emb_s3_uri, emb_local)
+            edf = pd.read_parquet(emb_local)
+            if not edf.empty:
+                used_model = str(edf["embed_model"].iloc[0])
+                all_embs.append(edf)
+            continue
+        if skip_existing and not is_s3 and emb_local.exists():
+            edf = pd.read_parquet(emb_local)
+            if not edf.empty:
+                used_model = str(edf["embed_model"].iloc[0])
+                all_embs.append(edf)
+            continue
+
+        pol = _infer_unit_polarity(unit_id, local_meta)
+        edf, used_model = embed_paired_ms2_df(
+            ms2_df,
+            study_id=study_id,
+            unit_id=unit_id,
+            polarity=pol,
+            backend=backend,
+            batch_size=batch_size,
+        )
+        if edf.empty:
+            continue
+
+        edf.to_parquet(emb_local, index=False)
+        if is_s3:
+            s3_upload_file(emb_local, emb_s3_uri)
+        all_embs.append(edf)
+        print(f"[{idx}/{len(units)}] {unit_id}: embedded {len(edf)} MS2 spectra ({used_model})", flush=True)
+
+    if not all_embs:
+        return {"n_units": len(units), "n_embedded_spectra": 0, "n_alignment_pairs": 0, "backend": used_model}
+
+    combined = pd.concat(all_embs, ignore_index=True)
+    pairs_df = build_cross_study_alignment_pairs(
+        combined,
+        spectra_lookup if verify_mod_cosine else None,
+        precursor_tol_ppm=precursor_tol_ppm,
+        min_embed_cosine=min_embed_cosine,
+        min_mod_cosine=min_mod_cosine,
+    )
+
+    pairs_local = (wroot / "cross_study_alignment_pairs.parquet") if is_s3 else (Path(corpus_location) / "cross_study_alignment_pairs.parquet")
+    pairs_df.to_parquet(pairs_local, index=False)
+    pairs_out = f"{base}/cross_study_alignment_pairs.parquet" if is_s3 else str(pairs_local)
+    if is_s3:
+        s3_upload_file(pairs_local, pairs_out)
+
+    return {
+        "n_units": len(units),
+        "n_units_with_ms2": len(all_embs),
+        "n_embedded_spectra": len(combined),
+        "n_alignment_pairs": len(pairs_df),
+        "n_distinct_studies": int(combined["study_id"].nunique()),
+        "backend": used_model,
+        "alignment_pairs_path": pairs_out,
+    }

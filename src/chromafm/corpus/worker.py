@@ -9,6 +9,7 @@ import subprocess
 import time
 import urllib.parse
 import urllib.request
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -333,29 +334,65 @@ def process_study_assay(
 
     t0 = time.perf_counter()
     try:
-        # Probe first file to check profile-mode policy & size before downloading whole cohort.
-        print(f"  [dl] probing 1/{len(selected)}: {selected[0].filename} ...", flush=True)
-        first_file = _download_run_file(selected[0], raw_dir, max_file_mb=max_file_mb)
-        if first_file is None:
-            return {"unit_id": unit_id, "status": "skipped_download_or_size_limit"}
-        is_profile = _quick_check_is_profile(first_file)
-        probe_mb = first_file.stat().st_size / (1024 * 1024)
-        print(
-            f"  [dl] probe ok: {first_file.name} ({probe_mb:.1f} MB, {'profile' if is_profile else 'centroided'})",
-            flush=True,
-        )
-        if is_profile and not allow_profile:
-            return {"unit_id": unit_id, "status": "skipped_profile_mode", "probe_mb": round(probe_mb, 1)}
+        first_url = (selected[0].download_url or "").lower()
+        if first_url.endswith(".zip"):
+            # Archive-bundled study (e.g. Metabolomics Workbench *_Rawfiles.zip): download once & unpack .mzMLs.
+            zip_cap_mb = min(max_file_mb * max(1, len(selected)), 3000.0)
+            zip_meta = RunMetadata(
+                run_id=f"{study_id}_raw",
+                study_id=study_id,
+                assay_id=assay_id,
+                repository=repository,
+                filename=f"{study_id}_Rawfiles.zip",
+                download_url=selected[0].download_url,
+            )
+            print(f"  [dl] fetching study archive {zip_meta.filename} (cap={zip_cap_mb:.0f} MB) ...", flush=True)
+            zip_path = _download_run_file(zip_meta, raw_dir, max_file_mb=zip_cap_mb)
+            if zip_path is None:
+                return {"unit_id": unit_id, "status": "skipped_download_or_size_limit"}
+            wanted = {r.filename.lower() for r in selected} | {f"{r.run_id.lower()}.mzml" for r in selected}
+            downloaded: list[Path] = []
+            try:
+                with zipfile.ZipFile(zip_path, "r") as zf:
+                    mzml_members = [m for m in zf.namelist() if m.lower().endswith((".mzml", ".mzml.gz")) and not m.endswith("/")]
+                    matched = [m for m in mzml_members if Path(m).name.lower() in wanted]
+                    chosen_members = (matched if len(matched) >= min_runs else mzml_members)[: len(selected)]
+                    for member in chosen_members:
+                        out_f = raw_dir / Path(member).name
+                        with zf.open(member) as src, open(out_f, "wb") as dst:
+                            shutil.copyfileobj(src, dst)
+                        downloaded.append(out_f)
+            finally:
+                zip_path.unlink(missing_ok=True)
+            if len(downloaded) < min_runs:
+                return {"unit_id": unit_id, "status": "skipped_no_mzml_in_zip", "n_downloaded": len(downloaded)}
+            is_profile = _quick_check_is_profile(downloaded[0])
+            if is_profile and not allow_profile:
+                return {"unit_id": unit_id, "status": "skipped_profile_mode"}
+        else:
+            # Probe first file to check profile-mode policy & size before downloading whole cohort.
+            print(f"  [dl] probing 1/{len(selected)}: {selected[0].filename} ...", flush=True)
+            first_file = _download_run_file(selected[0], raw_dir, max_file_mb=max_file_mb)
+            if first_file is None:
+                return {"unit_id": unit_id, "status": "skipped_download_or_size_limit"}
+            is_profile = _quick_check_is_profile(first_file)
+            probe_mb = first_file.stat().st_size / (1024 * 1024)
+            print(
+                f"  [dl] probe ok: {first_file.name} ({probe_mb:.1f} MB, {'profile' if is_profile else 'centroided'})",
+                flush=True,
+            )
+            if is_profile and not allow_profile:
+                return {"unit_id": unit_id, "status": "skipped_profile_mode", "probe_mb": round(probe_mb, 1)}
 
-        downloaded = [first_file]
-        remaining = selected[1:]
-        if remaining:
-            with ThreadPoolExecutor(max_workers=max(1, download_workers)) as pool:
-                results = list(pool.map(lambda r: _download_run_file(r, raw_dir, max_file_mb), remaining))
-            downloaded.extend(p for p in results if p is not None)
+            downloaded = [first_file]
+            remaining = selected[1:]
+            if remaining:
+                with ThreadPoolExecutor(max_workers=max(1, download_workers)) as pool:
+                    results = list(pool.map(lambda r: _download_run_file(r, raw_dir, max_file_mb), remaining))
+                downloaded.extend(p for p in results if p is not None)
 
-        if len(downloaded) < min_runs:
-            return {"unit_id": unit_id, "status": "failed_incomplete_download", "n_downloaded": len(downloaded)}
+            if len(downloaded) < min_runs:
+                return {"unit_id": unit_id, "status": "failed_incomplete_download", "n_downloaded": len(downloaded)}
 
         dl_sec = round(time.perf_counter() - t0, 2)
         tot_mb = sum(p.stat().st_size for p in downloaded) / (1024 * 1024)
