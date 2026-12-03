@@ -38,7 +38,8 @@ _REF_STD_RE = re.compile(
     re.IGNORECASE,
 )
 _BLANK_RE = re.compile(
-    r"(?:^|[_\-\s.])(?:blank|blanc|blk|wash|solvent|meoh|acn|h2o|water|pbs|extraction[_\-]?blk|process[_\-]?blk|method[_\-]?blk)(?:$|[_\-\s.\d])",
+    r"(?:^|[_\-\s.])(?:blank|blanc|blk|wash|proc[_\-]?blk|extraction[_\-]?blk|process[_\-]?blk|method[_\-]?blk)(?:$|[_\-\s.\d])"
+    r"|^(?:solvent|meoh|acn|h2o|water|pbs)(?:[_\-\s.\-]*(?:pos|neg|rp|hilic|qc)?[_\-\s.\-]*\d*)?$",
     re.IGNORECASE,
 )
 _POOLED_QC_RE = re.compile(

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import time
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -13,6 +15,7 @@ from pathlib import Path
 import pandas as pd
 from lxml import etree
 
+from chromafm.corpus.metabolights import _SSL_CTX, _IPv4HTTPSConnection
 from chromafm.corpus.schema import InjectionRole, RunMetadata, dataframe_to_runs
 
 _USER_AGENT = "ChromaFM/0.1 (+https://github.com/akoumavich/chromafm)"
@@ -135,11 +138,42 @@ def _download_run_file(
 
     max_bytes = int(max_file_mb * 1024 * 1024)
     part = out_f.with_suffix(out_f.suffix + ".part")
+    use_proxy = bool(os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy"))
+    parsed = urllib.parse.urlsplit(url)
+    use_ipv4_https = parsed.scheme == "https" and not use_proxy
+
     for attempt in range(4):
+        conn: _IPv4HTTPSConnection | None = None
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
-            with urllib.request.urlopen(req, timeout=90) as resp:
-                cl = resp.headers.get("Content-Length")
+            if use_ipv4_https:
+                host = parsed.hostname or ""
+                port = parsed.port or 443
+                path = parsed.path or "/"
+                if parsed.query:
+                    path = f"{path}?{parsed.query}"
+                conn = _IPv4HTTPSConnection(host, port, timeout=60, context=_SSL_CTX)
+                conn.request("GET", path, headers={"Host": host, "User-Agent": _USER_AGENT, "Accept": "*/*"})
+                resp = conn.getresponse()
+                if resp.status in (301, 302, 303, 307, 308) and resp.getheader("Location"):
+                    loc = urllib.parse.urljoin(url, resp.getheader("Location") or "")
+                    conn.close()
+                    conn = None
+                    parsed = urllib.parse.urlsplit(loc)
+                    url = loc
+                    use_ipv4_https = parsed.scheme == "https" and not use_proxy
+                    continue
+                if resp.status in (400, 401, 403, 404, 410):
+                    return None
+                if resp.status >= 400:
+                    raise OSError(f"HTTP {resp.status}")
+                cl = resp.getheader("Content-Length")
+                reader = resp
+            else:
+                req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+                reader = urllib.request.urlopen(req, timeout=90)
+                cl = reader.headers.get("Content-Length")
+
+            try:
                 if cl and int(cl) > max_bytes:
                     print(
                         f"  [dl] skip {run_meta.filename}: {int(cl) / (1024 * 1024):.1f} MB > {max_file_mb:.0f} MB cap",
@@ -149,7 +183,7 @@ def _download_run_file(
                 written = 0
                 with open(part, "wb") as dst:
                     while True:
-                        chunk = resp.read(1024 * 1024)
+                        chunk = reader.read(1024 * 1024)
                         if not chunk:
                             break
                         written += len(chunk)
@@ -162,9 +196,18 @@ def _download_run_file(
                             part.unlink(missing_ok=True)
                             return None
                         dst.write(chunk)
+            finally:
+                reader.close()
+                if conn is not None:
+                    conn.close()
             part.replace(out_f)
             return out_f
         except Exception:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
             part.unlink(missing_ok=True)
             if attempt + 1 < 4:
                 time.sleep(2.0 * (2**attempt))

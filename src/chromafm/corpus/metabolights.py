@@ -368,8 +368,9 @@ def parse_isa_sample_table(tsv_text: str) -> dict[str, dict[str, object]]:
             if not val:
                 continue
             factors[key] = val
-            type_hints.append(val)
             key_low = key.lower()
+            if any(k in key_low for k in ("sample type", "role", "qc")):
+                type_hints.append(val)
             if any(k in key_low for k in ("disease", "group", "condition", "treatment", "status", "phenotype", "class")):
                 if not info["phenotype_label"]:
                     info["phenotype_label"] = val
