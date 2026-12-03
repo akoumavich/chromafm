@@ -106,8 +106,9 @@ class MS1Run:
 
 
 def infer_injection_role(filename: str) -> tuple[InjectionRole, float | None]:
-    """Infer injection role and optional dilution factor directly from a run filename."""
-    stem = Path(filename).name
+    """Infer injection role and optional dilution factor directly from a run filename or role hint."""
+    # Only strip directory prefix when input looks like a filesystem path (never split free text like "MeOH/ACN/H2O").
+    stem = Path(filename).name if (" " not in filename.strip()) else filename.strip()
     for suffix in (".gz", ".mzml", ".mzxml", ".raw"):
         if stem.lower().endswith(suffix):
             stem = stem[: -len(suffix)]

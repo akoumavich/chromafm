@@ -34,6 +34,7 @@ from chromafm.extractor.pipeline import extract_directory, extract_study
         ("QC_10_POS.mzML", InjectionRole.POOLED_QC, None),
         ("QC_25_NEG.mzML", InjectionRole.POOLED_QC, None),
         ("Patient01_MeOH_extract_POS.mzML", InjectionRole.BIOLOGICAL, None),
+        ("231122DA_HUMAN_DBS_020 MeOH/ACN/H2O", InjectionRole.BIOLOGICAL, None),
         ("Gastric_ACN_Water_012.mzML", InjectionRole.BIOLOGICAL, None),
         ("MeOH_01.mzML", InjectionRole.BLANK, None),
         ("Blanc04.mzML", InjectionRole.BLANK, None),
