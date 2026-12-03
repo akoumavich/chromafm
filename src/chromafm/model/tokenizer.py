@@ -283,8 +283,28 @@ def tokenize_extracted_assay(
 
         bio_id = rm.get("biospecimen_id")
         pheno = rm.get("phenotype_label") or rm.get("doid_disease")
-        bio_str = str(bio_id) if (bio_id is not None and pd.notna(bio_id) and str(bio_id).strip()) else None
-        pheno_str = str(pheno) if (pheno is not None and pd.notna(pheno) and str(pheno).strip()) else None
+        bio_str = str(bio_id).strip() if (bio_id is not None and pd.notna(bio_id) and str(bio_id).strip()) else None
+        raw_pheno = str(pheno).strip() if (pheno is not None and pd.notna(pheno)) else ""
+        pheno_str = (
+            raw_pheno
+            if raw_pheno
+            and raw_pheno.lower()
+            not in {
+                "missing",
+                "missing value",
+                "not applicable",
+                "not collected",
+                "not specified",
+                "not available",
+                "unknown",
+                "none",
+                "null",
+                "na",
+                "n/a",
+                "-",
+            }
+            else None
+        )
 
         tokens_list.append(
             SampleFeatureTokens(

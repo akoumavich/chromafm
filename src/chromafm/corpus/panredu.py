@@ -22,7 +22,20 @@ REDU_DUMP_URL = "https://redu.gnps2.org/dump"
 MASSIVE_HTTPS_BASE = "https://massive.ucsd.edu/ProteoSAFe/DownloadResultFile?forceDownload=true&file="
 _VALID_ANALYZERS = {"orbitrap", "qtof", "timstof", "fticr"}
 _ACCESSION_RE = re.compile(r"(MTBLS\d+|ST\d{6}|MSV\d{9})", re.IGNORECASE)
-_NOT_SPECIFIED = {"not applicable", "not collected", "not specified", "missing", "none", "na", "n/a", ""}
+_NOT_SPECIFIED = {
+    "not applicable",
+    "not collected",
+    "not specified",
+    "missing",
+    "missing value",
+    "unknown",
+    "none",
+    "null",
+    "na",
+    "n/a",
+    "-",
+    "",
+}
 
 
 def download_redu_dump(dest_path: Path | str, *, url: str = REDU_DUMP_URL) -> Path:

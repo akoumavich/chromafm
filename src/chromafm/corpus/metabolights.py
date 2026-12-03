@@ -290,6 +290,29 @@ def _parse_tsv_rows(tsv_text: str) -> tuple[list[str], list[list[str]]]:
     return header, rows[1:]
 
 
+_PLACEHOLDER_VALUES = {
+    "",
+    "-",
+    "na",
+    "n/a",
+    "none",
+    "null",
+    "unknown",
+    "missing",
+    "missing value",
+    "not applicable",
+    "not collected",
+    "not specified",
+    "not available",
+}
+_TECH_FACTOR_KEYS = ("sample type", "role", "qc", "batch", "replicate", "injection", "plate", "run order", "file", "box")
+
+
+def _clean_isa_val(val: str) -> str:
+    s = val.strip()
+    return "" if s.lower() in _PLACEHOLDER_VALUES else s
+
+
 def _extract_bracket_key(col_name: str) -> str:
     m = re.search(r"\[([^\]]+)\]", col_name)
     return m.group(1).strip() if m else col_name.strip()
@@ -342,7 +365,7 @@ def parse_isa_sample_table(tsv_text: str) -> dict[str, dict[str, object]]:
         type_hints: list[str] = [sname]
 
         for col_i, key, acc_i in char_cols:
-            val = row[col_i].strip() if col_i < len(row) else ""
+            val = _clean_isa_val(row[col_i]) if col_i < len(row) else ""
             if not val:
                 continue
             acc_val = row[acc_i].strip() if (acc_i is not None and acc_i < len(row)) else ""
@@ -352,7 +375,7 @@ def parse_isa_sample_table(tsv_text: str) -> dict[str, dict[str, object]]:
                 info["uberon_tissue"] = clean_val
             elif key in ("organism", "species", "taxon"):
                 info["ncbi_taxon"] = clean_val
-            elif any(k in key for k in ("disease", "diagnosis", "condition", "clinical", "cancer", "phenotype")):
+            elif any(k in key for k in ("disease", "diagnosis", "condition", "clinical", "cancer", "phenotype", "pathology")):
                 info["doid_disease"] = clean_val
                 if not info["phenotype_label"]:
                     info["phenotype_label"] = clean_val
@@ -365,21 +388,50 @@ def parse_isa_sample_table(tsv_text: str) -> dict[str, dict[str, object]]:
             if acc_val and key not in factors:
                 factors[f"char:{key}:acc"] = acc_val
 
+        fallback_factor_val: str | None = None
         for col_i, key in factor_cols:
-            val = row[col_i].strip() if col_i < len(row) else ""
+            val = _clean_isa_val(row[col_i]) if col_i < len(row) else ""
             if not val:
                 continue
             factors[key] = val
             key_low = key.lower()
             if any(k in key_low for k in ("sample type", "role", "qc")):
                 type_hints.append(val)
-            if any(k in key_low for k in ("disease", "group", "condition", "treatment", "status", "phenotype", "class")):
+            if any(
+                k in key_low
+                for k in (
+                    "disease",
+                    "diagnosis",
+                    "group",
+                    "condition",
+                    "treatment",
+                    "status",
+                    "phenotype",
+                    "class",
+                    "cohort",
+                    "diet",
+                    "genotype",
+                    "infection",
+                    "drug",
+                    "intervention",
+                    "exposure",
+                    "outcome",
+                    "response",
+                    "stage",
+                    "pathology",
+                )
+            ):
                 if not info["phenotype_label"]:
                     info["phenotype_label"] = val
             elif key_low in ("sex", "gender") and not info["biological_sex"]:
                 info["biological_sex"] = val
             elif "age" in key_low and not info["life_stage"]:
                 info["life_stage"] = val
+            elif fallback_factor_val is None and not any(t in key_low for t in _TECH_FACTOR_KEYS):
+                fallback_factor_val = val
+
+        if not info["phenotype_label"] and fallback_factor_val:
+            info["phenotype_label"] = fallback_factor_val
 
         info["factors"] = factors
         info["sample_type_text"] = " ".join(type_hints)

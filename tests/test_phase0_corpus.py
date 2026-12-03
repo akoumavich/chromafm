@@ -43,6 +43,16 @@ def test_metabolights_isa_tab_multi_method_twins_and_polarity_split() -> None:
     assert sample_map["SUBJ_01"]["biological_sex"] == "Female"
     assert sample_map["SUBJ_01"]["phenotype_label"] == "colorectal cancer"
 
+    # Placeholder strings must be ignored and fallback Factor Value columns captured.
+    s_extra = parse_isa_sample_table(
+        "Sample Name\tCharacteristics[Disease]\tFactor Value[Diet]\n"
+        "S1\tmissing value\tHigh Fat\n"
+        "S2\tnot applicable\tChow\n"
+    )
+    assert s_extra["S1"]["doid_disease"] is None
+    assert s_extra["S1"]["phenotype_label"] == "High Fat"
+    assert s_extra["S2"]["phenotype_label"] == "Chow"
+
     assay_rp_tsv = "\n".join(
         [
             "Sample Name\tParameter Value[Instrument]\tParameter Value[Column type]\tParameter Value[Scan polarity]\tDerived Spectral Data File",
