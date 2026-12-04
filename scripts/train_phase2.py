@@ -215,6 +215,7 @@ def main() -> None:
     parser.add_argument("--weight-decay", type=float, default=0.05)
     parser.add_argument("--mask-ratio", type=float, default=0.15)
     parser.add_argument("--grl-max", type=float, default=0.15, help="Max GRL study-adversary lambda (kept gentle to preserve subject identity).")
+    parser.add_argument("--eval-every", type=int, default=2, help="Run held-out validation every N epochs (always runs on epoch 1 & last).")
     parser.add_argument("--num-workers", type=int, default=2, help="DataLoader worker processes (with persistent LRU cache).")
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile kernel fusion on CUDA.")
     parser.add_argument("--seed", type=int, default=42)
@@ -384,8 +385,9 @@ def main() -> None:
                     biospecimen_int_ids=batch_dev["biospecimen_int_ids"],
                     is_pooled_qc=batch_dev["is_pooled_qc"],
                     phenotype_int_ids=batch_dev["phenotype_int_ids"],
-                    target_ms2=batch_dev["target_ms2"],
-                    paired_ms2_mask=batch_dev["paired_ms2_mask"],
+                    ms2_batch_idx=batch_dev["ms2_batch_idx"],
+                    ms2_tok_idx=batch_dev["ms2_tok_idx"],
+                    ms2_target_vals=batch_dev["ms2_target_vals"],
                     align_cluster_ids=batch_dev["align_cluster_ids"],
                     mz=batch_dev["mz"],
                 )
@@ -401,8 +403,11 @@ def main() -> None:
         for k, vals in ep_metrics.items():
             row[k] = round(float(np.mean(vals)), 4)
 
-        val_m = evaluate_heldout_studies(
-            model, val_ds, device=device, use_bf16=use_bf16, ms2_embed_dim=ms2_dim
+        do_eval = (epoch == 1) or (epoch == args.epochs) or (epoch % max(1, args.eval_every) == 0)
+        val_m = (
+            evaluate_heldout_studies(model, val_ds, device=device, use_bf16=use_bf16, ms2_embed_dim=ms2_dim)
+            if do_eval
+            else {}
         )
         row.update(val_m)
         history.append(row)
@@ -414,24 +419,25 @@ def main() -> None:
             flush=True,
         )
 
-        val_score = (
-            float(val_m.get("val_masked_r2", -row["loss_total"]))
-            + 1.0 * float(val_m.get("val_twin_r1", 0.0))
-            + 0.25 * float(val_m.get("val_qc_cosine", 0.0))
-        )
-        if math.isfinite(val_score) and val_score >= best_val_r2:
-            best_val_r2 = val_score
-            ckpt_path = out_dir / "chromafm_best.pt"
-            torch.save(
-                {
-                    "config": asdict(cfg),
-                    "model_state_dict": raw_model.state_dict(),
-                    "epoch": epoch,
-                    "metrics": row,
-                    "splits": {k: sorted(v) for k, v in splits.items()},
-                },
-                ckpt_path,
+        if do_eval:
+            val_score = (
+                float(val_m.get("val_masked_r2", -row["loss_total"]))
+                + 1.0 * float(val_m.get("val_twin_r1", 0.0))
+                + 0.25 * float(val_m.get("val_qc_cosine", 0.0))
             )
+            if math.isfinite(val_score) and val_score >= best_val_r2:
+                best_val_r2 = val_score
+                ckpt_path = out_dir / "chromafm_best.pt"
+                torch.save(
+                    {
+                        "config": asdict(cfg),
+                        "model_state_dict": raw_model.state_dict(),
+                        "epoch": epoch,
+                        "metrics": row,
+                        "splits": {k: sorted(v) for k, v in splits.items()},
+                    },
+                    ckpt_path,
+                )
 
     (out_dir / "train_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
     if args.s3_checkpoint_prefix:

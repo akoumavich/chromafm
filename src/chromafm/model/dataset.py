@@ -223,18 +223,8 @@ def _pack_token_compact(tok: SampleFeatureTokens) -> dict[str, object]:
 
 def _unpack_token_compact(d: dict[str, object]) -> SampleFeatureTokens:
     mz = np.asarray(d["mz"], dtype=np.float32)
-    m = int(mz.shape[0])
-    ms2_dim = int(d.get("ms2_dim", 0) or 0)
-    ms2_emb: np.ndarray | None = None
-    ms2_mask: np.ndarray | None = None
-    if ms2_dim > 0:
-        ms2_emb = np.zeros((m, ms2_dim), dtype=np.float32)
-        ms2_mask = np.zeros(m, dtype=bool)
-        if d.get("ms2_idx") is not None and d.get("ms2_vals") is not None:
-            idx = np.asarray(d["ms2_idx"], dtype=np.int64)
-            vals = np.asarray(d["ms2_vals"], dtype=np.float32)
-            ms2_emb[idx] = vals
-            ms2_mask[idx] = True
+    ms2_idx = np.asarray(d["ms2_idx"], dtype=np.int32) if d.get("ms2_idx") is not None else None
+    ms2_vals = np.asarray(d["ms2_vals"], dtype=np.float16) if d.get("ms2_vals") is not None else None
     return SampleFeatureTokens(
         run_id=str(d["run_id"]),
         study_id=str(d["study_id"]),
@@ -248,8 +238,10 @@ def _unpack_token_compact(d: dict[str, object]) -> SampleFeatureTokens:
         dqs_score=np.asarray(d["dqs_score"], dtype=np.float32),
         eic_patches=np.asarray(d["eic_patches"], dtype=np.float32) if d.get("eic_patches") is not None else None,
         isotope_features=np.asarray(d["isotope_features"], dtype=np.float32) if d.get("isotope_features") is not None else None,
-        paired_ms2_embeddings=ms2_emb,
-        paired_ms2_mask=ms2_mask,
+        paired_ms2_embeddings=None,
+        paired_ms2_mask=None,
+        ms2_sparse_idx=ms2_idx,
+        ms2_sparse_vals=ms2_vals,
         modality_ids=d.get("modality_ids"),  # type: ignore[arg-type]
         biospecimen_id=d.get("biospecimen_id"),  # type: ignore[arg-type]
         role=str(d.get("role") or "biological"),
@@ -562,12 +554,16 @@ def make_collate_fn(
     alignment_cluster_map: dict[tuple[str, str], int] | None = None,
     training: bool = True,
 ):
-    """Build a PyTorch DataLoader collate_fn producing padded continuous-physics batch tensors."""
+    """Build a fast PyTorch DataLoader collate_fn with sparse MS2 transfer and 8-aligned seq_len."""
+    # Cache per-(unit_id, run_id) alignment cluster ID arrays so string dict lookups happen ONCE.
+    align_cache: dict[tuple[str, str], torch.Tensor] = {}
 
     def _collate(batch: list[SampleFeatureTokens]) -> dict[str, torch.Tensor]:
         b = len(batch)
-        max_m = max(int(s.mz.shape[0]) for s in batch)
-        max_m = max(max_m, 1)
+        raw_max_m = max(max(int(s.mz.shape[0]) for s in batch), 1)
+        # Pad max_m so (max_m + 2) is a multiple of 8 for optimal CUDA Flash/Memory-Efficient SDPA alignment.
+        rem = (raw_max_m + 2) % 8
+        max_m = raw_max_m if rem == 0 else raw_max_m + (8 - rem)
 
         mz = torch.zeros((b, max_m), dtype=torch.float32)
         kmd = torch.zeros((b, max_m), dtype=torch.float32)
@@ -585,8 +581,10 @@ def make_collate_fn(
         abund_mask = torch.zeros((b, max_m), dtype=torch.bool)
         align_cids = torch.full((b, max_m), -1, dtype=torch.long)
 
-        target_ms2 = torch.zeros((b, max_m, ms2_embed_dim), dtype=torch.float16)
-        ms2_mask = torch.zeros((b, max_m), dtype=torch.bool)
+        # Sparse MS2 buffers: avoids allocating/transferring dense (B, M, 1024) zero-filled tensors!
+        ms2_b_parts: list[torch.Tensor] = []
+        ms2_t_parts: list[torch.Tensor] = []
+        ms2_v_parts: list[torch.Tensor] = []
 
         analyzer_id = torch.zeros(b, dtype=torch.long)
         polarity_id = torch.zeros(b, dtype=torch.long)
@@ -617,18 +615,34 @@ def make_collate_fn(
                     rand[torch.randint(0, m, (1,)).item()] = True
                 abund_mask[i, :m] = rand
 
-            if s.paired_ms2_embeddings is not None and s.paired_ms2_mask is not None:
-                d_in = int(s.paired_ms2_embeddings.shape[1])
-                if d_in == ms2_embed_dim:
-                    target_ms2[i, :m] = torch.from_numpy(s.paired_ms2_embeddings.astype(np.float16, copy=False))
-                    ms2_mask[i, :m] = torch.from_numpy(s.paired_ms2_mask.astype(bool, copy=False))
+            if s.ms2_sparse_idx is not None and s.ms2_sparse_vals is not None and s.ms2_sparse_idx.size > 0:
+                if int(s.ms2_sparse_vals.shape[1]) == ms2_embed_dim:
+                    t_idx = torch.from_numpy(s.ms2_sparse_idx.astype(np.int64, copy=False))
+                    ms2_b_parts.append(torch.full((t_idx.numel(),), i, dtype=torch.long))
+                    ms2_t_parts.append(t_idx)
+                    ms2_v_parts.append(torch.from_numpy(s.ms2_sparse_vals.astype(np.float16, copy=False)))
+            elif s.paired_ms2_embeddings is not None and s.paired_ms2_mask is not None:
+                if int(s.paired_ms2_embeddings.shape[1]) == ms2_embed_dim:
+                    nz = np.flatnonzero(s.paired_ms2_mask[:m])
+                    if nz.size > 0:
+                        t_idx = torch.from_numpy(nz.astype(np.int64, copy=False))
+                        ms2_b_parts.append(torch.full((t_idx.numel(),), i, dtype=torch.long))
+                        ms2_t_parts.append(t_idx)
+                        ms2_v_parts.append(torch.from_numpy(s.paired_ms2_embeddings[nz].astype(np.float16, copy=False)))
 
             if alignment_cluster_map and s.feature_ids:
                 uid = s.unit_id or f"{s.study_id}__{s.assay_id}"
-                for j_tok, fid in enumerate(s.feature_ids[:m]):
-                    cid = alignment_cluster_map.get((uid, fid))
-                    if cid is not None:
-                        align_cids[i, j_tok] = cid
+                ckey = (uid, s.run_id)
+                cached = align_cache.get(ckey)
+                if cached is None or cached.numel() != m:
+                    arr = np.fromiter(
+                        (alignment_cluster_map.get((uid, fid), -1) for fid in s.feature_ids[:m]),
+                        dtype=np.int64,
+                        count=m,
+                    )
+                    cached = torch.from_numpy(arr)
+                    align_cache[ckey] = cached
+                align_cids[i, :m] = cached
 
             mods = s.modality_ids or {}
             analyzer_id[i] = int(mods.get("analyzer", 0))
@@ -642,6 +656,15 @@ def make_collate_fn(
                 pheno_ids[i] = dataset.pheno_to_int.get((s.study_id, s.phenotype_label.lower()), -1)
             is_qc[i] = s.role == "pooled_qc"
 
+        if ms2_b_parts:
+            ms2_batch_idx = torch.cat(ms2_b_parts, dim=0)
+            ms2_tok_idx = torch.cat(ms2_t_parts, dim=0)
+            ms2_target_vals = torch.cat(ms2_v_parts, dim=0)
+        else:
+            ms2_batch_idx = torch.empty((0,), dtype=torch.long)
+            ms2_tok_idx = torch.empty((0,), dtype=torch.long)
+            ms2_target_vals = torch.empty((0, ms2_embed_dim), dtype=torch.float16)
+
         return {
             "mz": mz,
             "kmd": kmd,
@@ -653,8 +676,9 @@ def make_collate_fn(
             "token_mask": token_mask,
             "abundance_mask": abund_mask,
             "align_cluster_ids": align_cids,
-            "target_ms2": target_ms2,
-            "paired_ms2_mask": ms2_mask,
+            "ms2_batch_idx": ms2_batch_idx,
+            "ms2_tok_idx": ms2_tok_idx,
+            "ms2_target_vals": ms2_target_vals,
             "analyzer_id": analyzer_id,
             "polarity_id": polarity_id,
             "chrom_id": chrom_id,

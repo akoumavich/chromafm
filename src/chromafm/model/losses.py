@@ -52,8 +52,19 @@ def ms2_distillation_loss(
     target_ms2: torch.Tensor | None,
     paired_ms2_mask: torch.Tensor | None,
     token_mask: torch.Tensor,
+    *,
+    ms2_batch_idx: torch.Tensor | None = None,
+    ms2_tok_idx: torch.Tensor | None = None,
+    ms2_target_vals: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """L2: Cosine distillation onto frozen DreaMS MS2 embeddings (training-only)."""
+    """L2: Cosine distillation onto frozen DreaMS MS2 embeddings (supports fast sparse indexing)."""
+    if ms2_batch_idx is not None and ms2_tok_idx is not None and ms2_target_vals is not None:
+        if ms2_batch_idx.numel() == 0:
+            return pred_ms2.sum() * 0.0
+        p = pred_ms2[ms2_batch_idx, ms2_tok_idx]
+        t = F.normalize(ms2_target_vals.to(dtype=p.dtype), p=2, dim=-1)
+        return torch.mean(1.0 - torch.sum(p * t, dim=-1))
+
     if target_ms2 is None or paired_ms2_mask is None:
         return pred_ms2.sum() * 0.0
     active = paired_ms2_mask & token_mask
@@ -300,11 +311,22 @@ class ChromaFMMultiTaskLoss(nn.Module):
         phenotype_int_ids: torch.Tensor,
         target_ms2: torch.Tensor | None = None,
         paired_ms2_mask: torch.Tensor | None = None,
+        ms2_batch_idx: torch.Tensor | None = None,
+        ms2_tok_idx: torch.Tensor | None = None,
+        ms2_target_vals: torch.Tensor | None = None,
         align_cluster_ids: torch.Tensor | None = None,
         mz: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         l_abund = masked_abundance_loss(out.pred_abundance, target_abundance, abundance_mask, token_mask)
-        l_ms2 = ms2_distillation_loss(out.pred_ms2, target_ms2, paired_ms2_mask, token_mask)
+        l_ms2 = ms2_distillation_loss(
+            out.pred_ms2,
+            target_ms2,
+            paired_ms2_mask,
+            token_mask,
+            ms2_batch_idx=ms2_batch_idx,
+            ms2_tok_idx=ms2_tok_idx,
+            ms2_target_vals=ms2_target_vals,
+        )
         l_align = cross_study_feature_contrastive_loss(
             out.feature_embeddings,
             align_cluster_ids,

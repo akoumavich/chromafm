@@ -73,6 +73,8 @@ class SampleFeatureTokens:
     isotope_features: np.ndarray | None = None  # shape: (M, 8), float32
     paired_ms2_embeddings: np.ndarray | None = None  # shape: (M, D_ms2), float32, training-only
     paired_ms2_mask: np.ndarray | None = None  # shape: (M,), bool, training-only
+    ms2_sparse_idx: np.ndarray | None = None  # optional compact (K,) int32 indices with paired MS2
+    ms2_sparse_vals: np.ndarray | None = None  # optional compact (K, D_ms2) float16 MS2 embeddings
     modality_ids: dict[str, int] | None = None
     assay_id: str = "assay1"
     unit_id: str = ""
