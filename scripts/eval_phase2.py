@@ -177,6 +177,7 @@ def evaluate_checkpoint(
     cursor = 0
     for batch in loader:
         b = batch["mz"].shape[0]
+        all_valid = bool(batch["token_mask"].all().item())
         bdev = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
             out = model(
@@ -193,6 +194,8 @@ def evaluate_checkpoint(
                 chrom_id=bdev["chrom_id"],
                 abundance_mask=None,
                 grl_lambda=0.0,
+                all_valid=all_valid,
+                compute_ms2=False,
             )
         sample_embs.append(out.sample_embedding.float().cpu().numpy())
         z_np = out.feature_embeddings.float().cpu().numpy()

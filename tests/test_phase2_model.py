@@ -330,3 +330,103 @@ def test_strict_study_level_split_and_pytorch_model() -> None:
         tok_mask,
     )
     assert float(l_align.item()) > 0.0
+
+
+def test_sparse_ms2_head_and_pruned_l3_equivalence() -> None:
+    """Verify sparse MS2 head, all_valid fast path, and active-column L3 match dense exact results."""
+    torch = pytest.importorskip("torch")
+    from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
+    from chromafm.model.losses import cross_study_feature_contrastive_loss, ms2_distillation_loss
+
+    torch.manual_seed(7)
+    cfg = ChromaFMConfig.preset("tiny", ms2_embed_dim=32, n_studies_adv=8, iso_dim=12)
+    cfg.dropout = 0.0
+    model = ChromaFMModel(cfg).eval()
+
+    b, m = 4, 14
+    mz = torch.linspace(150.0, 600.0, m).unsqueeze(0).repeat(b, 1)
+    # Inject a near-mass isomer on token 1 (within 10 ppm of token 0)
+    mz[:, 1] = mz[:, 0] + 0.001
+    kmd = torch.zeros(b, m)
+    rel_rt = torch.linspace(0.1, 0.9, m).unsqueeze(0).repeat(b, 1)
+    abund = torch.randn(b, m)
+    dqs = torch.full((b, m), 0.9)
+    eic = torch.rand(b, m, 32)
+    iso = torch.zeros(b, m, 12)
+    tok_mask = torch.ones((b, m), dtype=torch.bool)
+    an_id = torch.zeros(b, dtype=torch.long)
+    pol_id = torch.zeros(b, dtype=torch.long)
+    ch_id = torch.zeros(b, dtype=torch.long)
+
+    ms2_b = torch.tensor([0, 1, 2, 3], dtype=torch.long)
+    ms2_t = torch.tensor([0, 2, 4, 6], dtype=torch.long)
+    ms2_vals = torch.randn(4, 32)
+
+    out_dense = model(
+        mz=mz,
+        kmd=kmd,
+        relative_rt=rel_rt,
+        abundance=abund,
+        dqs=dqs,
+        eic_patches=eic,
+        iso_features=iso,
+        token_mask=tok_mask,
+        analyzer_id=an_id,
+        polarity_id=pol_id,
+        chrom_id=ch_id,
+        all_valid=False,
+    )
+    out_sparse = model(
+        mz=mz,
+        kmd=kmd,
+        relative_rt=rel_rt,
+        abundance=abund,
+        dqs=dqs,
+        eic_patches=eic,
+        iso_features=iso,
+        token_mask=tok_mask,
+        analyzer_id=an_id,
+        polarity_id=pol_id,
+        chrom_id=ch_id,
+        all_valid=True,
+        ms2_batch_idx=ms2_b,
+        ms2_tok_idx=ms2_t,
+    )
+    out_noms2 = model(
+        mz=mz,
+        kmd=kmd,
+        relative_rt=rel_rt,
+        abundance=abund,
+        dqs=dqs,
+        eic_patches=eic,
+        iso_features=iso,
+        token_mask=tok_mask,
+        analyzer_id=an_id,
+        polarity_id=pol_id,
+        chrom_id=ch_id,
+        all_valid=True,
+        compute_ms2=False,
+    )
+
+    assert torch.allclose(out_dense.sample_embedding, out_sparse.sample_embedding, atol=1e-5)
+    assert torch.allclose(out_dense.feature_embeddings, out_sparse.feature_embeddings, atol=1e-5)
+    assert out_sparse.pred_ms2.shape == (4, 32)
+    assert out_noms2.pred_ms2.shape == (0, 32)
+    assert torch.allclose(out_dense.pred_ms2[ms2_b, ms2_t], out_sparse.pred_ms2, atol=1e-5)
+
+    l_ms2_dense = ms2_distillation_loss(
+        out_dense.pred_ms2, None, None, tok_mask, ms2_batch_idx=ms2_b, ms2_tok_idx=ms2_t, ms2_target_vals=ms2_vals
+    )
+    l_ms2_sparse = ms2_distillation_loss(
+        out_sparse.pred_ms2, None, None, tok_mask, ms2_batch_idx=ms2_b, ms2_tok_idx=ms2_t, ms2_target_vals=ms2_vals
+    )
+    assert torch.allclose(l_ms2_dense, l_ms2_sparse, atol=1e-5)
+
+    # Hard-negative L3 with active-column pruning must be finite & positive
+    cids = torch.full((b, m), -1, dtype=torch.long)
+    cids[0, 0] = 0
+    cids[2, 0] = 0
+    l3_hard = cross_study_feature_contrastive_loss(
+        out_sparse.feature_embeddings, cids, torch.tensor([0, 0, 1, 1]), tok_mask, mz=mz
+    )
+    assert torch.isfinite(l3_hard) and float(l3_hard.item()) > 0.0

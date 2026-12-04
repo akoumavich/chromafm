@@ -98,6 +98,8 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if hasattr(F, "rms_norm"):
+            return F.rms_norm(x, (self.weight.shape[0],), self.weight, self.eps)
         norm = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return x * norm * self.weight
 
@@ -356,6 +358,10 @@ class ChromaFMModel(nn.Module):
         chrom_id: torch.Tensor,
         abundance_mask: torch.Tensor | None = None,
         grl_lambda: float = 0.5,
+        all_valid: bool | None = None,
+        ms2_batch_idx: torch.Tensor | None = None,
+        ms2_tok_idx: torch.Tensor | None = None,
+        compute_ms2: bool = True,
     ) -> ChromaFMOutput:
         b = mz.shape[0]
         feat_toks, mod_tok = self.tokenizer(
@@ -376,11 +382,14 @@ class ChromaFMModel(nn.Module):
 
         prefix_valid = torch.ones((b, 2), dtype=torch.bool, device=token_mask.device)
         full_mask = torch.cat([prefix_valid, token_mask], dim=1)
-        all_valid = bool(token_mask.all().item()) if not torch.compiler.is_compiling() else False
+        if all_valid is None:
+            all_valid_flag = bool(token_mask.all().item()) if not torch.compiler.is_compiling() else False
+        else:
+            all_valid_flag = bool(all_valid)
 
         h = seq
         for blk in self.blocks:
-            h = blk(h, full_mask, all_valid=all_valid)
+            h = blk(h, full_mask, all_valid=all_valid_flag)
         h = self.final_norm(h)
 
         h_cls = h[:, 0, :]  # (B, D)
@@ -402,7 +411,15 @@ class ChromaFMModel(nn.Module):
             h_bio = F.normalize(self.sample_proj(torch.cat([h_cls, h_pool], dim=-1)), p=2, dim=-1)
 
         pred_abund = self.abundance_head(z_feat).squeeze(-1)
-        pred_ms2 = F.normalize(self.ms2_distill_head(z_feat), p=2, dim=-1)
+        if not compute_ms2:
+            pred_ms2 = z_feat.new_empty((0, self.cfg.ms2_embed_dim))
+        elif ms2_batch_idx is not None and ms2_tok_idx is not None:
+            if ms2_batch_idx.numel() == 0:
+                pred_ms2 = z_feat.new_empty((0, self.cfg.ms2_embed_dim))
+            else:
+                pred_ms2 = F.normalize(self.ms2_distill_head(z_feat[ms2_batch_idx, ms2_tok_idx]), p=2, dim=-1)
+        else:
+            pred_ms2 = F.normalize(self.ms2_distill_head(z_feat), p=2, dim=-1)
         study_logits = self.study_adversary(grad_reverse(h_bio, lambd=grl_lambda))
 
         return ChromaFMOutput(

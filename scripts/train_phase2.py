@@ -117,6 +117,7 @@ def evaluate_heldout_studies(
     idx_cursor = 0
     for batch in loader:
         b = batch["mz"].shape[0]
+        all_valid = bool(batch["token_mask"].all().item())
         batch_dev = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
             out = model(
@@ -133,6 +134,8 @@ def evaluate_heldout_studies(
                 chrom_id=batch_dev["chrom_id"],
                 abundance_mask=batch_dev["abundance_mask"],
                 grl_lambda=0.0,
+                all_valid=all_valid,
+                compute_ms2=False,
             )
         active = (batch_dev["abundance_mask"] & batch_dev["token_mask"]).cpu().numpy()
         if np.any(active):
@@ -297,7 +300,7 @@ def main() -> None:
     )
     raw_model = model
     if args.compile and device.type == "cuda":
-        model = torch.compile(model)  # type: ignore[assignment]
+        model = torch.compile(model, dynamic=True)  # type: ignore[assignment]
 
     criterion = ChromaFMMultiTaskLoss(LossWeights())
     adam_kwargs: dict[str, object] = {"lr": args.lr, "weight_decay": args.weight_decay, "betas": (0.9, 0.95)}
@@ -356,6 +359,8 @@ def main() -> None:
             # Smoothly ramp GRL adversary weight from 0 -> grl_max (default 0.15) so study bias is
             # erased without collapsing biological subject/phenotype variance in h_bio.
             grl_lam = args.grl_max * (2.0 / (1.0 + math.exp(-5.0 * step / float(total_steps))) - 1.0)
+            all_valid = bool(batch["token_mask"].all().item())
+            has_ms2 = bool(batch["ms2_batch_idx"].numel() > 0)
             batch_dev = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
 
             optimizer.zero_grad(set_to_none=True)
@@ -374,6 +379,10 @@ def main() -> None:
                     chrom_id=batch_dev["chrom_id"],
                     abundance_mask=batch_dev["abundance_mask"],
                     grl_lambda=grl_lam,
+                    all_valid=all_valid,
+                    ms2_batch_idx=batch_dev["ms2_batch_idx"] if has_ms2 else None,
+                    ms2_tok_idx=batch_dev["ms2_tok_idx"] if has_ms2 else None,
+                    compute_ms2=has_ms2,
                 )
                 loss, m_dict = criterion(
                     out,
