@@ -553,6 +553,7 @@ def make_collate_fn(
     ms2_embed_dim: int = 1024,
     alignment_cluster_map: dict[tuple[str, str], int] | None = None,
     training: bool = True,
+    fixed_max_m: int | None = None,
 ):
     """Build a fast PyTorch DataLoader collate_fn with sparse MS2 transfer and 8-aligned seq_len."""
     # Cache per-(unit_id, run_id) alignment cluster ID arrays so string dict lookups happen ONCE.
@@ -561,6 +562,8 @@ def make_collate_fn(
     def _collate(batch: list[SampleFeatureTokens]) -> dict[str, torch.Tensor]:
         b = len(batch)
         raw_max_m = max(max(int(s.mz.shape[0]) for s in batch), 1)
+        if fixed_max_m is not None:
+            raw_max_m = max(raw_max_m, int(fixed_max_m))
         # Pad max_m so (max_m + 2) is a multiple of 8 for optimal CUDA Flash/Memory-Efficient SDPA alignment.
         rem = (raw_max_m + 2) % 8
         max_m = raw_max_m if rem == 0 else raw_max_m + (8 - rem)

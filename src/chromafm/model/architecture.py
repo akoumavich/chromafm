@@ -342,6 +342,49 @@ class ChromaFMModel(nn.Module):
             nn.Linear(d, cfg.n_studies_adv),
         )
 
+    def encode_backbone(
+        self,
+        mz: torch.Tensor,
+        kmd: torch.Tensor,
+        relative_rt: torch.Tensor,
+        abundance: torch.Tensor,
+        dqs: torch.Tensor,
+        eic_patches: torch.Tensor,
+        iso_features: torch.Tensor,
+        token_mask: torch.Tensor,
+        analyzer_id: torch.Tensor,
+        polarity_id: torch.Tensor,
+        chrom_id: torch.Tensor,
+        abundance_mask: torch.Tensor | None,
+        all_valid_flag: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Static-shape tokenizer + SetTransformer backbone (ideal target for torch.compile)."""
+        b = mz.shape[0]
+        feat_toks, mod_tok = self.tokenizer(
+            mz=mz,
+            kmd=kmd,
+            relative_rt=relative_rt,
+            abundance=abundance,
+            dqs=dqs,
+            eic_patches=eic_patches,
+            iso_features=iso_features,
+            analyzer_id=analyzer_id,
+            polarity_id=polarity_id,
+            chrom_id=chrom_id,
+            abundance_mask=abundance_mask,
+        )
+        cls_tok = self.cls_bio.expand(b, -1, -1)
+        seq = torch.cat([cls_tok, mod_tok, feat_toks], dim=1)  # (B, M + 2, D)
+
+        prefix_valid = torch.ones((b, 2), dtype=torch.bool, device=token_mask.device)
+        full_mask = torch.cat([prefix_valid, token_mask], dim=1)
+
+        h = seq
+        for blk in self.blocks:
+            h = blk(h, full_mask, all_valid=all_valid_flag)
+        h = self.final_norm(h)
+        return h[:, 0, :], h[:, 2:, :]
+
     def forward(
         self,
         *,
@@ -363,37 +406,28 @@ class ChromaFMModel(nn.Module):
         ms2_tok_idx: torch.Tensor | None = None,
         compute_ms2: bool = True,
     ) -> ChromaFMOutput:
-        b = mz.shape[0]
-        feat_toks, mod_tok = self.tokenizer(
-            mz=mz,
-            kmd=kmd,
-            relative_rt=relative_rt,
-            abundance=abundance,
-            dqs=dqs,
-            eic_patches=eic_patches,
-            iso_features=iso_features,
-            analyzer_id=analyzer_id,
-            polarity_id=polarity_id,
-            chrom_id=chrom_id,
-            abundance_mask=abundance_mask,
-        )
-        cls_tok = self.cls_bio.expand(b, -1, -1)
-        seq = torch.cat([cls_tok, mod_tok, feat_toks], dim=1)  # (B, M + 2, D)
-
-        prefix_valid = torch.ones((b, 2), dtype=torch.bool, device=token_mask.device)
-        full_mask = torch.cat([prefix_valid, token_mask], dim=1)
         if all_valid is None:
             all_valid_flag = bool(token_mask.all().item()) if not torch.compiler.is_compiling() else False
         else:
             all_valid_flag = bool(all_valid)
 
-        h = seq
-        for blk in self.blocks:
-            h = blk(h, full_mask, all_valid=all_valid_flag)
-        h = self.final_norm(h)
-
-        h_cls = h[:, 0, :]  # (B, D)
-        z_feat = h[:, 2:, :]  # (B, M, D)
+        compiled_bb = getattr(self, "_compiled_backbone", None)
+        backbone_fn = compiled_bb if (compiled_bb is not None and self.training) else self.encode_backbone
+        h_cls, z_feat = backbone_fn(
+            mz,
+            kmd,
+            relative_rt,
+            abundance,
+            dqs,
+            eic_patches,
+            iso_features,
+            token_mask,
+            analyzer_id,
+            polarity_id,
+            chrom_id,
+            abundance_mask,
+            all_valid_flag,
+        )
 
         # DQS-informed attention pooling over valid feature tokens
         gate_logits = self.pool_gate(z_feat).squeeze(-1) + torch.log(torch.clamp(dqs, min=0.05))

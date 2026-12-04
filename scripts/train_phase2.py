@@ -300,7 +300,21 @@ def main() -> None:
     )
     raw_model = model
     if args.compile and device.type == "cuda":
-        model = torch.compile(model, dynamic=True)  # type: ignore[assignment]
+        import os
+
+        if "CPATH" not in os.environ:
+            for cand_inc in (
+                "/usr/local/cuda/include",
+                "/opt/conda/lib/python3.13/site-packages/tensorflow/include/third_party/gpus/cuda/include",
+                "/opt/conda/lib/python3.12/site-packages/tensorflow/include/third_party/gpus/cuda/include",
+                "/opt/conda/lib/python3.11/site-packages/tensorflow/include/third_party/gpus/cuda/include",
+            ):
+                if Path(cand_inc, "cuda.h").exists():
+                    os.environ["CPATH"] = cand_inc
+                    break
+        # Compile the static-shape tokenizer + Transformer backbone (avoids dynamic Inductor CantSplit
+        # bugs and variable-length sparse MS2 recompilations while fusing >95% of GPU compute).
+        model._compiled_backbone = torch.compile(model.encode_backbone)  # type: ignore[attr-defined]
 
     criterion = ChromaFMMultiTaskLoss(LossWeights())
     adam_kwargs: dict[str, object] = {"lr": args.lr, "weight_decay": args.weight_decay, "betas": (0.9, 0.95)}
@@ -325,6 +339,7 @@ def main() -> None:
             ms2_embed_dim=ms2_dim,
             alignment_cluster_map=align_cluster_map,
             training=True,
+            fixed_max_m=args.max_tokens if args.compile else None,
         ),
         num_workers=nw,
         pin_memory=device.type == "cuda",
