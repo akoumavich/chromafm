@@ -160,10 +160,14 @@ def evaluate_heldout_studies(
         metrics["val_masked_mae"] = round(float(np.mean(np.abs(y_true - y_pred))), 4)
 
     embs = np.concatenate(embs_all, axis=0)
-    # 1. Held-out Pooled-QC pairwise cosine stability
+    # 1. Held-out Pooled-QC pairwise cosine stability (strictly within same study & assay/matrix)
     qc_cos: list[float] = []
-    for sid in sorted(set(meta_studies)):
-        q_idx = [i for i in range(len(embs)) if meta_studies[i] == sid and meta_roles[i] == "pooled_qc"]
+    for uid_pair in sorted(set(zip(meta_studies, meta_assays, strict=True))):
+        q_idx = [
+            i
+            for i in range(len(embs))
+            if (meta_studies[i], meta_assays[i]) == uid_pair and meta_roles[i] == "pooled_qc"
+        ]
         if len(q_idx) >= 2:
             sub = embs[q_idx]
             cmat = sub @ sub.T

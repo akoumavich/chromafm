@@ -227,17 +227,21 @@ def pooled_qc_invariance_loss(
     sample_embedding: torch.Tensor,
     study_int_ids: torch.Tensor,
     is_pooled_qc: torch.Tensor,
+    assay_int_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """L5a: Minimize cosine dispersion among Pooled QC replicates within the same study."""
+    """L5a: Minimize cosine dispersion among Pooled QC replicates within the same (study, assay)."""
     qc_idx = torch.nonzero(is_pooled_qc, as_tuple=False).squeeze(-1)
     if qc_idx.numel() < 2:
         return sample_embedding.sum() * 0.0
 
     qc_emb = sample_embedding[qc_idx]
     qc_studies = study_int_ids[qc_idx]
-    same_study = qc_studies[:, None] == qc_studies[None, :]
+    same_group = qc_studies[:, None] == qc_studies[None, :]
+    if assay_int_ids is not None:
+        qc_assays = assay_int_ids[qc_idx]
+        same_group = same_group & (qc_assays[:, None] == qc_assays[None, :])
     eye = torch.eye(qc_idx.numel(), dtype=torch.bool, device=sample_embedding.device)
-    pair_mask = same_study & (~eye)
+    pair_mask = same_group & (~eye)
     if not bool(pair_mask.any()):
         return sample_embedding.sum() * 0.0
 
@@ -441,7 +445,7 @@ class ChromaFMMultiTaskLoss(nn.Module):
             biospecimen_int_ids,
             temperature=self.w.temperature,
         )
-        l_qc = pooled_qc_invariance_loss(out.sample_embedding, study_int_ids, is_pooled_qc)
+        l_qc = pooled_qc_invariance_loss(out.sample_embedding, study_int_ids, is_pooled_qc, assay_int_ids)
         l_adv = adversarial_study_erasure_loss(out.study_logits, study_int_ids)
         l_pheno = within_study_phenotype_loss(
             out.sample_embedding,

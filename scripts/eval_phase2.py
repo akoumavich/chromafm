@@ -556,10 +556,10 @@ def evaluate_checkpoint(
         if res_p is not None:
             pheno_probes[uid] = res_p
 
-    # Goal 2: Batch-invariant sample embeddings (QC cosine, Multi-Method Twin R@1/R@5/MRR, Study Silhouette)
+    # Goal 2: Batch-invariant sample embeddings (within-assay QC cosine, Multi-Method Twin R@1/R@5/MRR, Study Silhouette)
     qc_cos: list[float] = []
-    for sid in sorted(set(studies)):
-        qi = [i for i in range(len(embs)) if studies[i] == sid and roles[i] == "pooled_qc"]
+    for uid_pair in sorted(set(zip(studies, assays, strict=True))):
+        qi = [i for i in range(len(embs)) if (studies[i], assays[i]) == uid_pair and roles[i] == "pooled_qc"]
         if len(qi) >= 2:
             cmat = embs[qi] @ embs[qi].T
             qc_cos.extend(cmat[np.triu_indices(len(qi), k=1)].tolist())

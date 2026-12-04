@@ -857,11 +857,11 @@ def generate_visualizations(
                 if len(diff_study_cos) < 50000 or rng.random() < 0.05:
                     diff_study_cos.append(val)
             else:
-                if roles[i] == "pooled_qc" and roles[j] == "pooled_qc":
+                if roles[i] == "pooled_qc" and roles[j] == "pooled_qc" and assay_ids[i] == assay_ids[j]:
                     qc_cos.append(val)
                 elif bios[i] and bios[i] == bios[j] and assay_ids[i] != assay_ids[j]:
                     twin_cos.append(val)
-                else:
+                elif roles[i] != "pooled_qc" and roles[j] != "pooled_qc":
                     same_study_diff_subj_cos.append(val)
 
     erank, svals, cumvar = _effective_rank(embs)
