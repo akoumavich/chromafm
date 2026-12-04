@@ -213,6 +213,7 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=0.05)
     parser.add_argument("--mask-ratio", type=float, default=0.15)
+    parser.add_argument("--grl-max", type=float, default=0.15, help="Max GRL study-adversary lambda (kept gentle to preserve subject identity).")
     parser.add_argument("--num-workers", type=int, default=2, help="DataLoader worker processes (with persistent LRU cache).")
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile kernel fusion on CUDA.")
     parser.add_argument("--seed", type=int, default=42)
@@ -342,8 +343,9 @@ def main() -> None:
             for pg in optimizer.param_groups:
                 pg["lr"] = args.lr * lr_scale
 
-            # Smoothly ramp GRL adversary weight from 0 -> 0.5 over training
-            grl_lam = 0.5 * (2.0 / (1.0 + math.exp(-5.0 * step / float(total_steps))) - 1.0)
+            # Smoothly ramp GRL adversary weight from 0 -> grl_max (default 0.15) so study bias is
+            # erased without collapsing biological subject/phenotype variance in h_bio.
+            grl_lam = args.grl_max * (2.0 / (1.0 + math.exp(-5.0 * step / float(total_steps))) - 1.0)
             batch_dev = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
 
             optimizer.zero_grad(set_to_none=True)
@@ -376,6 +378,7 @@ def main() -> None:
                     target_ms2=batch_dev["target_ms2"],
                     paired_ms2_mask=batch_dev["paired_ms2_mask"],
                     align_cluster_ids=batch_dev["align_cluster_ids"],
+                    mz=batch_dev["mz"],
                 )
 
             loss.backward()
@@ -402,7 +405,11 @@ def main() -> None:
             flush=True,
         )
 
-        val_score = float(val_m.get("val_masked_r2", -row["loss_total"])) + 0.5 * float(val_m.get("val_twin_r1", 0.0))
+        val_score = (
+            float(val_m.get("val_masked_r2", -row["loss_total"]))
+            + 1.0 * float(val_m.get("val_twin_r1", 0.0))
+            + 0.25 * float(val_m.get("val_qc_cosine", 0.0))
+        )
         if math.isfinite(val_score) and val_score >= best_val_r2:
             best_val_r2 = val_score
             ckpt_path = out_dir / "chromafm_best.pt"

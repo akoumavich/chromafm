@@ -411,9 +411,28 @@ def main() -> None:
         cache_dir=args.cache_dir,
     )
     txt = json.dumps(report, indent=2)
-    print(txt, flush=True)
     if args.output_json:
         Path(args.output_json).write_text(txt, encoding="utf-8")
+    # Print compact headline report (omitting huge per-study-pair dict when >20 pairs)
+    pairs_dict = report.get("goal3_zero_shot_cross_study_alignment", {})
+    if isinstance(pairs_dict, dict) and len(pairs_dict) > 20:
+        compact = {k: v for k, v in report.items() if k != "goal3_zero_shot_cross_study_alignment"}
+        hard = [v for v in pairs_dict.values() if isinstance(v, dict) and v.get("mean_mass_candidates", 0) >= 2.0]
+        if hard:
+            tot = sum(float(v["n_gt"]) for v in hard)
+            compact["goal3_hard_isomer_summary"] = {
+                "n_study_pairs": len(hard),
+                "total_gt_pairs": tot,
+                "chromafm_r1": round(sum(float(v["recall_at_1"]) * float(v["n_gt"]) for v in hard) / tot, 4),
+                "mass_only_r1": round(sum(float(v.get("mass_only_recall_at_1", 0.0)) * float(v["n_gt"]) for v in hard) / tot, 4),
+                "random_r1": round(sum(float(v.get("random_recall_at_1", 0.0)) * float(v["n_gt"]) for v in hard) / tot, 4),
+                "chromafm_mrr": round(sum(float(v["mrr"]) * float(v["n_gt"]) for v in hard) / tot, 4),
+                "mass_only_mrr": round(sum(float(v.get("mass_only_mrr", 0.0)) * float(v["n_gt"]) for v in hard) / tot, 4),
+                "chromafm_r5": round(sum(float(v["recall_at_5"]) * float(v["n_gt"]) for v in hard) / tot, 4),
+            }
+        print(json.dumps(compact, indent=2), flush=True)
+    else:
+        print(txt, flush=True)
 
 
 if __name__ == "__main__":

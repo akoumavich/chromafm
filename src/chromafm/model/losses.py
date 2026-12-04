@@ -26,10 +26,10 @@ class LossWeights:
 
     masked_abundance: float = 1.0
     ms2_distillation: float = 1.0
-    cross_study_feature: float = 0.5
-    twin_clip: float = 0.5
+    cross_study_feature: float = 1.0
+    twin_clip: float = 1.0
     qc_invariance: float = 0.25
-    study_adversary: float = 0.20
+    study_adversary: float = 0.10
     within_study_phenotype: float = 0.50
     temperature: float = 0.10
 
@@ -71,18 +71,23 @@ def cross_study_feature_contrastive_loss(
     study_int_ids: torch.Tensor,
     token_mask: torch.Tensor,
     *,
+    mz: torch.Tensor | None = None,
     temperature: float = 0.10,
     max_anchors: int = 512,
+    hard_neg_ppm: float = 25.0,
+    hard_neg_min_da: float = 0.02,
 ) -> torch.Tensor:
-    """L3: Cross-study MS1 feature InfoNCE using MS2-verified chemical alignment cluster IDs.
+    """L3: Cross-study MS1 feature InfoNCE + mass-windowed hard-negative isomer discrimination.
 
-    Positives are tokens in DIFFERENT studies sharing the same MS2-verified chemical cluster ID;
-    negatives are tokens with different chemical cluster IDs (including hard mass-nearby ions).
+    Combines:
+      1. Global cross-study InfoNCE over MS2-verified chemical clusters.
+      2. Hard mass-gated isomer InfoNCE restricting negatives to tokens within `±25 ppm`
+         (or `±0.02 Da`) of the anchor's exact m/z — forcing the transformer to rely on
+         RT order, EIC shape, isotopes/adducts, and pathway context rather than m/z alone.
     """
     if align_cluster_ids is None:
         return feature_embeddings.sum() * 0.0
 
-    b, m, d = feature_embeddings.shape
     active = token_mask & (align_cluster_ids >= 0)
     idx = torch.nonzero(active, as_tuple=False)  # (K, 2) -> (batch_i, tok_j)
     if idx.shape[0] < 2:
@@ -102,7 +107,8 @@ def cross_study_feature_contrastive_loss(
     if not bool(has_pos.any()):
         return feature_embeddings.sum() * 0.0
 
-    sim = (z @ z.T) / max(temperature, 1e-3)
+    inv_temp = 1.0 / max(temperature, 1e-3)
+    sim = (z @ z.T) * inv_temp
     eye = torch.eye(z.shape[0], dtype=torch.bool, device=z.device)
     # Exclude self and same-study copies of the same feature from the denominator
     denom_exclude = eye | (same_chem & (~diff_study))
@@ -110,7 +116,43 @@ def cross_study_feature_contrastive_loss(
     log_prob = F.log_softmax(sim, dim=-1)
     pos_counts = pos_mask.float().sum(dim=-1).clamp(min=1.0)
     per_anchor = -(log_prob * pos_mask.float()).sum(dim=-1) / pos_counts
-    return per_anchor[has_pos].mean()
+    l_global = per_anchor[has_pos].mean()
+
+    if mz is None:
+        return l_global
+
+    # Mass-gated hard-negative isomer InfoNCE against ALL valid tokens in the batch
+    valid_idx = torch.nonzero(token_mask, as_tuple=False)
+    if valid_idx.shape[0] < 4:
+        return l_global
+
+    a_idx = idx[has_pos]
+    z_a = z[has_pos]
+    mz_a = mz[a_idx[:, 0], a_idx[:, 1]].float()
+    cid_a = cids[has_pos]
+    sid_a = sids[has_pos]
+
+    z_all = F.normalize(feature_embeddings[valid_idx[:, 0], valid_idx[:, 1]], p=2, dim=-1)
+    mz_all = mz[valid_idx[:, 0], valid_idx[:, 1]].float()
+    cid_all = align_cluster_ids[valid_idx[:, 0], valid_idx[:, 1]]
+    sid_all = study_int_ids[valid_idx[:, 0]]
+
+    pos_all = (cid_a[:, None] == cid_all[None, :]) & (sid_a[:, None] != sid_all[None, :])
+    tol_a = torch.clamp(mz_a * (hard_neg_ppm * 1e-6), min=hard_neg_min_da)
+    near_mass = torch.abs(mz_a[:, None] - mz_all[None, :]) <= tol_a[:, None]
+    # Hard negatives: any mass-nearby ion that is NOT the same chemical cluster (includes unaligned cid == -1 isomers!)
+    hard_neg = near_mass & (cid_a[:, None] != cid_all[None, :])
+    has_both = pos_all.any(dim=1) & hard_neg.any(dim=1)
+    if not bool(has_both.any()):
+        return l_global
+
+    sim_h = (z_a[has_both] @ z_all.T) * inv_temp
+    p_h = pos_all[has_both]
+    denom_h = p_h | hard_neg[has_both]
+    sim_h = sim_h.masked_fill(~denom_h, -1e4)
+    lp_h = F.log_softmax(sim_h, dim=-1)
+    l_hard = (-(lp_h * p_h.float()).sum(dim=-1) / p_h.float().sum(dim=-1).clamp(min=1.0)).mean()
+    return 0.5 * l_global + 1.0 * l_hard
 
 
 def multi_method_twin_clip_loss(
@@ -121,7 +163,11 @@ def multi_method_twin_clip_loss(
     *,
     temperature: float = 0.10,
 ) -> torch.Tensor:
-    """L4: CLIP-style contrastive loss aligning same biospecimen across distinct analytical methods."""
+    """L4: Within-study CLIP contrastive loss aligning same biospecimen across distinct methods.
+
+    Restricts negatives to DIFFERENT biospecimens in the SAME study & DIFFERENT assay whenever
+    available so the model cannot shortcut via study ID and must preserve subject identity.
+    """
     b = sample_embedding.shape[0]
     if b < 2:
         return sample_embedding.sum() * 0.0
@@ -139,8 +185,18 @@ def multi_method_twin_clip_loss(
 
     sim = (sample_embedding @ sample_embedding.T) / max(temperature, 1e-3)
     eye = torch.eye(b, dtype=torch.bool, device=sample_embedding.device)
-    sim = sim.masked_fill(eye, -1e4)
 
+    # Prefer strict within-study cross-assay negatives (matches exact zero-shot twin retrieval task!)
+    within_neg = same_study & diff_assay & (~same_bio) & (~eye)
+    use_within = has_pos & within_neg.any(dim=1)
+    if bool(use_within.any()):
+        denom_mask = (pos_mask | within_neg)[use_within]
+        sim_w = sim[use_within].masked_fill(~denom_mask, -1e4)
+        lp_w = F.log_softmax(sim_w, dim=-1)
+        p_w = pos_mask[use_within].float()
+        return (-(lp_w * p_w).sum(dim=-1) / p_w.sum(dim=-1).clamp(min=1.0)).mean()
+
+    sim = sim.masked_fill(eye, -1e4)
     log_prob = F.log_softmax(sim, dim=-1)
     pos_counts = pos_mask.float().sum(dim=-1).clamp(min=1.0)
     per_anchor = -(log_prob * pos_mask.float()).sum(dim=-1) / pos_counts
@@ -245,6 +301,7 @@ class ChromaFMMultiTaskLoss(nn.Module):
         target_ms2: torch.Tensor | None = None,
         paired_ms2_mask: torch.Tensor | None = None,
         align_cluster_ids: torch.Tensor | None = None,
+        mz: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         l_abund = masked_abundance_loss(out.pred_abundance, target_abundance, abundance_mask, token_mask)
         l_ms2 = ms2_distillation_loss(out.pred_ms2, target_ms2, paired_ms2_mask, token_mask)
@@ -253,6 +310,7 @@ class ChromaFMMultiTaskLoss(nn.Module):
             align_cluster_ids,
             study_int_ids,
             token_mask,
+            mz=mz,
             temperature=self.w.temperature,
         )
         l_twin = multi_method_twin_clip_loss(
