@@ -488,3 +488,31 @@ def test_multiquery_pooling_disjoint_view_and_anticollapse_losses() -> None:
 
     (l_view + sample_embedding_anticollapse_loss(out_a.sample_embedding, sids, bids, is_qc)).backward()
     assert model.query_proj_w.grad is not None and torch.isfinite(model.query_proj_w.grad).all()
+
+
+def test_l4_penalizes_polarity_modality_gap() -> None:
+    """Verify L4 strictly penalizes a constant POS vs NEG shift v_pol (eliminates modality gap)."""
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+
+    from chromafm.model.losses import multi_method_twin_clip_loss
+
+    torch.manual_seed(13)
+    # 4 subjects measured in BOTH POS (assay 0) and NEG (assay 1) inside study 0
+    u = F.normalize(torch.randn(4, 32), p=2, dim=-1)
+    # Orthogonal polarity shift vector v_pol in an extra dimension
+    zero_pad = torch.zeros(4, 1)
+    h_aligned = torch.cat([torch.cat([u, zero_pad], dim=-1), torch.cat([u, zero_pad], dim=-1)], dim=0)
+    h_shifted = F.normalize(
+        torch.cat([torch.cat([u, torch.ones(4, 1)], dim=-1), torch.cat([u, -torch.ones(4, 1)], dim=-1)], dim=0),
+        p=2,
+        dim=-1,
+    )
+    study_ids = torch.zeros(8, dtype=torch.long)
+    assay_ids = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.long)
+    bio_ids = torch.tensor([0, 1, 2, 3, 0, 1, 2, 3], dtype=torch.long)
+
+    l_aligned = multi_method_twin_clip_loss(h_aligned, study_ids, assay_ids, bio_ids)
+    l_shifted = multi_method_twin_clip_loss(h_shifted, study_ids, assay_ids, bio_ids)
+    # Adding a POS vs NEG polarity gap MUST strictly increase L4 loss by a wide margin!
+    assert float(l_shifted.item()) > float(l_aligned.item()) + 1.0

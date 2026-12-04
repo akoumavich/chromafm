@@ -249,6 +249,15 @@ def _finetune_single_split(
     q_proj_w = nn.Parameter(model.query_proj_w.detach().clone().to(device)) if model.query_proj_w is not None else None
     q_proj_b = nn.Parameter(model.query_proj_b.detach().clone().to(device)) if model.query_proj_b is not None else None
     head = nn.Linear(model.cfg.d_model, n_classes).to(device)
+    # Residual unnormalized signed-token attention head: isolates subtle 10-20 biomarker shifts
+    # directly from (abund_eff * z_feat) without unit-norm squashing, fused with pretrained h_bio.
+    n_tok_heads = 4
+    tok_gate = nn.Linear(model.cfg.d_model, n_tok_heads).to(device)
+    tok_drop = nn.Dropout(0.20)
+    tok_head = nn.Linear(n_tok_heads * model.cfg.d_model, n_classes).to(device)
+    nn.init.zeros_(tok_head.weight)
+    nn.init.zeros_(tok_head.bias)
+
     use_signed = bool(model.cfg.use_signed_abundance_pooling)
     all_valid = bool(cached["all_valid"].item())
 
@@ -259,6 +268,8 @@ def _finetune_single_split(
         + list(sample_proj.parameters())
         + ([q_proj_w, q_proj_b] if (q_proj_w is not None and q_proj_b is not None) else [])
         + list(head.parameters())
+        + list(tok_gate.parameters())
+        + list(tok_head.parameters())
     )
     opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.05)
 
@@ -276,13 +287,13 @@ def _finetune_single_split(
         z_feat = h[:, 2:, :]
         dqs_sub = cached["dqs"][idx_t]
         tmask_sub = cached["token_mask"][idx_t]
+        abund_eff = torch.clamp(cached["abundance"][idx_t], -6.0, 6.0) / 3.0
         gate_logits = pool_gate(z_feat) + torch.log(torch.clamp(dqs_sub, min=0.05)).unsqueeze(-1)
         gate_logits = gate_logits.masked_fill(~tmask_sub.unsqueeze(-1), -1e4)
         attn_w = F.softmax(gate_logits, dim=1)
         if n_q == 1:
             h_pool = torch.sum(attn_w * z_feat, dim=1)
             if use_signed:
-                abund_eff = torch.clamp(cached["abundance"][idx_t], -6.0, 6.0) / 3.0
                 h_signed = torch.sum(attn_w * (abund_eff.unsqueeze(-1) * z_feat), dim=1)
                 h_bio = F.normalize(sample_proj(torch.cat([h_cls, h_pool, h_signed], dim=-1)), p=2, dim=-1)
             else:
@@ -291,7 +302,6 @@ def _finetune_single_split(
             aw_t = attn_w.transpose(1, 2)
             h_pool_k = torch.bmm(aw_t, z_feat)
             if use_signed:
-                abund_eff = torch.clamp(cached["abundance"][idx_t], -6.0, 6.0) / 3.0
                 h_signed_k = torch.bmm(aw_t, abund_eff.unsqueeze(-1) * z_feat)
                 q_in = torch.cat([h_pool_k, h_signed_k], dim=-1)
             else:
@@ -299,7 +309,12 @@ def _finetune_single_split(
             assert q_proj_w is not None and q_proj_b is not None
             q_flat = F.silu(torch.einsum("bkc,kco->bko", q_in, q_proj_w) + q_proj_b).reshape(h_cls.shape[0], -1)
             h_bio = F.normalize(sample_proj(torch.cat([h_cls, q_flat], dim=-1)), p=2, dim=-1)
-        return head(h_bio)
+
+        # Unnormalized signed-token residual readout (preserves fold-change magnitude of sparse biomarkers)
+        tg = tok_gate(z_feat).masked_fill(~tmask_sub.unsqueeze(-1), -1e4)
+        tw = F.softmax(tg, dim=1).transpose(1, 2)  # (B, n_tok_heads, M)
+        signed_tok = torch.bmm(tw, abund_eff.unsqueeze(-1) * z_feat).reshape(h_cls.shape[0], -1)
+        return head(h_bio) + tok_head(tok_drop(signed_tok))
 
     bs = min(32, len(tr))
     for _ in range(epochs):
@@ -319,6 +334,9 @@ def _finetune_single_split(
     pool_gate.eval()
     sample_proj.eval()
     head.eval()
+    tok_gate.eval()
+    tok_drop.eval()
+    tok_head.eval()
     with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
         te_parts = [_forward_sub(te_idx[s : s + 32]).float() for s in range(0, len(te_idx), 32)]
         te_logits = torch.cat(te_parts, dim=0)

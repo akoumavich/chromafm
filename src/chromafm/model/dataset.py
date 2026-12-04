@@ -603,12 +603,18 @@ class StudyAwareBatchSampler(Sampler[list[int]]):
             for sid in chosen_studies:
                 pool = self.by_study[sid]
                 picked: list[int] = []
-                # Prefer including 1-2 multi-method twin pairs when available in this study
+                # Prefer including 1-2 TRUE cross-assay multi-method twin pairs when available in this study
                 twin_groups = list(self.twins_by_study.get(sid, {}).values())
                 if twin_groups and self.samples_per_study >= 4:
                     rng.shuffle(twin_groups)
                     for grp in twin_groups[: max(1, self.samples_per_study // 4)]:
-                        picked.extend(grp[:2])
+                        by_a: dict[str, list[int]] = defaultdict(list)
+                        for idx_g in grp:
+                            by_a[self.dataset.index_entries[idx_g].assay_id].append(idx_g)
+                        if len(by_a) >= 2:
+                            a1, a2 = rng.sample(list(by_a.keys()), 2)
+                            picked.append(rng.choice(by_a[a1]))
+                            picked.append(rng.choice(by_a[a2]))
                         if len(picked) >= self.samples_per_study // 2:
                             break
                 rem = self.samples_per_study - len(picked)

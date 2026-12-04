@@ -203,24 +203,30 @@ def multi_method_twin_clip_loss(
     if not bool(has_pos.any()):
         return sample_embedding.sum() * 0.0
 
-    sim = (sample_embedding @ sample_embedding.T) / max(temperature, 1e-3)
+    cos_mat = sample_embedding @ sample_embedding.T
+    sim = cos_mat / max(temperature, 1e-3)
     eye = torch.eye(b, dtype=torch.bool, device=sample_embedding.device)
 
-    # Prefer strict within-study cross-assay negatives (matches exact zero-shot twin retrieval task!)
-    within_neg = same_study & diff_assay & (~same_bio) & (~eye)
+    # Direct twin cosine alignment pull (closes any global POS<->NEG / RP<->HILIC modality offset).
+    l_align_cos = (1.0 - cos_mat[pos_mask]).mean()
+
+    # Include BOTH same-assay AND diff-assay non-twins inside the same study as negatives!
+    # Mathematically forces POS_i to be closer to NEG_i than to POS_j -> eliminates polarity gap v_pol -> 0.
+    within_neg = same_study & (~same_bio) & (~eye)
     use_within = has_pos & within_neg.any(dim=1)
     if bool(use_within.any()):
         denom_mask = (pos_mask | within_neg)[use_within]
         sim_w = sim[use_within].masked_fill(~denom_mask, -1e4)
         lp_w = F.log_softmax(sim_w, dim=-1)
         p_w = pos_mask[use_within].float()
-        return (-(lp_w * p_w).sum(dim=-1) / p_w.sum(dim=-1).clamp(min=1.0)).mean()
+        l_clip = (-(lp_w * p_w).sum(dim=-1) / p_w.sum(dim=-1).clamp(min=1.0)).mean()
+        return l_clip + 0.25 * l_align_cos
 
     sim = sim.masked_fill(eye, -1e4)
     log_prob = F.log_softmax(sim, dim=-1)
     pos_counts = pos_mask.float().sum(dim=-1).clamp(min=1.0)
     per_anchor = -(log_prob * pos_mask.float()).sum(dim=-1) / pos_counts
-    return per_anchor[has_pos].mean()
+    return per_anchor[has_pos].mean() + 0.25 * l_align_cos
 
 
 def pooled_qc_invariance_loss(
