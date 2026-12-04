@@ -32,6 +32,7 @@ class ChromaFMConfig:
     iso_dim: int = 12
     n_mass_freqs: int = 64
     n_rt_freqs: int = 16
+    use_signed_abundance_pooling: bool = True
 
     @classmethod
     def preset(
@@ -315,10 +316,11 @@ class ChromaFMModel(nn.Module):
         )
         self.final_norm = RMSNorm(d)
 
-        # Learned attention pooling combined with [CLS_BIO] for robust sample-level h_bio
+        # Learned attention pooling + signed abundance-modulated pathway readout for sample-level h_bio
         self.pool_gate = nn.Linear(d, 1)
+        sample_in_dim = 3 * d if cfg.use_signed_abundance_pooling else 2 * d
         self.sample_proj = nn.Sequential(
-            nn.Linear(2 * d, d),
+            nn.Linear(sample_in_dim, d),
             RMSNorm(d),
             nn.SiLU(),
             nn.Linear(d, d),
@@ -390,7 +392,14 @@ class ChromaFMModel(nn.Module):
         attn_w = F.softmax(gate_logits, dim=-1).unsqueeze(-1)  # (B, M, 1)
         h_pool = torch.sum(attn_w * z_feat, dim=1)
 
-        h_bio = F.normalize(self.sample_proj(torch.cat([h_cls, h_pool], dim=-1)), p=2, dim=-1)
+        if self.cfg.use_signed_abundance_pooling:
+            # Signed abundance-modulated chemical pathway readout (strictly zero on masked tokens to prevent L1 leakage)
+            abund_eff = torch.where(abundance_mask, torch.zeros_like(abundance), abundance) if abundance_mask is not None else abundance
+            abund_eff = torch.clamp(abund_eff, -6.0, 6.0) / 3.0
+            h_signed = torch.sum(attn_w * (abund_eff.unsqueeze(-1) * z_feat), dim=1)
+            h_bio = F.normalize(self.sample_proj(torch.cat([h_cls, h_pool, h_signed], dim=-1)), p=2, dim=-1)
+        else:
+            h_bio = F.normalize(self.sample_proj(torch.cat([h_cls, h_pool], dim=-1)), p=2, dim=-1)
 
         pred_abund = self.abundance_head(z_feat).squeeze(-1)
         pred_ms2 = F.normalize(self.ms2_distill_head(z_feat), p=2, dim=-1)

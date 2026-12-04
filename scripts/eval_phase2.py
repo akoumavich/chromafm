@@ -130,7 +130,9 @@ def evaluate_checkpoint(
         local_ckpt = Path(checkpoint_path)
 
     ckpt = torch.load(local_ckpt, map_location="cpu", weights_only=False)
-    cfg = ChromaFMConfig(**ckpt["config"])
+    cfg_dict = dict(ckpt["config"])
+    cfg_dict.setdefault("use_signed_abundance_pooling", False)
+    cfg = ChromaFMConfig(**cfg_dict)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
 
