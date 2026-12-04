@@ -31,6 +31,8 @@ class LossWeights:
     qc_invariance: float = 0.25
     study_adversary: float = 0.10
     within_study_phenotype: float = 0.50
+    disjoint_view: float = 1.0
+    anticollapse: float = 0.50
     temperature: float = 0.10
 
 
@@ -297,6 +299,94 @@ def within_study_phenotype_loss(
     return per_anchor[valid_anchor].mean()
 
 
+def disjoint_view_contrastive_loss(
+    h_view_a: torch.Tensor,
+    h_view_b: torch.Tensor,
+    study_int_ids: torch.Tensor,
+    assay_int_ids: torch.Tensor,
+    biospecimen_int_ids: torch.Tensor,
+    is_pooled_qc: torch.Tensor,
+    *,
+    temperature: float = 0.10,
+) -> torch.Tensor:
+    """L7: Self-supervised within-study InfoNCE across two completely disjoint compound halves of each run.
+
+    Simulates multi-method twin retrieval on 100% of studies with zero labels needed: matches
+    Subject i's first 510 compounds to Subject i's OTHER 510 disjoint compounds strictly against
+    other biological subjects in the EXACT SAME (study_id, assay_id).
+    """
+    b = h_view_a.shape[0]
+    if b < 2:
+        return h_view_a.sum() * 0.0
+
+    same_unit = (study_int_ids[:, None] == study_int_ids[None, :]) & (assay_int_ids[:, None] == assay_int_ids[None, :])
+    eye = torch.eye(b, dtype=torch.bool, device=h_view_a.device)
+    valid_bio = biospecimen_int_ids >= 0
+    same_bio = (biospecimen_int_ids[:, None] == biospecimen_int_ids[None, :]) & valid_bio[:, None] & valid_bio[None, :]
+    not_qc = ~is_pooled_qc
+
+    # Anchor must be non-QC; negatives are strictly different subjects in the SAME (study, assay)
+    neg_mask = same_unit & (~eye) & (~same_bio) & not_qc[:, None] & not_qc[None, :]
+    valid_anchor = not_qc & neg_mask.any(dim=1)
+    if not bool(valid_anchor.any()):
+        return h_view_a.sum() * 0.0
+
+    denom_mask = eye | neg_mask
+    inv_temp = 1.0 / max(temperature, 1e-3)
+    sim_ab = (h_view_a @ h_view_b.T) * inv_temp
+    sim_ba = sim_ab.T
+
+    lp_ab = F.log_softmax(sim_ab.masked_fill(~denom_mask, -1e4), dim=-1)
+    lp_ba = F.log_softmax(sim_ba.masked_fill(~denom_mask, -1e4), dim=-1)
+    diag_ab = -torch.diagonal(lp_ab)[valid_anchor]
+    diag_ba = -torch.diagonal(lp_ba)[valid_anchor]
+    return 0.5 * (diag_ab.mean() + diag_ba.mean())
+
+
+def sample_embedding_anticollapse_loss(
+    sample_embeddings: torch.Tensor,
+    study_int_ids: torch.Tensor,
+    biospecimen_int_ids: torch.Tensor,
+    is_pooled_qc: torch.Tensor,
+) -> torch.Tensor:
+    """Hyperspherical uniformity + zero-mean centering + VICReg covariance decorrelation on h_bio.
+
+    Prevents dimensional collapse (effective rank << D) and narrow-cone anisotropy while
+    explicitly excluding same-biospecimen twins and same-study Pooled-QC pairs from repulsion.
+    """
+    n, d = sample_embeddings.shape
+    if n < 3:
+        return sample_embeddings.sum() * 0.0
+
+    h = sample_embeddings.float()
+    # 1. Zero-mean centering on S^{D-1} (eliminates global cone bias)
+    mean_vec = h.mean(dim=0)
+    mean_loss = mean_vec.pow(2).sum()
+
+    # 2. VICReg off-diagonal covariance decorrelation (scaled by sqrt(D) so isotropic variance = 1)
+    z = (h - mean_vec.unsqueeze(0)) * (d**0.5)
+    cov = (z.T @ z) / float(max(n - 1, 1))
+    off_diag = cov - torch.diag(torch.diag(cov))
+    cov_loss = off_diag.pow(2).sum() / float(d)
+
+    # 3. Hyperspherical uniformity over distinct subjects (never repels twins or same-study QCs)
+    eye = torch.eye(n, dtype=torch.bool, device=h.device)
+    same_study = study_int_ids[:, None] == study_int_ids[None, :]
+    both_qc = same_study & is_pooled_qc[:, None] & is_pooled_qc[None, :]
+    valid_bio = biospecimen_int_ids >= 0
+    same_bio = same_study & (biospecimen_int_ids[:, None] == biospecimen_int_ids[None, :]) & valid_bio[:, None] & valid_bio[None, :]
+    distinct_pairs = (~eye) & (~both_qc) & (~same_bio)
+
+    if bool(distinct_pairs.any()):
+        cos = (h @ h.T).clamp(-1.0, 1.0)
+        sq_dist = 2.0 - 2.0 * cos
+        unif_loss = torch.log(torch.exp(-2.0 * sq_dist[distinct_pairs]).mean().clamp(min=1e-8)) + 4.0
+    else:
+        unif_loss = h.sum() * 0.0
+
+    return mean_loss + 0.5 * unif_loss + 0.05 * cov_loss
+
+
 class ChromaFMMultiTaskLoss(nn.Module):
     """Combined Phase 2 loss module returning (total_loss, scalar_metrics)."""
 
@@ -323,6 +413,8 @@ class ChromaFMMultiTaskLoss(nn.Module):
         ms2_target_vals: torch.Tensor | None = None,
         align_cluster_ids: torch.Tensor | None = None,
         mz: torch.Tensor | None = None,
+        h_view_a: torch.Tensor | None = None,
+        h_view_b: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         l_abund = masked_abundance_loss(out.pred_abundance, target_abundance, abundance_mask, token_mask)
         l_ms2 = ms2_distillation_loss(
@@ -358,6 +450,30 @@ class ChromaFMMultiTaskLoss(nn.Module):
             phenotype_int_ids,
             temperature=self.w.temperature,
         )
+        if h_view_a is not None and h_view_b is not None:
+            l_view = disjoint_view_contrastive_loss(
+                h_view_a,
+                h_view_b,
+                study_int_ids,
+                assay_int_ids,
+                biospecimen_int_ids,
+                is_pooled_qc,
+                temperature=self.w.temperature,
+            )
+            # Combine main + disjoint views (3B samples!) for rock-solid covariance estimation
+            h_reg = torch.cat([out.sample_embedding, h_view_a, h_view_b], dim=0)
+            s_reg = torch.cat([study_int_ids, study_int_ids, study_int_ids], dim=0)
+            q_reg = torch.cat([is_pooled_qc, is_pooled_qc, is_pooled_qc], dim=0)
+            # Tag distinct runs uniquely when biospecimen_id == -1 so (h_bio_i, h_a_i, h_b_i) don't repel each other!
+            run_ids = torch.arange(out.sample_embedding.shape[0], device=h_reg.device, dtype=torch.long)
+            fallback_bio = torch.where(biospecimen_int_ids >= 0, biospecimen_int_ids, run_ids + 1_000_000)
+            b_reg = torch.cat([fallback_bio, fallback_bio, fallback_bio], dim=0)
+            l_reg = sample_embedding_anticollapse_loss(h_reg, s_reg, b_reg, q_reg)
+        else:
+            l_view = out.sample_embedding.sum() * 0.0
+            l_reg = sample_embedding_anticollapse_loss(
+                out.sample_embedding, study_int_ids, biospecimen_int_ids, is_pooled_qc
+            )
 
         total = (
             self.w.masked_abundance * l_abund
@@ -367,8 +483,15 @@ class ChromaFMMultiTaskLoss(nn.Module):
             + self.w.qc_invariance * l_qc
             + self.w.study_adversary * l_adv
             + self.w.within_study_phenotype * l_pheno
+            + self.w.disjoint_view * l_view
+            + self.w.anticollapse * l_reg
         )
-        vals = torch.stack([total, l_abund, l_ms2, l_align, l_twin, l_qc, l_adv, l_pheno]).detach().float().tolist()
+        vals = (
+            torch.stack([total, l_abund, l_ms2, l_align, l_twin, l_qc, l_adv, l_pheno, l_view, l_reg])
+            .detach()
+            .float()
+            .tolist()
+        )
         metrics = {
             "loss_total": float(vals[0]),
             "loss_abund": float(vals[1]),
@@ -378,5 +501,7 @@ class ChromaFMMultiTaskLoss(nn.Module):
             "loss_qc": float(vals[5]),
             "loss_adv": float(vals[6]),
             "loss_pheno": float(vals[7]),
+            "loss_view": float(vals[8]),
+            "loss_reg": float(vals[9]),
         }
         return total, metrics

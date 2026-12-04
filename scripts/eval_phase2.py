@@ -245,6 +245,9 @@ def _finetune_single_split(
     final_norm = copy.deepcopy(model.final_norm).to(device).train()
     pool_gate = copy.deepcopy(model.pool_gate).to(device).train()
     sample_proj = copy.deepcopy(model.sample_proj).to(device).train()
+    n_q = int(getattr(model, "n_pool_queries", 1))
+    q_proj_w = nn.Parameter(model.query_proj_w.detach().clone().to(device)) if model.query_proj_w is not None else None
+    q_proj_b = nn.Parameter(model.query_proj_b.detach().clone().to(device)) if model.query_proj_b is not None else None
     head = nn.Linear(model.cfg.d_model, n_classes).to(device)
     use_signed = bool(model.cfg.use_signed_abundance_pooling)
     all_valid = bool(cached["all_valid"].item())
@@ -254,6 +257,7 @@ def _finetune_single_split(
         + list(final_norm.parameters())
         + list(pool_gate.parameters())
         + list(sample_proj.parameters())
+        + ([q_proj_w, q_proj_b] if (q_proj_w is not None and q_proj_b is not None) else [])
         + list(head.parameters())
     )
     opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.05)
@@ -272,16 +276,29 @@ def _finetune_single_split(
         z_feat = h[:, 2:, :]
         dqs_sub = cached["dqs"][idx_t]
         tmask_sub = cached["token_mask"][idx_t]
-        gate_logits = pool_gate(z_feat).squeeze(-1) + torch.log(torch.clamp(dqs_sub, min=0.05))
-        gate_logits = gate_logits.masked_fill(~tmask_sub, -1e4)
-        attn_w = F.softmax(gate_logits, dim=-1).unsqueeze(-1)
-        h_pool = torch.sum(attn_w * z_feat, dim=1)
-        if use_signed:
-            abund_eff = torch.clamp(cached["abundance"][idx_t], -6.0, 6.0) / 3.0
-            h_signed = torch.sum(attn_w * (abund_eff.unsqueeze(-1) * z_feat), dim=1)
-            h_bio = F.normalize(sample_proj(torch.cat([h_cls, h_pool, h_signed], dim=-1)), p=2, dim=-1)
+        gate_logits = pool_gate(z_feat) + torch.log(torch.clamp(dqs_sub, min=0.05)).unsqueeze(-1)
+        gate_logits = gate_logits.masked_fill(~tmask_sub.unsqueeze(-1), -1e4)
+        attn_w = F.softmax(gate_logits, dim=1)
+        if n_q == 1:
+            h_pool = torch.sum(attn_w * z_feat, dim=1)
+            if use_signed:
+                abund_eff = torch.clamp(cached["abundance"][idx_t], -6.0, 6.0) / 3.0
+                h_signed = torch.sum(attn_w * (abund_eff.unsqueeze(-1) * z_feat), dim=1)
+                h_bio = F.normalize(sample_proj(torch.cat([h_cls, h_pool, h_signed], dim=-1)), p=2, dim=-1)
+            else:
+                h_bio = F.normalize(sample_proj(torch.cat([h_cls, h_pool], dim=-1)), p=2, dim=-1)
         else:
-            h_bio = F.normalize(sample_proj(torch.cat([h_cls, h_pool], dim=-1)), p=2, dim=-1)
+            aw_t = attn_w.transpose(1, 2)
+            h_pool_k = torch.bmm(aw_t, z_feat)
+            if use_signed:
+                abund_eff = torch.clamp(cached["abundance"][idx_t], -6.0, 6.0) / 3.0
+                h_signed_k = torch.bmm(aw_t, abund_eff.unsqueeze(-1) * z_feat)
+                q_in = torch.cat([h_pool_k, h_signed_k], dim=-1)
+            else:
+                q_in = h_pool_k
+            assert q_proj_w is not None and q_proj_b is not None
+            q_flat = F.silu(torch.einsum("bkc,kco->bko", q_in, q_proj_w) + q_proj_b).reshape(h_cls.shape[0], -1)
+            h_bio = F.normalize(sample_proj(torch.cat([h_cls, q_flat], dim=-1)), p=2, dim=-1)
         return head(h_bio)
 
     bs = min(32, len(tr))
@@ -429,6 +446,7 @@ def evaluate_checkpoint(
     ckpt = torch.load(local_ckpt, map_location="cpu", weights_only=False)
     cfg_dict = dict(ckpt["config"])
     cfg_dict.setdefault("use_signed_abundance_pooling", False)
+    cfg_dict.setdefault("n_pool_queries", 1)
     cfg = ChromaFMConfig(**cfg_dict)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
@@ -701,6 +719,16 @@ def evaluate_checkpoint(
                 ),
             }
 
+    xc = embs.astype(np.float64) - np.mean(embs, axis=0, keepdims=True)
+    _, sv, _ = np.linalg.svd(xc, full_matrices=False)
+    s2 = sv**2
+    tot_s2 = float(np.sum(s2))
+    erank = 0.0
+    if tot_s2 > 1e-12:
+        p = s2 / tot_s2
+        p_pos = p[p > 1e-12]
+        erank = round(float(np.exp(-np.sum(p_pos * np.log(p_pos)))), 2)
+
     return {
         "split": split,
         "n_runs": len(ds),
@@ -714,6 +742,7 @@ def evaluate_checkpoint(
             "multi_method_twin_mrr": round(twin_mrr / float(twin_n), 4) if twin_n > 0 else None,
             "multi_method_twin_n": twin_n,
             "study_cosine_silhouette": _study_silhouette_cosine(embs, studies),
+            "h_bio_effective_rank": erank,
         },
         "goal3_summary": align_summary,
         "goal3_zero_shot_cross_study_alignment": align_results,

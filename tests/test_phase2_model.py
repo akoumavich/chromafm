@@ -430,3 +430,61 @@ def test_sparse_ms2_head_and_pruned_l3_equivalence() -> None:
         out_sparse.feature_embeddings, cids, torch.tensor([0, 0, 1, 1]), tok_mask, mz=mz
     )
     assert torch.isfinite(l3_hard) and float(l3_hard.item()) > 0.0
+
+
+def test_multiquery_pooling_disjoint_view_and_anticollapse_losses() -> None:
+    """Verify K=8 pathway readout, L7 disjoint-half InfoNCE, and anti-collapse penalize rank collapse."""
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+
+    from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
+    from chromafm.model.losses import (
+        disjoint_view_contrastive_loss,
+        sample_embedding_anticollapse_loss,
+    )
+
+    torch.manual_seed(11)
+    cfg = ChromaFMConfig.preset("tiny", ms2_embed_dim=32, n_studies_adv=8, iso_dim=12)
+    cfg.n_pool_queries = 8
+    model = ChromaFMModel(cfg)
+    assert model.query_proj_w is not None and model.query_proj_w.shape[0] == 8
+
+    b, m = 8, 16
+    out_a = model(
+        mz=torch.linspace(120.0, 700.0, m).unsqueeze(0).repeat(b, 1),
+        kmd=torch.zeros(b, m),
+        relative_rt=torch.linspace(0.05, 0.95, m).unsqueeze(0).repeat(b, 1),
+        abundance=torch.randn(b, m),
+        dqs=torch.full((b, m), 0.9),
+        eic_patches=torch.rand(b, m, 32),
+        iso_features=torch.zeros(b, m, 12),
+        token_mask=torch.ones((b, m), dtype=torch.bool),
+        analyzer_id=torch.zeros(b, dtype=torch.long),
+        polarity_id=torch.zeros(b, dtype=torch.long),
+        chrom_id=torch.zeros(b, dtype=torch.long),
+        compute_ms2=False,
+    )
+    assert out_a.sample_embedding.shape == (b, cfg.d_model)
+
+    sids = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.long)
+    aids = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.long)
+    bids = torch.full((b,), -1, dtype=torch.long)
+    is_qc = torch.tensor([False, False, False, True, False, False, False, False])
+
+    h_b = F.normalize(out_a.sample_embedding + 0.05 * torch.randn_like(out_a.sample_embedding), p=2, dim=-1)
+    l_view = disjoint_view_contrastive_loss(out_a.sample_embedding, h_b, sids, aids, bids, is_qc)
+    assert torch.isfinite(l_view) and float(l_view.item()) > 0.0
+
+    # Anti-collapse loss MUST strongly penalize a collapsed 1D cone relative to orthogonal vectors
+    collapsed = F.normalize(torch.ones((16, 32)) + 0.01 * torch.randn(16, 32), p=2, dim=-1)
+    iso_mat, _ = torch.linalg.qr(torch.randn(32, 32))
+    isotropic = F.normalize(iso_mat[:16], p=2, dim=-1)
+    s16 = torch.arange(16, dtype=torch.long) // 4
+    b16 = torch.full((16,), -1, dtype=torch.long)
+    q16 = torch.zeros(16, dtype=torch.bool)
+    l_col = sample_embedding_anticollapse_loss(collapsed, s16, b16, q16)
+    l_iso = sample_embedding_anticollapse_loss(isotropic, s16, b16, q16)
+    assert float(l_col.item()) > float(l_iso.item()) + 1.0
+
+    (l_view + sample_embedding_anticollapse_loss(out_a.sample_embedding, sids, bids, is_qc)).backward()
+    assert model.query_proj_w.grad is not None and torch.isfinite(model.query_proj_w.grad).all()

@@ -197,7 +197,69 @@ def evaluate_heldout_studies(
         metrics["val_twin_r1"] = round(twin_hits / float(twin_total), 4)
         metrics["val_twin_n"] = float(twin_total)
 
+    # 3. Held-out h_bio effective rank (monitors dimensional collapse live!)
+    if len(embs) >= 4:
+        xc = embs.astype(np.float64) - np.mean(embs, axis=0, keepdims=True)
+        _, sv, _ = np.linalg.svd(xc, full_matrices=False)
+        s2 = sv**2
+        tot_s2 = float(np.sum(s2))
+        if tot_s2 > 1e-12:
+            p = s2 / tot_s2
+            p_pos = p[p > 1e-12]
+            metrics["val_erank"] = round(float(np.exp(-np.sum(p_pos * np.log(p_pos)))), 1)
+
     return metrics
+
+
+def _disjoint_half_len(m: int) -> int:
+    """Compute largest 8-aligned half length `m_half` so (m_half + 2) % 8 == 0 and 2 * m_half <= m."""
+    half = m // 2
+    if half <= 6:
+        return max(1, half)
+    # Round down so (m_half + 2) is divisible by 8 (e.g. 1022 -> 510 -> seq_len 512!)
+    return max(6, ((half + 2) // 8) * 8 - 2)
+
+
+def _gather_disjoint_views(
+    batch_dev: dict[str, torch.Tensor],
+    *,
+    all_valid_parent: bool,
+) -> tuple[dict[str, torch.Tensor], bool]:
+    """Split each run's valid compounds into 2 completely disjoint halves stacked into a (2B, m_half) batch."""
+    mz = batch_dev["mz"]
+    tmask = batch_dev["token_mask"]
+    b, m = mz.shape
+    m_half = _disjoint_half_len(m)
+
+    # Put valid tokens first in random per-sample order, padded tokens last -> alternating even/odd split!
+    rand_key = torch.rand((b, m), device=mz.device, dtype=torch.float32) + (~tmask).float() * 2.0
+    perm = torch.argsort(rand_key, dim=1)
+    idx_a = perm[:, 0 : 2 * m_half : 2]  # (B, m_half)
+    idx_b = perm[:, 1 : 2 * m_half : 2]  # (B, m_half)
+    idx_2b = torch.cat([idx_a, idx_b], dim=0)  # (2B, m_half)
+
+    def _g2(t: torch.Tensor) -> torch.Tensor:
+        t2 = torch.cat([t, t], dim=0)
+        return torch.gather(t2, 1, idx_2b)
+
+    def _g3(t: torch.Tensor) -> torch.Tensor:
+        t2 = torch.cat([t, t], dim=0)
+        return torch.gather(t2, 1, idx_2b.unsqueeze(-1).expand(-1, -1, t.shape[-1]))
+
+    view_batch = {
+        "mz": _g2(mz),
+        "kmd": _g2(batch_dev["kmd"]),
+        "relative_rt": _g2(batch_dev["relative_rt"]),
+        "abundance": _g2(batch_dev["abundance"]),
+        "dqs": _g2(batch_dev["dqs"]),
+        "eic_patches": _g3(batch_dev["eic_patches"]),
+        "iso_features": _g3(batch_dev["iso_features"]),
+        "token_mask": _g2(tmask),
+        "analyzer_id": torch.cat([batch_dev["analyzer_id"], batch_dev["analyzer_id"]], dim=0),
+        "polarity_id": torch.cat([batch_dev["polarity_id"], batch_dev["polarity_id"]], dim=0),
+        "chrom_id": torch.cat([batch_dev["chrom_id"], batch_dev["chrom_id"]], dim=0),
+    }
+    return view_batch, all_valid_parent
 
 
 def main() -> None:
@@ -218,6 +280,8 @@ def main() -> None:
     parser.add_argument("--weight-decay", type=float, default=0.05)
     parser.add_argument("--mask-ratio", type=float, default=0.15)
     parser.add_argument("--grl-max", type=float, default=0.15, help="Max GRL study-adversary lambda (kept gentle to preserve subject identity).")
+    parser.add_argument("--n-pool-queries", type=int, default=8, help="Number of learned multi-pathway sample pooling queries.")
+    parser.add_argument("--no-disjoint-views", action="store_true", help="Disable L7 disjoint-compound-half self-supervision.")
     parser.add_argument("--eval-every", type=int, default=2, help="Run held-out validation every N epochs (always runs on epoch 1 & last).")
     parser.add_argument("--num-workers", type=int, default=2, help="DataLoader worker processes (with persistent LRU cache).")
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile kernel fusion on CUDA.")
@@ -292,10 +356,12 @@ def main() -> None:
         n_studies_adv=max(64, len(train_ds.study_to_int) + 16),
         iso_dim=iso_dim,
     )
+    cfg.n_pool_queries = max(1, int(args.n_pool_queries))
     model = ChromaFMModel(cfg).to(device)
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(
-        f"ChromaFMModel ({args.preset}): {n_params / 1e6:.2f}M trainable parameters | ms2_dim={ms2_dim} | iso_dim={iso_dim}",
+        f"ChromaFMModel ({args.preset}): {n_params / 1e6:.2f}M trainable parameters | "
+        f"ms2_dim={ms2_dim} | iso_dim={iso_dim} | pool_queries={cfg.n_pool_queries}",
         flush=True,
     )
     raw_model = model
@@ -312,9 +378,13 @@ def main() -> None:
                 if Path(cand_inc, "cuda.h").exists():
                     os.environ["CPATH"] = cand_inc
                     break
-        # Compile the static-shape tokenizer + Transformer backbone (avoids dynamic Inductor CantSplit
-        # bugs and variable-length sparse MS2 recompilations while fusing >95% of GPU compute).
-        model._compiled_backbone = torch.compile(model.encode_backbone)  # type: ignore[attr-defined]
+        # Compile static-shape backbones for full M and disjoint-half M_half (zero dynamic CantSplit bugs).
+        rem = (args.max_tokens + 2) % 8
+        padded_m = args.max_tokens if rem == 0 else args.max_tokens + (8 - rem)
+        compiled_map = {padded_m: torch.compile(model.encode_backbone)}
+        if not args.no_disjoint_views and padded_m >= 16:
+            compiled_map[_disjoint_half_len(padded_m)] = torch.compile(model.encode_backbone)
+        model._compiled_backbones = compiled_map  # type: ignore[attr-defined]
 
     criterion = ChromaFMMultiTaskLoss(LossWeights())
     adam_kwargs: dict[str, object] = {"lr": args.lr, "weight_decay": args.weight_decay, "betas": (0.9, 0.95)}
@@ -399,6 +469,29 @@ def main() -> None:
                     ms2_tok_idx=batch_dev["ms2_tok_idx"] if has_ms2 else None,
                     compute_ms2=has_ms2,
                 )
+                h_view_a: torch.Tensor | None = None
+                h_view_b: torch.Tensor | None = None
+                if not args.no_disjoint_views and batch_dev["mz"].shape[1] >= 16:
+                    v_dev, v_all_valid = _gather_disjoint_views(batch_dev, all_valid_parent=all_valid)
+                    v_out = model(
+                        mz=v_dev["mz"],
+                        kmd=v_dev["kmd"],
+                        relative_rt=v_dev["relative_rt"],
+                        abundance=v_dev["abundance"],
+                        dqs=v_dev["dqs"],
+                        eic_patches=v_dev["eic_patches"],
+                        iso_features=v_dev["iso_features"],
+                        token_mask=v_dev["token_mask"],
+                        analyzer_id=v_dev["analyzer_id"],
+                        polarity_id=v_dev["polarity_id"],
+                        chrom_id=v_dev["chrom_id"],
+                        abundance_mask=None,
+                        grl_lambda=0.0,
+                        all_valid=v_all_valid,
+                        compute_ms2=False,
+                    )
+                    h_view_a, h_view_b = v_out.sample_embedding.chunk(2, dim=0)
+
                 loss, m_dict = criterion(
                     out,
                     target_abundance=batch_dev["abundance"],
@@ -414,6 +507,8 @@ def main() -> None:
                     ms2_target_vals=batch_dev["ms2_target_vals"],
                     align_cluster_ids=batch_dev["align_cluster_ids"],
                     mz=batch_dev["mz"],
+                    h_view_a=h_view_a,
+                    h_view_b=h_view_b,
                 )
 
             loss.backward()
@@ -438,16 +533,19 @@ def main() -> None:
         print(
             f"[Epoch {epoch:03d}/{args.epochs:03d}] {row['epoch_sec']:.1f}s | "
             f"tot={row['loss_total']:.3f} abund={row['loss_abund']:.3f} ms2={row['loss_ms2']:.3f} "
-            f"align={row['loss_align']:.3f} twin={row['loss_twin']:.3f} qc={row['loss_qc']:.3f} pheno={row['loss_pheno']:.3f} | "
+            f"align={row['loss_align']:.3f} twin={row['loss_twin']:.3f} view={row['loss_view']:.3f} "
+            f"reg={row['loss_reg']:.3f} qc={row['loss_qc']:.3f} pheno={row['loss_pheno']:.3f} | "
             f"val={val_m}",
             flush=True,
         )
 
         if do_eval:
+            erank_bonus = min(float(val_m.get("val_erank", 0.0)) / 40.0, 1.0)
             val_score = (
                 float(val_m.get("val_masked_r2", -row["loss_total"]))
-                + 1.0 * float(val_m.get("val_twin_r1", 0.0))
-                + 0.25 * float(val_m.get("val_qc_cosine", 0.0))
+                + 1.5 * float(val_m.get("val_twin_r1", 0.0))
+                + 0.10 * float(val_m.get("val_qc_cosine", 0.0))
+                + 0.15 * erank_bonus
             )
             if math.isfinite(val_score) and val_score >= best_val_r2:
                 best_val_r2 = val_score

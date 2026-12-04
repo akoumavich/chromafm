@@ -33,6 +33,7 @@ class ChromaFMConfig:
     n_mass_freqs: int = 64
     n_rt_freqs: int = 16
     use_signed_abundance_pooling: bool = True
+    n_pool_queries: int = 8
 
     @classmethod
     def preset(
@@ -318,9 +319,20 @@ class ChromaFMModel(nn.Module):
         )
         self.final_norm = RMSNorm(d)
 
-        # Learned attention pooling + signed abundance-modulated pathway readout for sample-level h_bio
-        self.pool_gate = nn.Linear(d, 1)
-        sample_in_dim = 3 * d if cfg.use_signed_abundance_pooling else 2 * d
+        # Learned multi-query pathway attention pooling + signed abundance-modulated readout for h_bio
+        self.n_pool_queries = max(1, int(cfg.n_pool_queries))
+        self.pool_gate = nn.Linear(d, self.n_pool_queries)
+        if self.n_pool_queries > 1:
+            q_in = 2 * d if cfg.use_signed_abundance_pooling else d
+            q_out = max(16, (2 * d) // self.n_pool_queries)
+            self.query_proj_w = nn.Parameter(torch.empty(self.n_pool_queries, q_in, q_out))
+            self.query_proj_b = nn.Parameter(torch.zeros(self.n_pool_queries, q_out))
+            nn.init.normal_(self.query_proj_w, std=1.0 / math.sqrt(q_in))
+            sample_in_dim = d + self.n_pool_queries * q_out
+        else:
+            self.query_proj_w = None
+            self.query_proj_b = None
+            sample_in_dim = 3 * d if cfg.use_signed_abundance_pooling else 2 * d
         self.sample_proj = nn.Sequential(
             nn.Linear(sample_in_dim, d),
             RMSNorm(d),
@@ -385,6 +397,54 @@ class ChromaFMModel(nn.Module):
         h = self.final_norm(h)
         return h[:, 0, :], h[:, 2:, :]
 
+    def pool_sample(
+        self,
+        h_cls: torch.Tensor,
+        z_feat: torch.Tensor,
+        dqs: torch.Tensor,
+        token_mask: torch.Tensor,
+        abundance: torch.Tensor,
+        abundance_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Pool contextualized feature tokens into L2-normalized sample embedding h_bio (supports K>=1 pathway queries)."""
+        dqs_bias = torch.log(torch.clamp(dqs, min=0.05)).unsqueeze(-1)  # (B, M, 1)
+        gate_logits = self.pool_gate(z_feat) + dqs_bias  # (B, M, K)
+        gate_logits = gate_logits.masked_fill(~token_mask.unsqueeze(-1), -1e4)
+        attn_w = F.softmax(gate_logits, dim=1)  # (B, M, K)
+
+        if self.n_pool_queries == 1:
+            aw = attn_w  # (B, M, 1)
+            h_pool = torch.sum(aw * z_feat, dim=1)
+            if self.cfg.use_signed_abundance_pooling:
+                abund_eff = (
+                    torch.where(abundance_mask, torch.zeros_like(abundance), abundance)
+                    if abundance_mask is not None
+                    else abundance
+                )
+                abund_eff = torch.clamp(abund_eff, -6.0, 6.0) / 3.0
+                h_signed = torch.sum(aw * (abund_eff.unsqueeze(-1) * z_feat), dim=1)
+                return F.normalize(self.sample_proj(torch.cat([h_cls, h_pool, h_signed], dim=-1)), p=2, dim=-1)
+            return F.normalize(self.sample_proj(torch.cat([h_cls, h_pool], dim=-1)), p=2, dim=-1)
+
+        # Multi-query pathway pooling: (B, K, D) distinct chemical-pathway readouts
+        aw_t = attn_w.transpose(1, 2)  # (B, K, M)
+        h_pool_k = torch.bmm(aw_t, z_feat)  # (B, K, D)
+        if self.cfg.use_signed_abundance_pooling:
+            abund_eff = (
+                torch.where(abundance_mask, torch.zeros_like(abundance), abundance)
+                if abundance_mask is not None
+                else abundance
+            )
+            abund_eff = torch.clamp(abund_eff, -6.0, 6.0) / 3.0
+            h_signed_k = torch.bmm(aw_t, abund_eff.unsqueeze(-1) * z_feat)  # (B, K, D)
+            q_in = torch.cat([h_pool_k, h_signed_k], dim=-1)  # (B, K, 2D)
+        else:
+            q_in = h_pool_k
+        assert self.query_proj_w is not None and self.query_proj_b is not None
+        q_out = torch.einsum("bkc,kco->bko", q_in, self.query_proj_w) + self.query_proj_b  # (B, K, q_out)
+        q_flat = F.silu(q_out).reshape(h_cls.shape[0], -1)
+        return F.normalize(self.sample_proj(torch.cat([h_cls, q_flat], dim=-1)), p=2, dim=-1)
+
     def forward(
         self,
         *,
@@ -411,8 +471,12 @@ class ChromaFMModel(nn.Module):
         else:
             all_valid_flag = bool(all_valid)
 
-        compiled_bb = getattr(self, "_compiled_backbone", None)
-        backbone_fn = compiled_bb if (compiled_bb is not None and self.training) else self.encode_backbone
+        compiled_map = getattr(self, "_compiled_backbones", None)
+        backbone_fn = (
+            compiled_map.get(int(mz.shape[1]), self.encode_backbone)
+            if (compiled_map is not None and self.training)
+            else self.encode_backbone
+        )
         h_cls, z_feat = backbone_fn(
             mz,
             kmd,
@@ -429,20 +493,7 @@ class ChromaFMModel(nn.Module):
             all_valid_flag,
         )
 
-        # DQS-informed attention pooling over valid feature tokens
-        gate_logits = self.pool_gate(z_feat).squeeze(-1) + torch.log(torch.clamp(dqs, min=0.05))
-        gate_logits = gate_logits.masked_fill(~token_mask, -1e4)
-        attn_w = F.softmax(gate_logits, dim=-1).unsqueeze(-1)  # (B, M, 1)
-        h_pool = torch.sum(attn_w * z_feat, dim=1)
-
-        if self.cfg.use_signed_abundance_pooling:
-            # Signed abundance-modulated chemical pathway readout (strictly zero on masked tokens to prevent L1 leakage)
-            abund_eff = torch.where(abundance_mask, torch.zeros_like(abundance), abundance) if abundance_mask is not None else abundance
-            abund_eff = torch.clamp(abund_eff, -6.0, 6.0) / 3.0
-            h_signed = torch.sum(attn_w * (abund_eff.unsqueeze(-1) * z_feat), dim=1)
-            h_bio = F.normalize(self.sample_proj(torch.cat([h_cls, h_pool, h_signed], dim=-1)), p=2, dim=-1)
-        else:
-            h_bio = F.normalize(self.sample_proj(torch.cat([h_cls, h_pool], dim=-1)), p=2, dim=-1)
+        h_bio = self.pool_sample(h_cls, z_feat, dqs, token_mask, abundance, abundance_mask)
 
         pred_abund = self.abundance_head(z_feat).squeeze(-1)
         if not compute_ms2:
