@@ -100,9 +100,10 @@ def evaluate_heldout_studies(
     model.eval()
     loader = DataLoader(
         dataset,
-        batch_size=batch_size,
+        batch_size=max(batch_size, 32),
         shuffle=False,
         collate_fn=make_collate_fn(dataset, mask_ratio=0.15, ms2_embed_dim=ms2_embed_dim, training=True),
+        pin_memory=device.type == "cuda",
     )
 
     preds_all: list[np.ndarray] = []
@@ -212,6 +213,8 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=0.05)
     parser.add_argument("--mask-ratio", type=float, default=0.15)
+    parser.add_argument("--num-workers", type=int, default=2, help="DataLoader worker processes (with persistent LRU cache).")
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile kernel fusion on CUDA.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--synthetic-smoke", action="store_true", help="Run fast synthetic multi-study smoke test.")
     args = parser.parse_args()
@@ -221,7 +224,11 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    print(f"Device: {device} | bf16={use_bf16} | preset={args.preset}", flush=True)
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    print(f"Device: {device} | bf16={use_bf16} | preset={args.preset} | compile={args.compile}", flush=True)
 
     if args.synthetic_smoke:
         full_ds = _make_synthetic_dataset()
@@ -277,9 +284,15 @@ def main() -> None:
     model = ChromaFMModel(cfg).to(device)
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"ChromaFMModel ({args.preset}): {n_params / 1e6:.2f}M trainable parameters | ms2_dim={ms2_dim}", flush=True)
+    raw_model = model
+    if args.compile and device.type == "cuda":
+        model = torch.compile(model)  # type: ignore[assignment]
 
     criterion = ChromaFMMultiTaskLoss(LossWeights())
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.95))
+    adam_kwargs: dict[str, object] = {"lr": args.lr, "weight_decay": args.weight_decay, "betas": (0.9, 0.95)}
+    if device.type == "cuda":
+        adam_kwargs["fused"] = True
+    optimizer = torch.optim.AdamW(model.parameters(), **adam_kwargs)
 
     sampler = StudyAwareBatchSampler(
         train_ds,
@@ -288,6 +301,7 @@ def main() -> None:
         batches_per_epoch=args.batches_per_epoch if args.batches_per_epoch > 0 else None,
         seed=args.seed,
     )
+    nw = max(0, args.num_workers) if not args.synthetic_smoke else 0
     train_loader = DataLoader(
         train_ds,
         batch_sampler=sampler,
@@ -298,7 +312,9 @@ def main() -> None:
             alignment_cluster_map=align_cluster_map,
             training=True,
         ),
-        num_workers=0,
+        num_workers=nw,
+        pin_memory=device.type == "cuda",
+        persistent_workers=nw > 0,
     )
 
     total_steps = max(1, args.epochs * len(train_loader))
@@ -387,13 +403,13 @@ def main() -> None:
         )
 
         val_score = float(val_m.get("val_masked_r2", -row["loss_total"])) + 0.5 * float(val_m.get("val_twin_r1", 0.0))
-        if val_score >= best_val_r2:
+        if math.isfinite(val_score) and val_score >= best_val_r2:
             best_val_r2 = val_score
             ckpt_path = out_dir / "chromafm_best.pt"
             torch.save(
                 {
                     "config": asdict(cfg),
-                    "model_state_dict": model.state_dict(),
+                    "model_state_dict": raw_model.state_dict(),
                     "epoch": epoch,
                     "metrics": row,
                     "splits": {k: sorted(v) for k, v in splits.items()},

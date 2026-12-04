@@ -252,7 +252,13 @@ class SetTransformerBlock(nn.Module):
         self.norm2 = RMSNorm(d_model)
         self.ffn = SwiGLUFFN(d_model, ffn_mult, dropout)
 
-    def forward(self, x: torch.Tensor, key_valid_mask: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        key_valid_mask: torch.Tensor,
+        *,
+        all_valid: bool = False,
+    ) -> torch.Tensor:
         """x: (B, L, D), key_valid_mask: (B, L) bool where True = valid token."""
         b, seq_len, d = x.shape
         h = self.norm1(x)
@@ -262,8 +268,8 @@ class SetTransformerBlock(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        # Broadcastable boolean attention mask (B, 1, 1, L) where True = attend
-        attn_mask = key_valid_mask[:, None, None, :]
+        # Passing attn_mask=None when all tokens are valid unlocks hardware FlashAttention-2 on CUDA!
+        attn_mask = None if all_valid else key_valid_mask[:, None, None, :]
         out = F.scaled_dot_product_attention(
             q,
             k,
@@ -353,10 +359,11 @@ class ChromaFMModel(nn.Module):
 
         prefix_valid = torch.ones((b, 2), dtype=torch.bool, device=token_mask.device)
         full_mask = torch.cat([prefix_valid, token_mask], dim=1)
+        all_valid = bool(token_mask.all().item()) if not torch.compiler.is_compiling() else False
 
         h = seq
         for blk in self.blocks:
-            h = blk(h, full_mask)
+            h = blk(h, full_mask, all_valid=all_valid)
         h = self.final_norm(h)
 
         h_cls = h[:, 0, :]  # (B, D)

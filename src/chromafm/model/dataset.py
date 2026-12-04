@@ -344,7 +344,7 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
         index_entries: list[RunIndexEntry],
         *,
         ms2_dim: int = 1024,
-        max_cached_assays: int = 32,
+        max_cached_assays: int = 160,
     ) -> None:
         self.samples = []
         self.index_entries = list(index_entries)
@@ -362,7 +362,7 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
         max_tokens: int = 1024,
         min_dqs: float = 0.35,
         token_cache_dir: Path | str = "/tmp/chromafm_token_shards",
-        max_cached_assays: int = 32,
+        max_cached_assays: int = 160,
     ) -> DiskBackedChromaFMDataset:
         troot = Path(token_cache_dir)
         troot.mkdir(parents=True, exist_ok=True)
@@ -375,7 +375,7 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
             if allowed_studies is None or adir.name.split("__", 1)[0] in allowed_studies
         ]
         for idx_a, adir in enumerate(selected_dirs, start=1):
-            shard_p = troot / f"{adir.name}_m{max_tokens}_d{int(round(min_dqs * 100))}.pt"
+            shard_p = troot / f"{adir.name}_m{max_tokens}_d{int(round(min_dqs * 100))}_v2.pt"
 
             # Rebuild token shard if missing or older than updated features/ms2_embeddings
             src_mtime = max(
@@ -551,7 +551,7 @@ def make_collate_fn(
         abund_mask = torch.zeros((b, max_m), dtype=torch.bool)
         align_cids = torch.full((b, max_m), -1, dtype=torch.long)
 
-        target_ms2 = torch.zeros((b, max_m, ms2_embed_dim), dtype=torch.float32)
+        target_ms2 = torch.zeros((b, max_m, ms2_embed_dim), dtype=torch.float16)
         ms2_mask = torch.zeros((b, max_m), dtype=torch.bool)
 
         analyzer_id = torch.zeros(b, dtype=torch.long)
@@ -586,7 +586,7 @@ def make_collate_fn(
             if s.paired_ms2_embeddings is not None and s.paired_ms2_mask is not None:
                 d_in = int(s.paired_ms2_embeddings.shape[1])
                 if d_in == ms2_embed_dim:
-                    target_ms2[i, :m] = torch.from_numpy(s.paired_ms2_embeddings.astype(np.float32, copy=False))
+                    target_ms2[i, :m] = torch.from_numpy(s.paired_ms2_embeddings.astype(np.float16, copy=False))
                     ms2_mask[i, :m] = torch.from_numpy(s.paired_ms2_mask.astype(bool, copy=False))
 
             if alignment_cluster_map and s.feature_ids:

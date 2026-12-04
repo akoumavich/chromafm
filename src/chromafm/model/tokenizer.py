@@ -188,7 +188,8 @@ def tokenize_extracted_assay(
     n_total_feats = len(feat_df)
     del feat_df
 
-    # Load 32-pt EIC patches directly in compact float16 (cast only <=max_tokens slice per sample).
+    # Load 32-pt EIC patches and normalize to [0, 1] in float32 BEFORE storing as float16
+    # (prevents float16 overflow -> inf -> NaN on raw unnormalized float32 intensity patches).
     patches_all: np.ndarray | None = None
     patches_path = adir / "eic_patches.npz"
     if patches_path.exists():
@@ -196,7 +197,13 @@ def tokenize_extracted_assay(
             if "eic_patches" in npz:
                 raw_p = npz["eic_patches"]
                 if raw_p.shape[0] == n_total_feats and raw_p.shape[1] == len(sample_ids):
-                    patches_all = np.asarray(raw_p[keep_idx], dtype=np.float16)
+                    sub_p = np.asarray(raw_p[keep_idx], dtype=np.float32)
+                    sub_p = np.nan_to_num(sub_p, nan=0.0, posinf=0.0, neginf=0.0)
+                    pmax = np.max(sub_p, axis=-1, keepdims=True)
+                    sub_p = np.where(pmax > 0.0, sub_p / np.maximum(pmax, 1e-12), 0.0)
+                    patches_all = np.clip(sub_p, 0.0, 1.0).astype(np.float16)
+                    del sub_p
+                del raw_p
 
     # Load enriched 4-layer run metadata if available.
     run_meta_map: dict[str, dict[str, object]] = {}
@@ -273,11 +280,15 @@ def tokenize_extracted_assay(
         else:
             rel_rt = np.zeros(sel.size, dtype=np.float32)
 
-        # Normalize 32-pt EIC patches per token to [0, 1]
+        # 32-pt EIC patches are already normalized to [0, 1] in float16; guard finite values.
         if patches_all is not None:
-            p = patches_all[sel, s_idx, :].astype(np.float32, copy=True)
-            pmax = np.max(p, axis=-1, keepdims=True)
-            p = np.where(pmax > 0.0, p / np.maximum(pmax, 1e-12), 0.0)
+            p = np.nan_to_num(
+                patches_all[sel, s_idx, :].astype(np.float32, copy=True),
+                nan=0.0,
+                posinf=1.0,
+                neginf=0.0,
+            )
+            p = np.clip(p, 0.0, 1.0)
         else:
             p = np.zeros((sel.size, 32), dtype=np.float32)
 
