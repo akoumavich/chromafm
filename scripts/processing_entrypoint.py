@@ -72,8 +72,8 @@ def main() -> None:
             total_ram_gb = (pages * page_sz) / (1024.0**3)
     except (AttributeError, ValueError, OSError):
         pass
-    # Keep ~5 GiB RAM budget per forked Phase 1 worker so 32 GiB c5.4xlarge nodes never OOM.
-    ram_capped_workers = max(2, int(total_ram_gb // 5.0))
+    # Keep ~7.5 GiB RAM budget per forked Phase 1 worker so 32-64 GiB containers never hit cgroup OOM.
+    ram_capped_workers = max(2, int(total_ram_gb // 7.5))
     n_workers = args.workers if args.workers > 0 else min(n_cpus, ram_capped_workers, 12)
     work_dir = "/opt/ml/processing/work" if Path("/opt/ml/processing").exists() else "/tmp/chromafm_proc"
     print(

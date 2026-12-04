@@ -64,7 +64,7 @@ aws --no-cli-pager sagemaker list-processing-jobs --max-results 12 \
 
 echo ""
 echo "=== [5/5] S3 Extracted Corpus Summary (${S3_CORPUS}) ==="
-aws s3 ls "${S3_CORPUS}/" | awk '/PRE / && !/_ledgers|_logs/ {
+aws --no-cli-pager s3 ls "${S3_CORPUS}/" | awk '/PRE / && !/_ledgers|_logs|_skipped/ {
   name=$2;
   if (name ~ /^MSV/) msv++;
   else if (name ~ /^MTBLS/) mtbls++;

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ftplib
+import gc
 import json
 import multiprocessing as mp
 import os
@@ -865,12 +866,49 @@ def process_study_assay(
             shutil.rmtree(out_dir, ignore_errors=True)
 
 
+_PERMANENT_SKIP_STATUSES = frozenset(
+    {
+        "skipped_profile_mode",
+        "skipped_no_ms1_spectra",
+        "skipped_no_mzml_in_zip",
+        "skipped_too_few_runs",
+        "oom_or_crash",
+    }
+)
+
+
+def _list_s3_done_and_skipped(s3_corpus_prefix: str) -> tuple[set[str], set[str]]:
+    """List already-extracted (`<unit>/summary.json`) and permanently skipped (`_skipped/<unit>.json`) units in one pass."""
+    import boto3  # type: ignore[import-not-found]
+
+    bucket, base_key = _parse_s3_uri(s3_corpus_prefix)
+    prefix = f"{base_key}/" if base_key else ""
+    client = boto3.client("s3")
+    paginator = client.get_paginator("list_objects_v2")
+    done: set[str] = set()
+    skipped: set[str] = set()
+    for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
+        for obj in page.get("Contents", []):
+            key = str(obj["Key"])
+            rel = key[len(prefix) :] if prefix and key.startswith(prefix) else key
+            if rel.startswith("_skipped/") and rel.endswith(".json"):
+                skipped.add(rel[len("_skipped/") : -len(".json")])
+            elif rel.endswith("/summary.json") and not rel.startswith("_"):
+                done.add(rel[: -len("/summary.json")])
+    return done, skipped
+
+
 def _isolated_study_worker(
     runs_meta: list[RunMetadata],
     kwargs: dict[str, object],
     result_file: str,
 ) -> None:
     """Top-level picklable entrypoint executing one study assay in an isolated child process."""
+    # Raise child OOM score so Linux cgroup OOM-killer always targets the child and never PID 1.
+    try:
+        Path("/proc/self/oom_score_adj").write_text("500", encoding="utf-8")
+    except OSError:
+        pass
     rec = process_study_assay(runs_meta, **kwargs)  # type: ignore[arg-type]
     Path(result_file).write_text(json.dumps(rec), encoding="utf-8")
 
@@ -935,13 +973,41 @@ def process_catalog_shard(
     else:
         df = pd.read_parquet(cat_str)
 
+    # Pre-filter DataFrame by unit_filter before instantiating RunMetadata objects (saves >1 GiB parent RAM).
+    if "download_url" in df.columns:
+        df = df[df["download_url"].notna() & (df["download_url"].astype(str).str.len() > 0)]
+    if unit_filter and "study_id" in df.columns and "assay_id" in df.columns:
+        uid_series = df["study_id"].astype(str) + "__" + df["assay_id"].astype(str)
+        df = df[uid_series.str.lower().str.contains(unit_filter.lower(), regex=False, na=False)]
+
+    # Fast single-pass S3 inventory removes done + permanently skipped units BEFORE sharding!
+    done_units: set[str] = set()
+    skipped_units: set[str] = set()
+    if skip_existing and s3_corpus_prefix:
+        try:
+            done_units, skipped_units = _list_s3_done_and_skipped(s3_corpus_prefix)
+            print(
+                f"[shard {shard_index}/{num_shards}] S3 inventory: {len(done_units)} done, "
+                f"{len(skipped_units)} permanently skipped.",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[shard {shard_index}/{num_shards}] S3 pre-list fallback ({exc})", flush=True)
+
     all_runs = dataframe_to_runs(df)
+    del df
     grouped: dict[tuple[str, str], list[RunMetadata]] = {}
     for r in all_runs:
-        if r.download_url:
-            if unit_filter and unit_filter.lower() not in f"{r.study_id}__{r.assay_id}".lower():
-                continue
-            grouped.setdefault((r.study_id, r.assay_id), []).append(r)
+        if not r.download_url:
+            continue
+        uid = f"{r.study_id}__{r.assay_id}"
+        if unit_filter and unit_filter.lower() not in uid.lower():
+            continue
+        if uid in done_units or uid in skipped_units:
+            continue
+        grouped.setdefault((r.study_id, r.assay_id), []).append(r)
+    del all_runs
+    gc.collect()
 
     # Prioritize compact known-size studies first (smallest median_file_size_mb first, unknown last).
     def _unit_sort_key(item: tuple[tuple[str, str], list[RunMetadata]]) -> tuple[float, str, str]:
@@ -952,6 +1018,11 @@ def process_catalog_shard(
 
     units = sorted(grouped.items(), key=_unit_sort_key)
     shard_units = [u for idx, u in enumerate(units) if idx % max(num_shards, 1) == shard_index]
+    print(
+        f"[shard {shard_index}/{num_shards}] {len(shard_units)} fresh units assigned "
+        f"(out of {len(units)} remaining matching catalog units).",
+        flush=True,
+    )
 
     ledger_path = wroot / f"shard_{shard_index:03d}_ledger.jsonl"
     results: list[dict[str, object]] = []
@@ -961,7 +1032,7 @@ def process_catalog_shard(
         if max_units is not None and succeeded_new >= max_units:
             break
         unit_id = f"{sid}__{aid}"
-        # Fast idempotency check in parent avoids spawning a child process for already-extracted units.
+        # Fast idempotency check in parent handles concurrent shards finishing the same unit.
         if skip_existing and s3_corpus_prefix:
             marker = f"{s3_corpus_prefix.rstrip('/')}/{unit_id}/summary.json"
             if s3_object_exists(marker):
@@ -996,8 +1067,18 @@ def process_catalog_shard(
         else:
             rec = process_study_assay(r_list, **study_kwargs)  # type: ignore[arg-type]
         results.append(rec)
-        if rec.get("status") == "ok":
+        st = str(rec.get("status") or "")
+        if st == "ok":
             succeeded_new += 1
+        elif s3_corpus_prefix and st in _PERMANENT_SKIP_STATUSES:
+            # Record permanent skip in S3 so future waves never waste time or OOM on this unit again.
+            try:
+                sk_file = wroot / f"_skip_{unit_id}.json"
+                sk_file.write_text(json.dumps(rec), encoding="utf-8")
+                s3_upload_file(sk_file, f"{s3_corpus_prefix.rstrip('/')}/_skipped/{unit_id}.json")
+                sk_file.unlink(missing_ok=True)
+            except Exception:
+                pass
         print(f"  -> {json.dumps(rec)}", flush=True)
         with open(ledger_path, "a", encoding="utf-8") as lf:
             lf.write(json.dumps(rec) + "\n")

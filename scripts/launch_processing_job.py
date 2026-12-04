@@ -105,7 +105,7 @@ def main() -> None:
     parser.add_argument("--num-shards", type=int, default=2, help="Total number of deterministic shards.")
     parser.add_argument("--start-shard", type=int, default=0, help="First shard index to submit (inclusive).")
     parser.add_argument("--end-shard", type=int, default=-1, help="Last shard index to submit (exclusive; -1 = num-shards).")
-    parser.add_argument("--volume-size-gb", type=int, default=60, help="Ephemeral EBS volume size per job.")
+    parser.add_argument("--volume-size-gb", type=int, default=100, help="Ephemeral EBS volume size per job.")
     parser.add_argument("--max-runtime-sec", type=int, default=14400, help="Max runtime per shard (default 4h).")
     parser.add_argument("--max-units", type=int, default=0, help="Optional cap on study-assays per shard (0=all).")
     parser.add_argument("--max-runs-per-unit", type=int, default=0, help="Optional cap on runs per assay (0=all).")
