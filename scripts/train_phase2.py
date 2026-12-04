@@ -378,12 +378,19 @@ def main() -> None:
                 if Path(cand_inc, "cuda.h").exists():
                     os.environ["CPATH"] = cand_inc
                     break
-        # Compile static-shape backbones for full M and disjoint-half M_half (zero dynamic CantSplit bugs).
+        # Compile separate static-shape backbones (dynamic=False!) for full M and disjoint-half M_half
+        # so PyTorch Dynamo never auto-promotes to symbolic dynamic shapes (avoids Inductor CantSplit bug).
+        def _compile_static_bb(mod: ChromaFMModel):
+            def _call(*bb_args):
+                return mod.encode_backbone(*bb_args)
+
+            return torch.compile(_call, dynamic=False)
+
         rem = (args.max_tokens + 2) % 8
         padded_m = args.max_tokens if rem == 0 else args.max_tokens + (8 - rem)
-        compiled_map = {padded_m: torch.compile(model.encode_backbone)}
+        compiled_map = {padded_m: _compile_static_bb(model)}
         if not args.no_disjoint_views and padded_m >= 16:
-            compiled_map[_disjoint_half_len(padded_m)] = torch.compile(model.encode_backbone)
+            compiled_map[_disjoint_half_len(padded_m)] = _compile_static_bb(model)
         model._compiled_backbones = compiled_map  # type: ignore[attr-defined]
 
     criterion = ChromaFMMultiTaskLoss(LossWeights())

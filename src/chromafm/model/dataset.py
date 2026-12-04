@@ -9,9 +9,13 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import json
+import multiprocessing as mp
+import os
 import random
 from collections import OrderedDict, defaultdict
 from collections.abc import Iterator
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -158,6 +162,7 @@ def sync_corpus_for_training(
     croot = Path(cache_dir)
     croot.mkdir(parents=True, exist_ok=True)
     local_dirs: list[Path] = []
+    download_tasks: list[tuple[str, Path]] = []
     for unit_id in sorted(unit_keys):
         files = unit_keys[unit_id]
         if "features.parquet" not in files:
@@ -167,8 +172,12 @@ def sync_corpus_for_training(
         for fname, (uri, remote_sz) in files.items():
             dst = udir / fname
             if not dst.exists() or dst.stat().st_size == 0 or (remote_sz > 0 and dst.stat().st_size != remote_sz):
-                s3_download_file(uri, dst)
+                download_tasks.append((uri, dst))
         local_dirs.append(udir)
+    if download_tasks:
+        n_thr = min(16, len(download_tasks))
+        with ThreadPoolExecutor(max_workers=n_thr) as pool:
+            list(pool.map(lambda pair: s3_download_file(pair[0], pair[1]), download_tasks))
     return local_dirs
 
 
@@ -331,6 +340,43 @@ class ChromaFMDataset(Dataset[SampleFeatureTokens]):
         return 12
 
 
+def _build_token_shard_worker(
+    args: tuple[str, str, str, int, float, bool],
+) -> None:
+    """Worker-safe helper to tokenize one assay into a `.pt` shard + lightweight `.meta.json` sidecar."""
+    adir_s, shard_s, meta_s, max_tokens, min_dqs, deduplicate_compounds = args
+    adir = Path(adir_s)
+    shard_p = Path(shard_s)
+    meta_p = Path(meta_s)
+    toks = tokenize_extracted_assay(
+        adir,
+        max_tokens=max_tokens,
+        min_dqs=min_dqs,
+        deduplicate_compounds=deduplicate_compounds,
+    )
+    packed = [_pack_token_compact(t) for t in toks]
+    torch.save(packed, shard_p)
+    meta_records = []
+    for loc_i, rec in enumerate(packed):
+        iso_arr = rec.get("isotope_features")
+        iso_d = int(iso_arr.shape[1]) if (iso_arr is not None and hasattr(iso_arr, "shape") and len(iso_arr.shape) == 2) else 0
+        meta_records.append(
+            {
+                "loc_i": loc_i,
+                "run_id": str(rec["run_id"]),
+                "study_id": str(rec["study_id"]),
+                "assay_id": str(rec["assay_id"]),
+                "unit_id": str(rec["unit_id"]),
+                "biospecimen_id": rec.get("biospecimen_id"),
+                "role": str(rec.get("role") or "biological"),
+                "phenotype_label": rec.get("phenotype_label"),
+                "ms2_dim": int(rec.get("ms2_dim", 0) or 0),
+                "iso_dim": iso_d,
+            }
+        )
+    meta_p.write_text(json.dumps(meta_records), encoding="utf-8")
+
+
 class DiskBackedChromaFMDataset(ChromaFMDataset):
     """Scalable LRU-cached disk-backed dataset supporting 50k-500k+ runs in < 2 GiB RAM.
 
@@ -378,55 +424,90 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
             for adir in assay_dirs
             if allowed_studies is None or adir.name.split("__", 1)[0] in allowed_studies
         ]
-        for idx_a, adir in enumerate(selected_dirs, start=1):
-            shard_p = troot / f"{adir.name}_m{max_tokens}_d{int(round(min_dqs * 100))}_{mode_tag}_v3.pt"
 
-            # Rebuild token shard if missing or older than updated features/ms2_embeddings
+        # Build any missing/stale shards in parallel across CPU cores (spawn context is CUDA-safe).
+        build_jobs: list[tuple[str, str, str, int, float, bool]] = []
+        shard_pairs: list[tuple[Path, Path, Path]] = []
+        for adir in selected_dirs:
+            stem = f"{adir.name}_m{max_tokens}_d{int(round(min_dqs * 100))}_{mode_tag}_v3"
+            shard_p = troot / f"{stem}.pt"
+            meta_p = troot / f"{stem}.meta.json"
             src_mtime = max(
                 (p.stat().st_mtime for p in (adir / "features.parquet", adir / "ms2_embeddings.parquet") if p.exists()),
                 default=0.0,
             )
             if not shard_p.exists() or shard_p.stat().st_mtime < src_mtime:
-                toks = tokenize_extracted_assay(
-                    adir,
-                    max_tokens=max_tokens,
-                    min_dqs=min_dqs,
-                    deduplicate_compounds=deduplicate_compounds,
-                )
-                packed = [_pack_token_compact(t) for t in toks]
-                torch.save(packed, shard_p)
-                del toks
+                build_jobs.append((str(adir), str(shard_p), str(meta_p), max_tokens, min_dqs, deduplicate_compounds))
+            shard_pairs.append((adir, shard_p, meta_p))
+
+        if build_jobs:
+            n_proc = min(8, len(build_jobs), max(1, (os.cpu_count() or 2) // 2))
+            if n_proc >= 2 and len(build_jobs) >= 4:
+                print(f"  [dataset] tokenizing {len(build_jobs)} new assays in parallel ({n_proc} CPU workers)...", flush=True)
+                ctx = mp.get_context("spawn")
+                with ProcessPoolExecutor(max_workers=n_proc, mp_context=ctx) as pool:
+                    list(pool.map(_build_token_shard_worker, build_jobs))
+            else:
+                for job in build_jobs:
+                    _build_token_shard_worker(job)
+
+        for idx_a, (_adir, shard_p, meta_p) in enumerate(shard_pairs, start=1):
+            if meta_p.exists() and meta_p.stat().st_mtime >= shard_p.stat().st_mtime:
+                meta_records = json.loads(meta_p.read_text(encoding="utf-8"))
             else:
                 packed = torch.load(shard_p, map_location="cpu", weights_only=False)
+                meta_records = []
+                for loc_i, rec in enumerate(packed):
+                    iso_arr = rec.get("isotope_features")
+                    iso_d = (
+                        int(iso_arr.shape[1])
+                        if (iso_arr is not None and hasattr(iso_arr, "shape") and len(iso_arr.shape) == 2)
+                        else 0
+                    )
+                    meta_records.append(
+                        {
+                            "loc_i": loc_i,
+                            "run_id": str(rec["run_id"]),
+                            "study_id": str(rec["study_id"]),
+                            "assay_id": str(rec["assay_id"]),
+                            "unit_id": str(rec["unit_id"]),
+                            "biospecimen_id": rec.get("biospecimen_id"),
+                            "role": str(rec.get("role") or "biological"),
+                            "phenotype_label": rec.get("phenotype_label"),
+                            "ms2_dim": int(rec.get("ms2_dim", 0) or 0),
+                            "iso_dim": iso_d,
+                        }
+                    )
+                meta_p.write_text(json.dumps(meta_records), encoding="utf-8")
+                del packed
 
-            for loc_i, rec in enumerate(packed):
-                sid = str(rec["study_id"])
+            for mrec in meta_records:
+                sid = str(mrec["study_id"])
                 if allowed_studies is not None and sid not in allowed_studies:
                     continue
-                md = int(rec.get("ms2_dim", 0) or 0)
+                md = int(mrec.get("ms2_dim", 0) or 0)
                 if md > 0:
                     detected_ms2_dim = md
-                iso_arr = rec.get("isotope_features")
-                if iso_arr is not None and hasattr(iso_arr, "shape") and len(iso_arr.shape) == 2:
-                    detected_iso_dim = int(iso_arr.shape[1])
+                iso_d = int(mrec.get("iso_dim", 0) or 0)
+                if iso_d > 0:
+                    detected_iso_dim = iso_d
                 entries.append(
                     RunIndexEntry(
-                        run_id=str(rec["run_id"]),
+                        run_id=str(mrec["run_id"]),
                         study_id=sid,
-                        assay_id=str(rec["assay_id"]),
-                        unit_id=str(rec["unit_id"]),
-                        biospecimen_id=rec.get("biospecimen_id"),  # type: ignore[arg-type]
-                        role=str(rec.get("role") or "biological"),
-                        phenotype_label=rec.get("phenotype_label"),  # type: ignore[arg-type]
+                        assay_id=str(mrec["assay_id"]),
+                        unit_id=str(mrec["unit_id"]),
+                        biospecimen_id=mrec.get("biospecimen_id"),  # type: ignore[arg-type]
+                        role=str(mrec.get("role") or "biological"),
+                        phenotype_label=mrec.get("phenotype_label"),  # type: ignore[arg-type]
                         cache_path=shard_p,
-                        local_idx=loc_i,
+                        local_idx=int(mrec["loc_i"]),
                     )
                 )
-            del packed
-            if idx_a % 15 == 0 or idx_a == len(selected_dirs):
+            if idx_a % 30 == 0 or idx_a == len(shard_pairs):
                 gc.collect()
                 print(
-                    f"  [dataset] indexed {idx_a}/{len(selected_dirs)} assays ({len(entries)} runs, mode={mode_tag})",
+                    f"  [dataset] indexed {idx_a}/{len(shard_pairs)} assays ({len(entries)} runs, mode={mode_tag})",
                     flush=True,
                 )
 
