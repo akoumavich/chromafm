@@ -12,14 +12,19 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
+import os
 import time
 from dataclasses import asdict
+from datetime import timedelta
 from pathlib import Path
 
 import numpy as np
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 
 from chromafm.corpus.worker import s3_upload_file
@@ -280,6 +285,7 @@ def main() -> None:
     parser.add_argument("--studies-per-batch", type=int, default=2)
     parser.add_argument("--samples-per-study", type=int, default=8)
     parser.add_argument("--batches-per-epoch", type=int, default=0, help="0 = auto from dataset size.")
+    parser.add_argument("--grad-accum-steps", type=int, default=1, help="Gradient accumulation micro-steps per optimizer step.")
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=0.05)
     parser.add_argument("--mask-ratio", type=float, default=0.15)
@@ -290,66 +296,140 @@ def main() -> None:
     parser.add_argument("--eval-every", type=int, default=2, help="Run held-out validation every N epochs (always runs on epoch 1 & last).")
     parser.add_argument("--num-workers", type=int, default=2, help="DataLoader worker processes (with persistent LRU cache).")
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile kernel fusion on CUDA.")
+    parser.add_argument("--run-final-eval", action="store_true", help="Run full eval_phase2.py on best checkpoint at end & upload JSON to S3.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--synthetic-smoke", action="store_true", help="Run fast synthetic multi-study smoke test.")
     args = parser.parse_args()
 
-    torch.manual_seed(args.seed)
-    np.random.seed(args.seed)
+    # Initialize PyTorch DDP automatically when launched under `torchrun` (WORLD_SIZE > 1).
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    is_ddp = world_size > 1
+    is_main = rank == 0
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if is_ddp:
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+            device = torch.device("cuda", local_rank)
+            dist.init_process_group(backend="nccl", timeout=timedelta(minutes=45))
+        else:
+            device = torch.device("cpu")
+            dist.init_process_group(backend="gloo", timeout=timedelta(minutes=45))
+    else:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    torch.manual_seed(args.seed + rank)
+    np.random.seed(args.seed + rank)
+
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
-    print(f"Device: {device} | bf16={use_bf16} | preset={args.preset} | compile={args.compile}", flush=True)
+
+    grad_accum = max(1, int(args.grad_accum_steps))
+    nw = max(0, args.num_workers) if not args.synthetic_smoke else 0
+    # Bound per-worker LRU cache by host RAM so multi-worker DataLoaders never hit container OOM.
+    total_ram_gb = 32.0
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_sz = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page_sz > 0:
+            total_ram_gb = (pages * page_sz) / (1024.0**3)
+    except (AttributeError, ValueError, OSError):
+        pass
+    per_rank_ram = total_ram_gb / float(max(1, world_size))
+    max_cached = 180 if per_rank_ram >= 64.0 else max(24, int(100 // max(1, nw)))
+
+    if is_main:
+        eff_bs = args.studies_per_batch * args.samples_per_study * world_size * grad_accum
+        print(
+            f"Device: {device} | world_size={world_size} | bf16={use_bf16} | preset={args.preset} | "
+            f"compile={args.compile} | grad_accum={grad_accum} | eff_batch={eff_bs} | "
+            f"ram_gb={total_ram_gb:.0f} | lru_cap={max_cached}",
+            flush=True,
+        )
 
     if args.synthetic_smoke:
         full_ds = _make_synthetic_dataset()
         splits = split_studies_strict([s.study_id for s in full_ds.samples], seed=args.seed)
         train_ds = ChromaFMDataset([s for s in full_ds.samples if s.study_id in splits["train"]])
         val_ds = ChromaFMDataset([s for s in full_ds.samples if s.study_id in splits["val"]])
+        align_cluster_map: dict[tuple[str, str], int] = {}
     else:
-        assay_dirs = sync_corpus_for_training(args.corpus, cache_dir=args.cache_dir)
-        if not assay_dirs:
-            raise RuntimeError(f"No extracted study-assays found under {args.corpus}")
-        all_study_ids = [d.name.split("__", 1)[0] for d in assay_dirs]
-        splits = split_studies_strict(all_study_ids, seed=args.seed)
+        dedup = not args.no_dedup_compounds
+        t_shards = Path(args.cache_dir) / "_token_shards"
+
+        # Rank 0 exclusively streams S3 manifests, builds token shards, and downloads alignment pairs
+        # before the barrier so ranks 1..N-1 read cached `.meta.json` sidecars in <0.3s with zero races!
+        if is_main:
+            assay_dirs = sync_corpus_for_training(args.corpus, cache_dir=args.cache_dir)
+            if not assay_dirs:
+                raise RuntimeError(f"No extracted study-assays found under {args.corpus}")
+            all_study_ids = [d.name.split("__", 1)[0] for d in assay_dirs]
+            splits = split_studies_strict(all_study_ids, seed=args.seed)
+            print(
+                f"Strict study-level split: train={len(splits['train'])} studies, "
+                f"val={len(splits['val'])} studies, test={len(splits['test'])} studies",
+                flush=True,
+            )
+            train_ds = DiskBackedChromaFMDataset.from_assay_dirs(
+                assay_dirs,
+                allowed_studies=splits["train"],
+                max_tokens=args.max_tokens,
+                min_dqs=args.min_dqs,
+                deduplicate_compounds=dedup,
+                token_cache_dir=t_shards,
+                max_cached_assays=max_cached,
+            )
+            val_ds = DiskBackedChromaFMDataset.from_assay_dirs(
+                assay_dirs,
+                allowed_studies=splits["val"],
+                max_tokens=args.max_tokens,
+                min_dqs=args.min_dqs,
+                deduplicate_compounds=dedup,
+                token_cache_dir=t_shards,
+                max_cached_assays=max_cached,
+            )
+            align_cluster_map = load_alignment_cluster_map(
+                args.corpus, allowed_studies=splits["train"], cache_dir=args.cache_dir
+            )
+        if is_ddp:
+            dist.barrier()
+        if not is_main:
+            assay_dirs = sync_corpus_for_training(str(args.cache_dir), cache_dir=args.cache_dir)
+            all_study_ids = [d.name.split("__", 1)[0] for d in assay_dirs]
+            splits = split_studies_strict(all_study_ids, seed=args.seed)
+            train_ds = DiskBackedChromaFMDataset.from_assay_dirs(
+                assay_dirs,
+                allowed_studies=splits["train"],
+                max_tokens=args.max_tokens,
+                min_dqs=args.min_dqs,
+                deduplicate_compounds=dedup,
+                token_cache_dir=t_shards,
+                max_cached_assays=max_cached,
+            )
+            val_ds = DiskBackedChromaFMDataset.from_assay_dirs(
+                assay_dirs,
+                allowed_studies=splits["val"],
+                max_tokens=args.max_tokens,
+                min_dqs=args.min_dqs,
+                deduplicate_compounds=dedup,
+                token_cache_dir=t_shards,
+                max_cached_assays=max_cached,
+            )
+            align_cluster_map = load_alignment_cluster_map(
+                str(args.cache_dir), allowed_studies=splits["train"], cache_dir=args.cache_dir
+            )
+
+    if is_main:
         print(
-            f"Strict study-level split: train={sorted(splits['train'])}, "
-            f"val={sorted(splits['val'])}, test={sorted(splits['test'])}",
+            f"Loaded train={len(train_ds)} runs ({len(train_ds.study_to_int)} studies, "
+            f"{len(align_cluster_map)} L3 aligned feature nodes) | "
+            f"val={len(val_ds)} runs ({len(val_ds.study_to_int)} studies)",
             flush=True,
         )
-        dedup = not args.no_dedup_compounds
-        train_ds = DiskBackedChromaFMDataset.from_assay_dirs(
-            assay_dirs,
-            allowed_studies=splits["train"],
-            max_tokens=args.max_tokens,
-            min_dqs=args.min_dqs,
-            deduplicate_compounds=dedup,
-            token_cache_dir=Path(args.cache_dir) / "_token_shards",
-        )
-        val_ds = DiskBackedChromaFMDataset.from_assay_dirs(
-            assay_dirs,
-            allowed_studies=splits["val"],
-            max_tokens=args.max_tokens,
-            min_dqs=args.min_dqs,
-            deduplicate_compounds=dedup,
-            token_cache_dir=Path(args.cache_dir) / "_token_shards",
-        )
-        align_cluster_map = load_alignment_cluster_map(
-            args.corpus, allowed_studies=splits["train"], cache_dir=args.cache_dir
-        )
-    if args.synthetic_smoke:
-        align_cluster_map = {}
-
-    print(
-        f"Loaded train={len(train_ds)} runs ({len(train_ds.study_to_int)} studies, "
-        f"{len(align_cluster_map)} L3 aligned feature nodes) | "
-        f"val={len(val_ds)} runs ({len(val_ds.study_to_int)} studies)",
-        flush=True,
-    )
     if len(train_ds) < 2:
         raise RuntimeError("Need at least 2 training runs to run Phase 2 pretraining.")
 
@@ -362,17 +442,15 @@ def main() -> None:
         iso_dim=iso_dim,
     )
     cfg.n_pool_queries = max(1, int(args.n_pool_queries))
-    model = ChromaFMModel(cfg).to(device)
-    n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(
-        f"ChromaFMModel ({args.preset}): {n_params / 1e6:.2f}M trainable parameters | "
-        f"ms2_dim={ms2_dim} | iso_dim={iso_dim} | pool_queries={cfg.n_pool_queries}",
-        flush=True,
-    )
-    raw_model = model
+    raw_model = ChromaFMModel(cfg).to(device)
+    n_params = sum(p.numel() for p in raw_model.parameters() if p.requires_grad)
+    if is_main:
+        print(
+            f"ChromaFMModel ({args.preset}): {n_params / 1e6:.2f}M trainable parameters | "
+            f"ms2_dim={ms2_dim} | iso_dim={iso_dim} | pool_queries={cfg.n_pool_queries}",
+            flush=True,
+        )
     if args.compile and device.type == "cuda":
-        import os
-
         if "CPATH" not in os.environ:
             for cand_inc in (
                 "/usr/local/cuda/include",
@@ -383,8 +461,7 @@ def main() -> None:
                 if Path(cand_inc, "cuda.h").exists():
                     os.environ["CPATH"] = cand_inc
                     break
-        # Compile separate static-shape backbones (dynamic=False!) for full M and disjoint-half M_half
-        # so PyTorch Dynamo never auto-promotes to symbolic dynamic shapes (avoids Inductor CantSplit bug).
+
         def _compile_static_bb(mod: ChromaFMModel):
             def _call(*bb_args):
                 return mod.encode_backbone(*bb_args)
@@ -393,11 +470,21 @@ def main() -> None:
 
         rem = (args.max_tokens + 2) % 8
         padded_m = args.max_tokens if rem == 0 else args.max_tokens + (8 - rem)
-        compiled_map = {padded_m: _compile_static_bb(model)}
+        compiled_map = {padded_m: _compile_static_bb(raw_model)}
         use_l7 = (not args.no_disjoint_views) and args.l7_every > 0
         if use_l7 and padded_m >= 16:
-            compiled_map[_disjoint_half_len(padded_m)] = _compile_static_bb(model)
-        model._compiled_backbones = compiled_map  # type: ignore[attr-defined]
+            compiled_map[_disjoint_half_len(padded_m)] = _compile_static_bb(raw_model)
+        raw_model._compiled_backbones = compiled_map  # type: ignore[attr-defined]
+
+    model: torch.nn.Module = (
+        DDP(
+            raw_model,
+            device_ids=[local_rank] if device.type == "cuda" else None,
+            find_unused_parameters=True,
+        )
+        if is_ddp
+        else raw_model
+    )
 
     criterion = ChromaFMMultiTaskLoss(LossWeights())
     adam_kwargs: dict[str, object] = {"lr": args.lr, "weight_decay": args.weight_decay, "betas": (0.9, 0.95)}
@@ -405,14 +492,14 @@ def main() -> None:
         adam_kwargs["fused"] = True
     optimizer = torch.optim.AdamW(model.parameters(), **adam_kwargs)
 
+    # Distinct per-rank seed offset ensures all DDP GPUs draw independent study batches every step.
     sampler = StudyAwareBatchSampler(
         train_ds,
         studies_per_batch=args.studies_per_batch,
         samples_per_study=args.samples_per_study,
         batches_per_epoch=args.batches_per_epoch if args.batches_per_epoch > 0 else None,
-        seed=args.seed,
+        seed=args.seed + rank * 10007,
     )
-    nw = max(0, args.num_workers) if not args.synthetic_smoke else 0
     train_loader = DataLoader(
         train_ds,
         batch_sampler=sampler,
@@ -429,12 +516,16 @@ def main() -> None:
         persistent_workers=nw > 0,
     )
 
-    total_steps = max(1, args.epochs * len(train_loader))
-    warmup_steps = max(1, int(0.08 * total_steps))
+    n_micro_per_ep = len(train_loader)
+    opt_steps_per_ep = max(1, math.ceil(n_micro_per_ep / float(grad_accum)))
+    total_opt_steps = max(1, args.epochs * opt_steps_per_ep)
+    warmup_steps = max(1, int(0.08 * total_opt_steps))
     out_dir = Path(args.output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if is_main:
+        out_dir.mkdir(parents=True, exist_ok=True)
     history: list[dict[str, float]] = []
-    step = 0
+    micro_step = 0
+    opt_step = 0
     best_val_r2 = -1e9
 
     for epoch in range(1, args.epochs + 1):
@@ -442,150 +533,219 @@ def main() -> None:
         sampler.set_epoch(epoch)
         model.train()
         ep_metrics: dict[str, list[float]] = {}
+        optimizer.zero_grad(set_to_none=True)
 
-        for batch in train_loader:
-            step += 1
-            # Warmup + cosine LR schedule
-            if step <= warmup_steps:
-                lr_scale = step / float(warmup_steps)
+        for b_idx, batch in enumerate(train_loader, start=1):
+            micro_step += 1
+            is_update_step = (b_idx % grad_accum == 0) or (b_idx == n_micro_per_ep)
+            # Compute effective divisor for the final potentially-shorter accumulation window
+            if b_idx == n_micro_per_ep and (n_micro_per_ep % grad_accum != 0):
+                accum_div = float(n_micro_per_ep % grad_accum)
             else:
-                prog = (step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+                accum_div = float(grad_accum)
+
+            next_opt = opt_step + 1
+            if next_opt <= warmup_steps:
+                lr_scale = next_opt / float(warmup_steps)
+            else:
+                prog = (next_opt - warmup_steps) / float(max(1, total_opt_steps - warmup_steps))
                 lr_scale = 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
             for pg in optimizer.param_groups:
                 pg["lr"] = args.lr * lr_scale
 
-            # Smoothly ramp GRL adversary weight from 0 -> grl_max (default 0.15) so study bias is
-            # erased without collapsing biological subject/phenotype variance in h_bio.
-            grl_lam = args.grl_max * (2.0 / (1.0 + math.exp(-5.0 * step / float(total_steps))) - 1.0)
+            grl_lam = args.grl_max * (2.0 / (1.0 + math.exp(-5.0 * next_opt / float(total_opt_steps))) - 1.0)
             all_valid = bool(batch["token_mask"].all().item())
             has_ms2 = bool(batch["ms2_batch_idx"].numel() > 0)
             batch_dev = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
 
-            optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                out = model(
-                    mz=batch_dev["mz"],
-                    kmd=batch_dev["kmd"],
-                    relative_rt=batch_dev["relative_rt"],
-                    abundance=batch_dev["abundance"],
-                    dqs=batch_dev["dqs"],
-                    eic_patches=batch_dev["eic_patches"],
-                    iso_features=batch_dev["iso_features"],
-                    token_mask=batch_dev["token_mask"],
-                    analyzer_id=batch_dev["analyzer_id"],
-                    polarity_id=batch_dev["polarity_id"],
-                    chrom_id=batch_dev["chrom_id"],
-                    abundance_mask=batch_dev["abundance_mask"],
-                    grl_lambda=grl_lam,
-                    all_valid=all_valid,
-                    ms2_batch_idx=batch_dev["ms2_batch_idx"] if has_ms2 else None,
-                    ms2_tok_idx=batch_dev["ms2_tok_idx"] if has_ms2 else None,
-                    compute_ms2=has_ms2,
-                )
-                h_view_a: torch.Tensor | None = None
-                h_view_b: torch.Tensor | None = None
-                run_l7_step = (
-                    (not args.no_disjoint_views)
-                    and args.l7_every > 0
-                    and (step % args.l7_every == 0)
-                    and batch_dev["mz"].shape[1] >= 16
-                )
-                if run_l7_step:
-                    v_dev, v_all_valid = _gather_disjoint_views(batch_dev, all_valid_parent=all_valid)
-                    v_out = model(
-                        mz=v_dev["mz"],
-                        kmd=v_dev["kmd"],
-                        relative_rt=v_dev["relative_rt"],
-                        abundance=v_dev["abundance"],
-                        dqs=v_dev["dqs"],
-                        eic_patches=v_dev["eic_patches"],
-                        iso_features=v_dev["iso_features"],
-                        token_mask=v_dev["token_mask"],
-                        analyzer_id=v_dev["analyzer_id"],
-                        polarity_id=v_dev["polarity_id"],
-                        chrom_id=v_dev["chrom_id"],
-                        abundance_mask=None,
-                        grl_lambda=0.0,
-                        all_valid=v_all_valid,
-                        compute_ms2=False,
+            sync_ctx = model.no_sync() if (is_ddp and not is_update_step) else contextlib.nullcontext()
+            with sync_ctx:
+                with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                    out = model(
+                        mz=batch_dev["mz"],
+                        kmd=batch_dev["kmd"],
+                        relative_rt=batch_dev["relative_rt"],
+                        abundance=batch_dev["abundance"],
+                        dqs=batch_dev["dqs"],
+                        eic_patches=batch_dev["eic_patches"],
+                        iso_features=batch_dev["iso_features"],
+                        token_mask=batch_dev["token_mask"],
+                        analyzer_id=batch_dev["analyzer_id"],
+                        polarity_id=batch_dev["polarity_id"],
+                        chrom_id=batch_dev["chrom_id"],
+                        abundance_mask=batch_dev["abundance_mask"],
+                        grl_lambda=grl_lam,
+                        all_valid=all_valid,
+                        ms2_batch_idx=batch_dev["ms2_batch_idx"] if has_ms2 else None,
+                        ms2_tok_idx=batch_dev["ms2_tok_idx"] if has_ms2 else None,
+                        compute_ms2=has_ms2,
                     )
-                    h_view_a, h_view_b = v_out.sample_embedding.chunk(2, dim=0)
+                    h_view_a: torch.Tensor | None = None
+                    h_view_b: torch.Tensor | None = None
+                    run_l7_step = (
+                        (not args.no_disjoint_views)
+                        and args.l7_every > 0
+                        and (micro_step % args.l7_every == 0)
+                        and batch_dev["mz"].shape[1] >= 16
+                    )
+                    if run_l7_step:
+                        v_dev, v_all_valid = _gather_disjoint_views(batch_dev, all_valid_parent=all_valid)
+                        # Call raw_model for the 2nd view in the same backward so DDP's reducer hook
+                        # triggers exactly once per micro-step while AllReducing the exact combined grad!
+                        v_out = raw_model(
+                            mz=v_dev["mz"],
+                            kmd=v_dev["kmd"],
+                            relative_rt=v_dev["relative_rt"],
+                            abundance=v_dev["abundance"],
+                            dqs=v_dev["dqs"],
+                            eic_patches=v_dev["eic_patches"],
+                            iso_features=v_dev["iso_features"],
+                            token_mask=v_dev["token_mask"],
+                            analyzer_id=v_dev["analyzer_id"],
+                            polarity_id=v_dev["polarity_id"],
+                            chrom_id=v_dev["chrom_id"],
+                            abundance_mask=None,
+                            grl_lambda=0.0,
+                            all_valid=v_all_valid,
+                            compute_ms2=False,
+                        )
+                        h_view_a, h_view_b = v_out.sample_embedding.chunk(2, dim=0)
 
-                loss, m_dict = criterion(
-                    out,
-                    target_abundance=batch_dev["abundance"],
-                    abundance_mask=batch_dev["abundance_mask"],
-                    token_mask=batch_dev["token_mask"],
-                    study_int_ids=batch_dev["study_int_ids"],
-                    assay_int_ids=batch_dev["assay_int_ids"],
-                    biospecimen_int_ids=batch_dev["biospecimen_int_ids"],
-                    is_pooled_qc=batch_dev["is_pooled_qc"],
-                    phenotype_int_ids=batch_dev["phenotype_int_ids"],
-                    ms2_batch_idx=batch_dev["ms2_batch_idx"],
-                    ms2_tok_idx=batch_dev["ms2_tok_idx"],
-                    ms2_target_vals=batch_dev["ms2_target_vals"],
-                    align_cluster_ids=batch_dev["align_cluster_ids"],
-                    mz=batch_dev["mz"],
-                    h_view_a=h_view_a,
-                    h_view_b=h_view_b,
-                )
+                    loss, m_dict = criterion(
+                        out,
+                        target_abundance=batch_dev["abundance"],
+                        abundance_mask=batch_dev["abundance_mask"],
+                        token_mask=batch_dev["token_mask"],
+                        study_int_ids=batch_dev["study_int_ids"],
+                        assay_int_ids=batch_dev["assay_int_ids"],
+                        biospecimen_int_ids=batch_dev["biospecimen_int_ids"],
+                        is_pooled_qc=batch_dev["is_pooled_qc"],
+                        phenotype_int_ids=batch_dev["phenotype_int_ids"],
+                        ms2_batch_idx=batch_dev["ms2_batch_idx"],
+                        ms2_tok_idx=batch_dev["ms2_tok_idx"],
+                        ms2_target_vals=batch_dev["ms2_target_vals"],
+                        align_cluster_ids=batch_dev["align_cluster_ids"],
+                        mz=batch_dev["mz"],
+                        h_view_a=h_view_a,
+                        h_view_b=h_view_b,
+                    )
 
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            optimizer.step()
+                (loss / accum_div).backward()
+
+            if is_update_step:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+                opt_step += 1
 
             for k, v in m_dict.items():
                 ep_metrics.setdefault(k, []).append(v)
 
+        # Average scalar training metrics across all DDP ranks for clean logging.
+        metric_keys = sorted(ep_metrics.keys())
+        local_means = torch.tensor(
+            [float(np.mean(ep_metrics[k])) for k in metric_keys],
+            dtype=torch.float32,
+            device=device,
+        )
+        if is_ddp:
+            dist.all_reduce(local_means, op=dist.ReduceOp.AVG)
         row: dict[str, float] = {"epoch": float(epoch), "epoch_sec": round(time.perf_counter() - t0, 2)}
-        for k, vals in ep_metrics.items():
-            row[k] = round(float(np.mean(vals)), 4)
+        for k, val in zip(metric_keys, local_means.cpu().tolist(), strict=True):
+            row[k] = round(float(val), 4)
 
         do_eval = (epoch == 1) or (epoch == args.epochs) or (epoch % max(1, args.eval_every) == 0)
-        val_m = (
-            evaluate_heldout_studies(model, val_ds, device=device, use_bf16=use_bf16, ms2_embed_dim=ms2_dim)
-            if do_eval
-            else {}
-        )
-        row.update(val_m)
-        history.append(row)
-        print(
-            f"[Epoch {epoch:03d}/{args.epochs:03d}] {row['epoch_sec']:.1f}s | "
-            f"tot={row['loss_total']:.3f} abund={row['loss_abund']:.3f} ms2={row['loss_ms2']:.3f} "
-            f"align={row['loss_align']:.3f} twin={row['loss_twin']:.3f} view={row['loss_view']:.3f} "
-            f"reg={row['loss_reg']:.3f} qc={row['loss_qc']:.3f} pheno={row['loss_pheno']:.3f} | "
-            f"val={val_m}",
-            flush=True,
-        )
-
-        if do_eval:
-            erank_bonus = min(float(val_m.get("val_erank", 0.0)) / 40.0, 1.0)
-            val_score = (
-                float(val_m.get("val_masked_r2", -row["loss_total"]))
-                + 1.5 * float(val_m.get("val_twin_r1", 0.0))
-                + 0.10 * float(val_m.get("val_qc_cosine", 0.0))
-                + 0.15 * erank_bonus
+        if is_main:
+            val_m = (
+                evaluate_heldout_studies(raw_model, val_ds, device=device, use_bf16=use_bf16, ms2_embed_dim=ms2_dim)
+                if do_eval
+                else {}
             )
-            if math.isfinite(val_score) and val_score >= best_val_r2:
-                best_val_r2 = val_score
-                ckpt_path = out_dir / "chromafm_best.pt"
-                torch.save(
-                    {
-                        "config": asdict(cfg),
-                        "model_state_dict": raw_model.state_dict(),
-                        "epoch": epoch,
-                        "metrics": row,
-                        "splits": {k: sorted(v) for k, v in splits.items()},
-                    },
-                    ckpt_path,
-                )
+            row.update(val_m)
+            history.append(row)
+            print(
+                f"[Epoch {epoch:03d}/{args.epochs:03d}] {row['epoch_sec']:.1f}s | "
+                f"tot={row['loss_total']:.3f} abund={row['loss_abund']:.3f} ms2={row['loss_ms2']:.3f} "
+                f"align={row['loss_align']:.3f} twin={row['loss_twin']:.3f} view={row['loss_view']:.3f} "
+                f"reg={row['loss_reg']:.3f} qc={row['loss_qc']:.3f} pheno={row['loss_pheno']:.3f} | "
+                f"val={val_m}",
+                flush=True,
+            )
 
-    (out_dir / "train_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
-    if args.s3_checkpoint_prefix:
-        prefix = args.s3_checkpoint_prefix.rstrip("/")
-        s3_upload_file(out_dir / "chromafm_best.pt", f"{prefix}/chromafm_best.pt")
-        s3_upload_file(out_dir / "train_history.json", f"{prefix}/train_history.json")
-        print(f"Uploaded checkpoints -> {prefix}/", flush=True)
+            if do_eval:
+                erank_bonus = min(float(val_m.get("val_erank", 0.0)) / 40.0, 1.0)
+                val_score = (
+                    float(val_m.get("val_masked_r2", -row["loss_total"]))
+                    + 1.5 * float(val_m.get("val_twin_r1", 0.0))
+                    + 0.10 * float(val_m.get("val_qc_cosine", 0.0))
+                    + 0.15 * erank_bonus
+                )
+                if math.isfinite(val_score) and val_score >= best_val_r2:
+                    best_val_r2 = val_score
+                    ckpt_path = out_dir / "chromafm_best.pt"
+                    torch.save(
+                        {
+                            "config": asdict(cfg),
+                            "model_state_dict": raw_model.state_dict(),
+                            "epoch": epoch,
+                            "metrics": row,
+                            "splits": {k: sorted(v) for k, v in splits.items()},
+                        },
+                        ckpt_path,
+                    )
+                    (out_dir / "train_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
+                    if args.s3_checkpoint_prefix:
+                        prefix = args.s3_checkpoint_prefix.rstrip("/")
+                        s3_upload_file(ckpt_path, f"{prefix}/chromafm_best.pt")
+                        s3_upload_file(out_dir / "train_history.json", f"{prefix}/train_history.json")
+        if is_ddp and do_eval:
+            dist.barrier()
+
+    if is_main:
+        (out_dir / "train_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
+        if args.s3_checkpoint_prefix:
+            prefix = args.s3_checkpoint_prefix.rstrip("/")
+            if (out_dir / "chromafm_best.pt").exists():
+                s3_upload_file(out_dir / "chromafm_best.pt", f"{prefix}/chromafm_best.pt")
+            s3_upload_file(out_dir / "train_history.json", f"{prefix}/train_history.json")
+            print(f"Uploaded checkpoints -> {prefix}/", flush=True)
+
+        if args.run_final_eval and (out_dir / "chromafm_best.pt").exists():
+            import subprocess
+            import sys
+
+            eval_script = Path(__file__).resolve().parent / "eval_phase2.py"
+            eval_json = out_dir / "eval_heldout.json"
+            print("Running final held-out evaluation suite (Goal 1/2/3 + Raw-MS1 + Fine-Tuned)...", flush=True)
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(eval_script),
+                    "--checkpoint",
+                    str(out_dir / "chromafm_best.pt"),
+                    "--corpus",
+                    args.corpus,
+                    "--cache-dir",
+                    args.cache_dir,
+                    "--max-tokens",
+                    str(args.max_tokens),
+                    "--min-dqs",
+                    str(args.min_dqs),
+                    "--split",
+                    "heldout",
+                    "--output-json",
+                    str(eval_json),
+                ],
+                check=False,
+            )
+            if args.s3_checkpoint_prefix and eval_json.exists():
+                prefix = args.s3_checkpoint_prefix.rstrip("/")
+                s3_upload_file(eval_json, f"{prefix}/eval_heldout.json")
+                print(f"Uploaded final evaluation -> {prefix}/eval_heldout.json", flush=True)
+
+    if is_ddp:
+        dist.barrier()
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

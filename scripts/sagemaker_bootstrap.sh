@@ -57,10 +57,13 @@ echo "=== [3/5] Verifying AWS credentials ==="
 aws --no-cli-pager sts get-caller-identity --output table
 
 echo ""
-echo "=== [4/5] Recent SageMaker Processing Jobs ==="
+echo "=== [4/5] Recent SageMaker Processing & Training Jobs ==="
 aws --no-cli-pager sagemaker list-processing-jobs --max-results 12 \
   --query "ProcessingJobSummaries[].{Name:ProcessingJobName,Status:ProcessingJobStatus}" \
   --output table
+aws --no-cli-pager sagemaker list-training-jobs --max-results 5 \
+  --query "TrainingJobSummaries[].{Name:TrainingJobName,Status:TrainingJobStatus}" \
+  --output table || true
 
 echo ""
 echo "=== [5/5] S3 Extracted Corpus Summary (${S3_CORPUS}) ==="
