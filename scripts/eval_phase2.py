@@ -9,6 +9,7 @@ Evaluates all three ChromaFM downstream goals:
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 from collections import defaultdict
 from pathlib import Path
@@ -16,6 +17,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from chromafm.corpus.worker import s3_download_file, s3_object_exists
@@ -26,69 +29,362 @@ from chromafm.model.dataset import DiskBackedChromaFMDataset, make_collate_fn, s
 DEFAULT_CORPUS = "s3://sagemaker-eu-central-2-302263068870/mohsen_folder/chromafm/corpus"
 
 
-def _within_study_linear_probe(
-    embs: np.ndarray,
-    labels: list[str],
-    *,
-    seed: int = 42,
-) -> dict[str, float] | None:
-    """5-fold stratified logistic regression probe strictly inside one held-out study-assay."""
+def _prepare_valid_classes(labels: list[str], min_per_class: int = 4) -> tuple[list[int], np.ndarray, list[str]] | None:
     counts: dict[str, int] = defaultdict(int)
     for lb in labels:
         counts[lb] += 1
-    valid_classes = sorted(c for c, cnt in counts.items() if cnt >= 4)
+    valid_classes = sorted(c for c, cnt in counts.items() if cnt >= min_per_class)
     if len(valid_classes) < 2:
         return None
-
     keep = [i for i, lb in enumerate(labels) if lb in valid_classes]
-    x = embs[keep]
     y = np.array([valid_classes.index(labels[i]) for i in keep], dtype=np.int64)
-    n_folds = min(5, min(counts[c] for c in valid_classes))
+    return keep, y, valid_classes
+
+
+def _score_predictions(y_true: np.ndarray, probs: np.ndarray, n_classes: int) -> tuple[float, float]:
+    from sklearn.metrics import accuracy_score, roc_auc_score  # type: ignore[import-not-found]
+
+    preds = np.argmax(probs, axis=1)
+    acc = float(accuracy_score(y_true, preds))
+    if n_classes == 2:
+        auroc = float(roc_auc_score(y_true, probs[:, 1]))
+    else:
+        auroc = float(roc_auc_score(y_true, probs, multi_class="ovr"))
+    return acc, auroc
+
+
+def _fit_logreg_cv(
+    x: np.ndarray,
+    y: np.ndarray,
+    n_classes: int,
+    *,
+    c_reg: float = 1.0,
+    standardize: bool = False,
+    seed: int = 42,
+) -> tuple[float, float] | None:
+    """Stratified k-fold L2 LogisticRegression CV with optional fold-strict standardization."""
+    counts = np.bincount(y, minlength=n_classes)
+    n_folds = min(5, int(counts.min()))
     if n_folds < 2:
         return None
-
     try:
         from sklearn.linear_model import LogisticRegression  # type: ignore[import-not-found]
-        from sklearn.metrics import accuracy_score, roc_auc_score  # type: ignore[import-not-found]
         from sklearn.model_selection import StratifiedKFold  # type: ignore[import-not-found]
+        from sklearn.preprocessing import StandardScaler  # type: ignore[import-not-found]
 
         skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed)
         accs: list[float] = []
         aurocs: list[float] = []
         for tr, te in skf.split(x, y):
-            clf = LogisticRegression(max_iter=500, C=1.0)
-            clf.fit(x[tr], y[tr])
-            preds = clf.predict(x[te])
-            accs.append(float(accuracy_score(y[te], preds)))
-            probs = clf.predict_proba(x[te])
-            if len(valid_classes) == 2:
-                aurocs.append(float(roc_auc_score(y[te], probs[:, 1])))
-            else:
-                aurocs.append(float(roc_auc_score(y[te], probs, multi_class="ovr")))
-        return {
-            "n_samples": float(len(keep)),
-            "n_classes": float(len(valid_classes)),
-            "probe_acc": round(float(np.mean(accs)), 4),
-            "probe_auroc": round(float(np.mean(aurocs)), 4),
-        }
+            x_tr, x_te = x[tr], x[te]
+            if standardize:
+                scaler = StandardScaler()
+                x_tr = scaler.fit_transform(x_tr)
+                x_te = scaler.transform(x_te)
+            clf = LogisticRegression(max_iter=500, C=c_reg)
+            clf.fit(x_tr, y[tr])
+            probs = clf.predict_proba(x_te)
+            acc, auc = _score_predictions(y[te], probs, n_classes)
+            accs.append(acc)
+            aurocs.append(auc)
+        return round(float(np.mean(accs)), 4), round(float(np.mean(aurocs)), 4)
     except ImportError:
-        # Nearest-centroid CV fallback when scikit-learn is not installed
-        rng = np.random.default_rng(seed)
-        order = rng.permutation(len(y))
-        folds = np.array_split(order, n_folds)
-        accs = []
-        for f_idx in range(n_folds):
-            te = folds[f_idx]
-            tr = np.concatenate([folds[j] for j in range(n_folds) if j != f_idx])
-            cents = np.stack([np.mean(x[tr][y[tr] == c], axis=0) for c in range(len(valid_classes))], axis=0)
-            cents /= np.maximum(np.linalg.norm(cents, axis=1, keepdims=True), 1e-12)
-            pred = np.argmax(x[te] @ cents.T, axis=1)
-            accs.append(float(np.mean(pred == y[te])))
-        return {
-            "n_samples": float(len(keep)),
-            "n_classes": float(len(valid_classes)),
-            "probe_acc": round(float(np.mean(accs)), 4),
-        }
+        return None
+
+
+def _fewshot_draws(y: np.ndarray, n_classes: int, k_shot: int = 5, n_trials: int = 5, seed: int = 42) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Generate stratified k-shot train/test index pairs when every class has >= k_shot + 2 samples."""
+    counts = np.bincount(y, minlength=n_classes)
+    if int(counts.min()) < k_shot + 2:
+        return []
+    rng = np.random.default_rng(seed)
+    draws: list[tuple[np.ndarray, np.ndarray]] = []
+    for _ in range(n_trials):
+        tr_parts: list[np.ndarray] = []
+        te_parts: list[np.ndarray] = []
+        for c in range(n_classes):
+            c_idx = np.flatnonzero(y == c)
+            perm = rng.permutation(c_idx)
+            tr_parts.append(perm[:k_shot])
+            te_parts.append(perm[k_shot:])
+        draws.append((np.concatenate(tr_parts), np.concatenate(te_parts)))
+    return draws
+
+
+def _fit_logreg_fewshot(
+    x: np.ndarray,
+    y: np.ndarray,
+    n_classes: int,
+    draws: list[tuple[np.ndarray, np.ndarray]],
+    *,
+    c_reg: float = 1.0,
+    standardize: bool = False,
+) -> float | None:
+    if not draws:
+        return None
+    try:
+        from sklearn.linear_model import LogisticRegression  # type: ignore[import-not-found]
+        from sklearn.preprocessing import StandardScaler  # type: ignore[import-not-found]
+
+        aurocs: list[float] = []
+        for tr, te in draws:
+            x_tr, x_te = x[tr], x[te]
+            if standardize:
+                scaler = StandardScaler()
+                x_tr = scaler.fit_transform(x_tr)
+                x_te = scaler.transform(x_te)
+            clf = LogisticRegression(max_iter=500, C=c_reg)
+            clf.fit(x_tr, y[tr])
+            _, auc = _score_predictions(y[te], clf.predict_proba(x_te), n_classes)
+            aurocs.append(auc)
+        return round(float(np.mean(aurocs)), 4)
+    except ImportError:
+        return None
+
+
+def _build_raw_ms1_matrix(ds: DiskBackedChromaFMDataset, idxs: list[int]) -> np.ndarray:
+    """Build aligned per-study raw MS1 compound-intensity matrix (N_samples, M_compounds)."""
+    samples = [ds[i] for i in idxs]
+    feat_to_col: dict[str, int] = {}
+    for s in samples:
+        if s.feature_ids:
+            for fid in s.feature_ids:
+                if fid not in feat_to_col:
+                    feat_to_col[fid] = len(feat_to_col)
+    if not feat_to_col:
+        return np.zeros((len(samples), 1), dtype=np.float32)
+    mat = np.zeros((len(samples), len(feat_to_col)), dtype=np.float32)
+    for row_i, s in enumerate(samples):
+        if s.feature_ids:
+            for j, fid in enumerate(s.feature_ids):
+                mat[row_i, feat_to_col[fid]] = float(s.normalized_abundance[j])
+    return mat
+
+
+def _extract_penultimate_states(
+    model: ChromaFMModel,
+    ds: DiskBackedChromaFMDataset,
+    idxs: list[int],
+    *,
+    device: torch.device,
+    use_bf16: bool,
+    chunk_size: int = 24,
+) -> dict[str, torch.Tensor]:
+    """Precompute frozen penultimate Transformer states (input to last block) in bounded GPU chunks."""
+    sub = [ds[i] for i in idxs]
+    raw_max_m = max(max(int(s.mz.shape[0]) for s in sub), 1)
+    collate = make_collate_fn(
+        ds, mask_ratio=0.0, ms2_embed_dim=model.cfg.ms2_embed_dim, training=False, fixed_max_m=raw_max_m
+    )
+    h_parts: list[torch.Tensor] = []
+    fmask_parts: list[torch.Tensor] = []
+    tmask_parts: list[torch.Tensor] = []
+    dqs_parts: list[torch.Tensor] = []
+    abund_parts: list[torch.Tensor] = []
+    all_valid_global = True
+
+    for start in range(0, len(sub), chunk_size):
+        batch = collate(sub[start : start + chunk_size])
+        av = bool(batch["token_mask"].all().item())
+        all_valid_global = all_valid_global and av
+        bdev = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+        b = bdev["mz"].shape[0]
+        with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            feat_toks, mod_tok = model.tokenizer(
+                mz=bdev["mz"],
+                kmd=bdev["kmd"],
+                relative_rt=bdev["relative_rt"],
+                abundance=bdev["abundance"],
+                dqs=bdev["dqs"],
+                eic_patches=bdev["eic_patches"],
+                iso_features=bdev["iso_features"],
+                analyzer_id=bdev["analyzer_id"],
+                polarity_id=bdev["polarity_id"],
+                chrom_id=bdev["chrom_id"],
+                abundance_mask=None,
+            )
+            cls_tok = model.cls_bio.expand(b, -1, -1)
+            h = torch.cat([cls_tok, mod_tok, feat_toks], dim=1)
+            prefix_valid = torch.ones((b, 2), dtype=torch.bool, device=device)
+            full_mask = torch.cat([prefix_valid, bdev["token_mask"]], dim=1)
+            for blk in model.blocks[:-1]:
+                h = blk(h, full_mask, all_valid=av)
+        h_parts.append(h.detach())
+        fmask_parts.append(full_mask.detach())
+        tmask_parts.append(bdev["token_mask"].detach())
+        dqs_parts.append(bdev["dqs"].detach())
+        abund_parts.append(bdev["abundance"].detach())
+
+    return {
+        "h_prev": torch.cat(h_parts, dim=0),
+        "full_mask": torch.cat(fmask_parts, dim=0),
+        "token_mask": torch.cat(tmask_parts, dim=0),
+        "dqs": torch.cat(dqs_parts, dim=0),
+        "abundance": torch.cat(abund_parts, dim=0),
+        "all_valid": torch.tensor(all_valid_global),
+    }
+
+
+def _finetune_single_split(
+    model: ChromaFMModel,
+    cached: dict[str, torch.Tensor],
+    y: np.ndarray,
+    tr: np.ndarray,
+    te: np.ndarray,
+    n_classes: int,
+    *,
+    device: torch.device,
+    use_bf16: bool,
+    epochs: int = 25,
+    lr: float = 2e-4,
+    seed: int = 42,
+) -> tuple[float, float]:
+    """Fine-tune last Transformer block + pooling readout + linear head strictly on training fold."""
+    torch.manual_seed(seed)
+    last_blk = copy.deepcopy(model.blocks[-1]).to(device).train()
+    final_norm = copy.deepcopy(model.final_norm).to(device).train()
+    pool_gate = copy.deepcopy(model.pool_gate).to(device).train()
+    sample_proj = copy.deepcopy(model.sample_proj).to(device).train()
+    head = nn.Linear(model.cfg.d_model, n_classes).to(device)
+    use_signed = bool(model.cfg.use_signed_abundance_pooling)
+    all_valid = bool(cached["all_valid"].item())
+
+    params = (
+        list(last_blk.parameters())
+        + list(final_norm.parameters())
+        + list(pool_gate.parameters())
+        + list(sample_proj.parameters())
+        + list(head.parameters())
+    )
+    opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.05)
+
+    tr_idx = torch.tensor(tr, dtype=torch.long, device=device)
+    te_idx = torch.tensor(te, dtype=torch.long, device=device)
+    y_tr = torch.tensor(y[tr], dtype=torch.long, device=device)
+    # Class-balanced weights so imbalanced clinical cohorts don't collapse to majority class
+    cls_counts = np.bincount(y[tr], minlength=n_classes).astype(np.float32)
+    cls_w = torch.tensor(len(tr) / np.maximum(cls_counts * n_classes, 1.0), dtype=torch.float32, device=device)
+
+    def _forward_sub(idx_t: torch.Tensor) -> torch.Tensor:
+        h = last_blk(cached["h_prev"][idx_t], cached["full_mask"][idx_t], all_valid=all_valid)
+        h = final_norm(h)
+        h_cls = h[:, 0, :]
+        z_feat = h[:, 2:, :]
+        dqs_sub = cached["dqs"][idx_t]
+        tmask_sub = cached["token_mask"][idx_t]
+        gate_logits = pool_gate(z_feat).squeeze(-1) + torch.log(torch.clamp(dqs_sub, min=0.05))
+        gate_logits = gate_logits.masked_fill(~tmask_sub, -1e4)
+        attn_w = F.softmax(gate_logits, dim=-1).unsqueeze(-1)
+        h_pool = torch.sum(attn_w * z_feat, dim=1)
+        if use_signed:
+            abund_eff = torch.clamp(cached["abundance"][idx_t], -6.0, 6.0) / 3.0
+            h_signed = torch.sum(attn_w * (abund_eff.unsqueeze(-1) * z_feat), dim=1)
+            h_bio = F.normalize(sample_proj(torch.cat([h_cls, h_pool, h_signed], dim=-1)), p=2, dim=-1)
+        else:
+            h_bio = F.normalize(sample_proj(torch.cat([h_cls, h_pool], dim=-1)), p=2, dim=-1)
+        return head(h_bio)
+
+    bs = min(32, len(tr))
+    for _ in range(epochs):
+        perm = torch.randperm(len(tr), device=device)
+        for start in range(0, len(tr), bs):
+            sub_p = perm[start : start + bs]
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                logits = _forward_sub(tr_idx[sub_p])
+                loss = F.cross_entropy(logits, y_tr[sub_p], weight=cls_w)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(params, 1.0)
+            opt.step()
+
+    last_blk.eval()
+    final_norm.eval()
+    pool_gate.eval()
+    sample_proj.eval()
+    head.eval()
+    with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+        te_parts = [_forward_sub(te_idx[s : s + 32]).float() for s in range(0, len(te_idx), 32)]
+        te_logits = torch.cat(te_parts, dim=0)
+        probs = F.softmax(te_logits, dim=-1).cpu().numpy()
+    return _score_predictions(y[te], probs, n_classes)
+
+
+def _within_study_phenotype_benchmark(
+    embs: np.ndarray,
+    labels: list[str],
+    *,
+    ds: DiskBackedChromaFMDataset | None = None,
+    idxs: list[int] | None = None,
+    model: ChromaFMModel | None = None,
+    device: torch.device | None = None,
+    use_bf16: bool = False,
+    run_finetune: bool = True,
+    ft_epochs: int = 25,
+    seed: int = 42,
+) -> dict[str, float] | None:
+    """Compare Frozen ChromaFM, Fine-Tuned ChromaFM, and Raw-MS1 L2 LogReg on exact same CV & 5-shot splits."""
+    prep = _prepare_valid_classes(labels, min_per_class=4)
+    if prep is None:
+        return None
+    keep, y, valid_classes = prep
+    n_classes = len(valid_classes)
+    x_emb = embs[keep]
+    counts = np.bincount(y, minlength=n_classes)
+    n_folds = min(5, int(counts.min()))
+    if n_folds < 2:
+        return None
+
+    out: dict[str, float] = {
+        "n_samples": float(len(keep)),
+        "n_classes": float(n_classes),
+    }
+
+    frozen_cv = _fit_logreg_cv(x_emb, y, n_classes, c_reg=1.0, standardize=False, seed=seed)
+    if frozen_cv is None:
+        return None
+    out["probe_acc"], out["probe_auroc"] = frozen_cv
+
+    draws = _fewshot_draws(y, n_classes, k_shot=5, n_trials=5, seed=seed)
+    f5 = _fit_logreg_fewshot(x_emb, y, n_classes, draws, c_reg=1.0, standardize=False)
+    if f5 is not None:
+        out["frozen_fewshot5_auroc"] = f5
+
+    if ds is not None and idxs is not None:
+        keep_ds_idxs = [idxs[k] for k in keep]
+        x_raw = _build_raw_ms1_matrix(ds, keep_ds_idxs)
+        raw_cv = _fit_logreg_cv(x_raw, y, n_classes, c_reg=0.1, standardize=True, seed=seed)
+        if raw_cv is not None:
+            out["raw_ms1_acc"], out["raw_ms1_auroc"] = raw_cv
+        r5 = _fit_logreg_fewshot(x_raw, y, n_classes, draws, c_reg=0.1, standardize=True)
+        if r5 is not None:
+            out["raw_ms1_fewshot5_auroc"] = r5
+
+        if run_finetune and model is not None and device is not None:
+            from sklearn.model_selection import StratifiedKFold  # type: ignore[import-not-found]
+
+            cached = _extract_penultimate_states(model, ds, keep_ds_idxs, device=device, use_bf16=use_bf16)
+            skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed)
+            ft_accs: list[float] = []
+            ft_aucs: list[float] = []
+            for f_i, (tr, te) in enumerate(skf.split(x_emb, y)):
+                acc, auc = _finetune_single_split(
+                    model, cached, y, tr, te, n_classes, device=device, use_bf16=use_bf16, epochs=ft_epochs, seed=seed + f_i
+                )
+                ft_accs.append(acc)
+                ft_aucs.append(auc)
+            out["finetuned_acc"] = round(float(np.mean(ft_accs)), 4)
+            out["finetuned_auroc"] = round(float(np.mean(ft_aucs)), 4)
+
+            if draws:
+                ft5_aucs: list[float] = []
+                for d_i, (tr, te) in enumerate(draws):
+                    _, auc = _finetune_single_split(
+                        model, cached, y, tr, te, n_classes, device=device, use_bf16=use_bf16, epochs=ft_epochs, seed=seed + 100 + d_i
+                    )
+                    ft5_aucs.append(auc)
+                out["finetuned_fewshot5_auroc"] = round(float(np.mean(ft5_aucs)), 4)
+
+    return out
 
 
 def _study_silhouette_cosine(embs: np.ndarray, study_ids: list[str]) -> float | None:
@@ -110,7 +406,6 @@ def _study_silhouette_cosine(embs: np.ndarray, study_ids: list[str]) -> float | 
     return round(float(np.mean(vals)), 4) if vals else None
 
 
-@torch.no_grad()
 def evaluate_checkpoint(
     checkpoint_path: str,
     corpus_location: str,
@@ -119,6 +414,8 @@ def evaluate_checkpoint(
     max_tokens: int = 1024,
     min_dqs: float = 0.35,
     cache_dir: str = "/tmp/chromafm_train_cache",
+    run_finetune: bool = True,
+    ft_epochs: int = 25,
 ) -> dict[str, object]:
     """Load checkpoint and evaluate all 3 Phase 2 goals strictly MS1-only."""
     cdir = Path(cache_dir)
@@ -175,43 +472,44 @@ def evaluate_checkpoint(
     unit_feat_mz: dict[str, dict[str, float]] = defaultdict(dict)
 
     cursor = 0
-    for batch in loader:
-        b = batch["mz"].shape[0]
-        all_valid = bool(batch["token_mask"].all().item())
-        bdev = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-            out = model(
-                mz=bdev["mz"],
-                kmd=bdev["kmd"],
-                relative_rt=bdev["relative_rt"],
-                abundance=bdev["abundance"],
-                dqs=bdev["dqs"],
-                eic_patches=bdev["eic_patches"],
-                iso_features=bdev["iso_features"],
-                token_mask=bdev["token_mask"],
-                analyzer_id=bdev["analyzer_id"],
-                polarity_id=bdev["polarity_id"],
-                chrom_id=bdev["chrom_id"],
-                abundance_mask=None,
-                grl_lambda=0.0,
-                all_valid=all_valid,
-                compute_ms2=False,
-            )
-        sample_embs.append(out.sample_embedding.float().cpu().numpy())
-        z_np = out.feature_embeddings.float().cpu().numpy()
-        for off in range(b):
-            s = ds[cursor + off]
-            uid = s.unit_id or f"{s.study_id}__{s.assay_id}"
-            if s.feature_ids:
-                for j, fid in enumerate(s.feature_ids):
-                    vec = z_np[off, j]
-                    if fid not in unit_feat_sum[uid]:
-                        unit_feat_sum[uid][fid] = vec.copy()
-                        unit_feat_mz[uid][fid] = float(s.mz[j])
-                    else:
-                        unit_feat_sum[uid][fid] += vec
-                    unit_feat_cnt[uid][fid] += 1
-        cursor += b
+    with torch.no_grad():
+        for batch in loader:
+            b = batch["mz"].shape[0]
+            all_valid = bool(batch["token_mask"].all().item())
+            bdev = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                out = model(
+                    mz=bdev["mz"],
+                    kmd=bdev["kmd"],
+                    relative_rt=bdev["relative_rt"],
+                    abundance=bdev["abundance"],
+                    dqs=bdev["dqs"],
+                    eic_patches=bdev["eic_patches"],
+                    iso_features=bdev["iso_features"],
+                    token_mask=bdev["token_mask"],
+                    analyzer_id=bdev["analyzer_id"],
+                    polarity_id=bdev["polarity_id"],
+                    chrom_id=bdev["chrom_id"],
+                    abundance_mask=None,
+                    grl_lambda=0.0,
+                    all_valid=all_valid,
+                    compute_ms2=False,
+                )
+            sample_embs.append(out.sample_embedding.float().cpu().numpy())
+            z_np = out.feature_embeddings.float().cpu().numpy()
+            for off in range(b):
+                s = ds[cursor + off]
+                uid = s.unit_id or f"{s.study_id}__{s.assay_id}"
+                if s.feature_ids:
+                    for j, fid in enumerate(s.feature_ids):
+                        vec = z_np[off, j]
+                        if fid not in unit_feat_sum[uid]:
+                            unit_feat_sum[uid][fid] = vec.copy()
+                            unit_feat_mz[uid][fid] = float(s.mz[j])
+                        else:
+                            unit_feat_sum[uid][fid] += vec
+                        unit_feat_cnt[uid][fid] += 1
+            cursor += b
 
     embs = np.concatenate(sample_embs, axis=0)
     studies = [s.study_id for s in ds.index_entries]
@@ -219,14 +517,24 @@ def evaluate_checkpoint(
     bios = [s.biospecimen_id for s in ds.index_entries]
     roles = [s.role for s in ds.index_entries]
 
-    # Goal 1: Within-study phenotype linear probes
+    # Goal 1: Within-study phenotype benchmarks (Frozen ChromaFM vs Fine-Tuned ChromaFM vs Raw MS1 Baseline)
     pheno_probes: dict[str, dict[str, float]] = {}
     by_unit_idx: dict[str, list[int]] = defaultdict(list)
     for i, s in enumerate(ds.index_entries):
         if s.phenotype_label and s.role == "biological":
             by_unit_idx[s.unit_id or f"{s.study_id}__{s.assay_id}"].append(i)
     for uid, idxs in sorted(by_unit_idx.items()):
-        res_p = _within_study_linear_probe(embs[idxs], [str(ds.index_entries[i].phenotype_label) for i in idxs])
+        res_p = _within_study_phenotype_benchmark(
+            embs[idxs],
+            [str(ds.index_entries[i].phenotype_label) for i in idxs],
+            ds=ds,
+            idxs=idxs,
+            model=model,
+            device=device,
+            use_bf16=use_bf16,
+            run_finetune=run_finetune,
+            ft_epochs=ft_epochs,
+        )
         if res_p is not None:
             pheno_probes[uid] = res_p
 
@@ -307,39 +615,43 @@ def evaluate_checkpoint(
                         collate_fn=make_collate_fn(p_ds, mask_ratio=0.0, ms2_embed_dim=cfg.ms2_embed_dim, training=False),
                     )
                     p_cur = 0
-                    for pbatch in p_loader:
-                        pb = pbatch["mz"].shape[0]
-                        pbdev = {k: v.to(device, non_blocking=True) for k, v in pbatch.items()}
-                        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                            pout = model(
-                                mz=pbdev["mz"],
-                                kmd=pbdev["kmd"],
-                                relative_rt=pbdev["relative_rt"],
-                                abundance=pbdev["abundance"],
-                                dqs=pbdev["dqs"],
-                                eic_patches=pbdev["eic_patches"],
-                                iso_features=pbdev["iso_features"],
-                                token_mask=pbdev["token_mask"],
-                                analyzer_id=pbdev["analyzer_id"],
-                                polarity_id=pbdev["polarity_id"],
-                                chrom_id=pbdev["chrom_id"],
-                                abundance_mask=None,
-                                grl_lambda=0.0,
-                            )
-                        pz_np = pout.feature_embeddings.float().cpu().numpy()
-                        for off in range(pb):
-                            ps = p_ds[p_cur + off]
-                            puid = ps.unit_id or f"{ps.study_id}__{ps.assay_id}"
-                            if ps.feature_ids:
-                                for j, fid in enumerate(ps.feature_ids):
-                                    vec = pz_np[off, j]
-                                    if fid not in unit_feat_sum[puid]:
-                                        unit_feat_sum[puid][fid] = vec.copy()
-                                        unit_feat_mz[puid][fid] = float(ps.mz[j])
-                                    else:
-                                        unit_feat_sum[puid][fid] += vec
-                                    unit_feat_cnt[puid][fid] += 1
-                        p_cur += pb
+                    with torch.no_grad():
+                        for pbatch in p_loader:
+                            pb = pbatch["mz"].shape[0]
+                            p_all_valid = bool(pbatch["token_mask"].all().item())
+                            pbdev = {k: v.to(device, non_blocking=True) for k, v in pbatch.items()}
+                            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                                pout = model(
+                                    mz=pbdev["mz"],
+                                    kmd=pbdev["kmd"],
+                                    relative_rt=pbdev["relative_rt"],
+                                    abundance=pbdev["abundance"],
+                                    dqs=pbdev["dqs"],
+                                    eic_patches=pbdev["eic_patches"],
+                                    iso_features=pbdev["iso_features"],
+                                    token_mask=pbdev["token_mask"],
+                                    analyzer_id=pbdev["analyzer_id"],
+                                    polarity_id=pbdev["polarity_id"],
+                                    chrom_id=pbdev["chrom_id"],
+                                    abundance_mask=None,
+                                    grl_lambda=0.0,
+                                    all_valid=p_all_valid,
+                                    compute_ms2=False,
+                                )
+                            pz_np = pout.feature_embeddings.float().cpu().numpy()
+                            for off in range(pb):
+                                ps = p_ds[p_cur + off]
+                                puid = ps.unit_id or f"{ps.study_id}__{ps.assay_id}"
+                                if ps.feature_ids:
+                                    for j, fid in enumerate(ps.feature_ids):
+                                        vec = pz_np[off, j]
+                                        if fid not in unit_feat_sum[puid]:
+                                            unit_feat_sum[puid][fid] = vec.copy()
+                                            unit_feat_mz[puid][fid] = float(ps.mz[j])
+                                        else:
+                                            unit_feat_sum[puid][fid] += vec
+                                        unit_feat_cnt[puid][fid] += 1
+                            p_cur += pb
 
             for (ua, ub), grp in pdf.groupby(["unit_a", "unit_b"]):
                 ua_s, ub_s = str(ua), str(ub)
@@ -416,6 +728,8 @@ def main() -> None:
     parser.add_argument("--split", default="heldout", choices=["heldout", "val", "test", "train", "all"])
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--min-dqs", type=float, default=0.35)
+    parser.add_argument("--no-finetune", action="store_true", help="Skip within-study last-block fine-tuning benchmark.")
+    parser.add_argument("--ft-epochs", type=int, default=25, help="Epochs per CV fold for within-study fine-tuning.")
     parser.add_argument("--output-json", default=None, help="Optional path to save evaluation report JSON.")
     args = parser.parse_args()
 
@@ -426,6 +740,8 @@ def main() -> None:
         max_tokens=args.max_tokens,
         min_dqs=args.min_dqs,
         cache_dir=args.cache_dir,
+        run_finetune=not args.no_finetune,
+        ft_epochs=args.ft_epochs,
     )
     txt = json.dumps(report, indent=2)
     if args.output_json:
