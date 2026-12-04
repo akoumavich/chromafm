@@ -29,6 +29,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
 from torch.utils.data import DataLoader
 
@@ -142,55 +143,237 @@ def _build_raw_ms1_matrix(ds: DiskBackedChromaFMDataset, idxs: list[int]) -> np.
     return mat
 
 
-def _infer_polarity_tag(assay_id: str) -> str:
-    up = assay_id.upper()
-    if "NEG" in up:
-        return "NEG"
-    if "POS" in up:
-        return "POS"
-    return "UNK"
+_MISSING_TOKENS = {
+    "",
+    "none",
+    "null",
+    "nan",
+    "na",
+    "n/a",
+    "-",
+    "missing",
+    "missing value",
+    "not applicable",
+    "not collected",
+    "not specified",
+    "not available",
+    "unknown",
+}
 
 
-def _sample_type_label(role: str, assay_id: str) -> str:
-    if role == "pooled_qc":
-        return "Pooled QC"
+def _clean_meta_str(val: object) -> str:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return ""
+    s = str(val).strip()
+    return "" if s.lower() in _MISSING_TOKENS else s
+
+
+def _load_run_ontology_map(assay_dirs: list[Path]) -> dict[tuple[str, str], dict[str, str]]:
+    """Read `runs_metadata.parquet` per assay for organism, tissue/matrix, batch, and biological classes."""
+    out: dict[tuple[str, str], dict[str, str]] = {}
+    cols = (
+        "run_id",
+        "ncbi_taxon",
+        "uberon_tissue",
+        "doid_disease",
+        "biological_sex",
+        "life_stage",
+        "batch_id",
+        "phenotype_label",
+    )
+    for adir in assay_dirs:
+        mpath = adir / "runs_metadata.parquet"
+        if not mpath.exists():
+            continue
+        try:
+            mdf = pd.read_parquet(mpath)
+        except Exception:
+            continue
+        uid = adir.name
+        present = [c for c in cols if c in mdf.columns]
+        if "run_id" not in present:
+            continue
+        for rec in mdf[present].to_dict(orient="records"):
+            rid = _clean_meta_str(rec.get("run_id"))
+            if not rid:
+                continue
+            out[(uid, rid)] = {c: _clean_meta_str(rec.get(c)) for c in present if c != "run_id"}
+    return out
+
+
+def _classify_bio_matrix(meta: dict[str, str], role: str) -> str:
+    """Map (ncbi_taxon, uberon_tissue) into clean high-level biological sample-type categories."""
     if role == "blank":
-        return "Blank"
-    if role == "standard":
-        return "Standard"
-    pol = _infer_polarity_tag(assay_id)
-    return f"Biological ({pol})" if pol != "UNK" else "Biological"
+        return "Blank / Control"
+    tax = meta.get("ncbi_taxon", "").lower()
+    tis = meta.get("uberon_tissue", "").lower()
+    joined = f"{tax} {tis}".strip()
+    if not joined:
+        return "Unannotated"
+
+    is_human = any(k in tax for k in ("homo sapiens", "human", "9606"))
+    is_rodent_animal = any(
+        k in tax
+        for k in (
+            "mus musculus",
+            "mouse",
+            "rattus",
+            "rat",
+            "sus scrofa",
+            "bos taurus",
+            "danio",
+            "zebrafish",
+            "gallus",
+            "drosophila",
+            "caenorhabditis",
+            "canis",
+            "macaca",
+            "animal",
+            "fish",
+            "coral",
+        )
+    )
+    is_plant = any(
+        k in joined
+        for k in (
+            "arabidopsis",
+            "plant",
+            "leaf",
+            "leaves",
+            "root",
+            "seed",
+            "fruit",
+            "flower",
+            "stem",
+            "oryza",
+            "zea mays",
+            "solanum",
+            "vitis",
+            "triticum",
+            "nicotiana",
+            "brassica",
+            "botanical",
+        )
+    )
+    is_microbe = any(
+        k in joined
+        for k in (
+            "escherichia",
+            "bacteria",
+            "staphylococcus",
+            "pseudomonas",
+            "streptomyces",
+            "bacillus",
+            "saccharomyces",
+            "yeast",
+            "candida",
+            "aspergillus",
+            "fungi",
+            "fungus",
+            "microb",
+            "culture",
+            "cell line",
+            "hela",
+            "hek293",
+        )
+    )
+
+    if any(k in tis for k in ("plasma", "serum")):
+        return "Human Plasma/Serum" if (is_human or not is_rodent_animal) else "Animal Plasma/Serum"
+    if any(k in tis for k in ("blood", "erythrocyte", "leukocyte", "pbmc")):
+        return "Human Blood" if (is_human or not is_rodent_animal) else "Animal Blood"
+    if "urine" in tis:
+        return "Human Urine" if (is_human or not is_rodent_animal) else "Animal Urine"
+    if any(k in tis for k in ("feces", "faeces", "stool", "fecal", "gut", "cecum", "colon")):
+        return "Human Feces/Gut" if (is_human or not is_rodent_animal) else "Animal Feces/Gut"
+    if is_plant:
+        return "Plant / Botanical"
+    if is_microbe:
+        return "Microbe / Cell Culture"
+    if is_human:
+        if tis:
+            return "Human Tissue/Fluid"
+        return "Human (Matrix Unspec.)"
+    if is_rodent_animal:
+        return "Mouse / Animal Tissue"
+    if any(k in joined for k in ("soil", "water", "sediment", "marine", "ocean", "food", "milk", "beer", "wine", "coffee", "tea")):
+        return "Food / Environmental"
+    if tis:
+        return "Other Tissue/Biofluid"
+    return "Unannotated"
+
+
+def _best_study_bio_labels(
+    ds: DiskBackedChromaFMDataset,
+    idxs: list[int],
+    ont_map: dict[tuple[str, str], dict[str, str]],
+) -> tuple[list[str], str] | None:
+    """Pick the cleanest biological grouping variable within a study (phenotype -> disease -> tissue -> sex -> life_stage)."""
+    candidates: list[tuple[str, list[str]]] = [
+        ("Phenotype", [_clean_meta_str(ds.index_entries[i].phenotype_label) for i in idxs]),
+    ]
+    for col, title in (
+        ("doid_disease", "Disease"),
+        ("uberon_tissue", "Tissue/Matrix"),
+        ("biological_sex", "Sex"),
+        ("life_stage", "Life Stage"),
+    ):
+        vals = [
+            ont_map.get((ds.index_entries[i].unit_id, ds.index_entries[i].run_id), {}).get(col, "")
+            for i in idxs
+        ]
+        candidates.append((title, vals))
+
+    best: tuple[float, list[str], str] | None = None
+    for title, vals in candidates:
+        counts = Counter(v for v in vals if v)
+        valid_cls = [c for c, cnt in counts.items() if cnt >= 5]
+        if len(valid_cls) < 2 or len(valid_cls) > 10:
+            continue
+        covered = sum(counts[c] for c in valid_cls)
+        # Prefer high coverage & crisp 2-6 class groupings
+        score = float(covered) + (40.0 if title in ("Phenotype", "Disease", "Tissue/Matrix") else 0.0)
+        if best is None or score > best[0]:
+            best = (score, vals, title)
+    return (best[1], best[2]) if best is not None else None
 
 
 def _select_showcase_studies(
     ds: DiskBackedChromaFMDataset,
+    ont_map: dict[tuple[str, str], dict[str, str]],
     explicit_studies: list[str] | None,
     max_studies: int = 4,
 ) -> list[str]:
-    """Pick the richest held-out studies with >=2 biological classes (preferring multi-assay/batch studies)."""
+    """Pick the LARGEST studies with both batch/assay variation and >=2 clear biological classes."""
     if explicit_studies:
         avail = {e.study_id for e in ds.index_entries}
         return [s for s in explicit_studies if s in avail]
 
     by_study: dict[str, list[int]] = defaultdict(list)
     for i, e in enumerate(ds.index_entries):
-        by_study[e.study_id].append(i)
+        if e.role == "biological":
+            by_study[e.study_id].append(i)
 
     scored: list[tuple[float, str]] = []
     for sid, idxs in by_study.items():
-        bio_labels = [
-            str(ds.index_entries[i].phenotype_label)
-            for i in idxs
-            if ds.index_entries[i].role == "biological" and ds.index_entries[i].phenotype_label
-        ]
-        counts = Counter(bio_labels)
-        valid_cls = [c for c, cnt in counts.items() if cnt >= 4]
-        if len(valid_cls) < 2:
+        if len(idxs) < 20:
             continue
+        bio_res = _best_study_bio_labels(ds, idxs, ont_map)
+        if bio_res is None:
+            continue
+        vals, _ = bio_res
+        counts = Counter(v for v in vals if v)
+        valid_cls = [c for c, cnt in counts.items() if cnt >= 5]
+        n_covered = sum(counts[c] for c in valid_cls)
         n_assays = len({ds.index_entries[i].assay_id for i in idxs})
-        n_bio = sum(counts[c] for c in valid_cls)
-        # Strongly prioritize studies with multiple assays/batches AND rich class counts
-        score = (1000.0 if n_assays >= 2 else 0.0) + min(n_bio, 300) + 25.0 * len(valid_cls)
+        batches = {
+            ont_map.get((ds.index_entries[i].unit_id, ds.index_entries[i].run_id), {}).get("batch_id", "")
+            for i in idxs
+        }
+        batches.discard("")
+        has_real_batch = (n_assays >= 2) or (len(batches) >= 2)
+        # Strongly prioritize LARGE multi-assay/multi-batch studies so clusters are unmistakable!
+        score = (500.0 if has_real_batch else 0.0) + float(min(n_covered, 400)) * 2.0 + 15.0 * len(valid_cls)
         scored.append((score, sid))
 
     scored.sort(reverse=True)
@@ -313,33 +496,56 @@ def generate_visualizations(
         raise RuntimeError(f"Need at least 4 runs to visualize (got {len(ds)}).")
 
     embs = _encode_dataset(model, ds, device=device, use_bf16=use_bf16)
+    ont_map = _load_run_ontology_map(assay_dirs)
     study_ids = [e.study_id for e in ds.index_entries]
     assay_ids = [e.assay_id for e in ds.index_entries]
     roles = [e.role for e in ds.index_entries]
     bios = [e.biospecimen_id for e in ds.index_entries]
-    sample_types = [_sample_type_label(e.role, e.assay_id) for e in ds.index_entries]
+    bio_matrices = [
+        _classify_bio_matrix(ont_map.get((e.unit_id, e.run_id), {}), e.role)
+        for e in ds.index_entries
+    ]
 
     sil = _study_silhouette_cosine(embs, study_ids)
+    ann_idx = [i for i, m in enumerate(bio_matrices) if m not in ("Unannotated", "Blank / Control")]
+    matrix_sil = (
+        _study_silhouette_cosine(embs[ann_idx], [bio_matrices[i] for i in ann_idx])
+        if len(ann_idx) >= 10
+        else None
+    )
     pca_coords, (v1, v2) = _pca_2d(embs)
     nl_coords, nl_name = _nonlinear_2d(embs, seed=seed)
 
     saved_files: list[str] = []
 
     # ------------------------------------------------------------------
-    # Figure 1: Global Embeddings colored by Study ID & Sample Type
+    # Figure 1: Global Embeddings colored by Study ID & Biological Matrix / Organism
     # ------------------------------------------------------------------
     top_studies = [s for s, _ in Counter(study_ids).most_common(12)]
     study_cmap = plt.get_cmap("tab20")
     study_color_map = {s: study_cmap(i / 20.0) for i, s in enumerate(top_studies)}
 
-    type_palette = {
-        "Biological (POS)": "#1f77b4",
-        "Biological (NEG)": "#ff7f0e",
-        "Biological": "#2ca02c",
-        "Pooled QC": "#d62728",
-        "Blank": "#7f7f7f",
-        "Standard": "#9467bd",
+    matrix_palette = {
+        "Human Plasma/Serum": "#d62728",
+        "Human Blood": "#e377c2",
+        "Human Urine": "#ff7f0e",
+        "Human Feces/Gut": "#8c564b",
+        "Human Tissue/Fluid": "#9467bd",
+        "Human (Matrix Unspec.)": "#f7b6d2",
+        "Animal Plasma/Serum": "#17becf",
+        "Animal Blood": "#aec7e8",
+        "Animal Urine": "#ffbb78",
+        "Animal Feces/Gut": "#c49c94",
+        "Mouse / Animal Tissue": "#1f77b4",
+        "Plant / Botanical": "#2ca02c",
+        "Microbe / Cell Culture": "#bcbd22",
+        "Food / Environmental": "#393b79",
+        "Other Tissue/Biofluid": "#637939",
+        "Blank / Control": "#7f7f7f",
+        "Unannotated": "#d9d9d9",
     }
+    mat_counts = Counter(bio_matrices)
+    ordered_mats = [m for m, _ in mat_counts.most_common() if m != "Unannotated"]
 
     fig, axes = plt.subplots(2, 2, figsize=(16, 13), dpi=220)
     proj_rows = [
@@ -376,31 +582,43 @@ def generate_visualizations(
         if r_i == 0:
             ax.legend(fontsize=7.5, ncol=2, loc="best", framealpha=0.85, markerscale=1.4)
 
-        # Right: Sample Type / Polarity
+        # Right: Biological Sample Matrix / Organism Class
         ax2 = axes[r_i, 1]
-        for stype in ["Biological (POS)", "Biological (NEG)", "Biological", "Blank", "Standard", "Pooled QC"]:
-            m = np.array([t == stype for t in sample_types], dtype=bool)
+        unann_m = np.array([t == "Unannotated" for t in bio_matrices], dtype=bool)
+        if np.any(unann_m):
+            ax2.scatter(
+                coords[unann_m, 0],
+                coords[unann_m, 1],
+                s=11,
+                alpha=0.25,
+                color=matrix_palette["Unannotated"],
+                label=f"Unannotated ({int(unann_m.sum())})",
+                linewidths=0,
+            )
+        for mtype in ordered_mats[:12]:
+            m = np.array([t == mtype for t in bio_matrices], dtype=bool)
             if not np.any(m):
                 continue
-            is_qc = stype == "Pooled QC"
             ax2.scatter(
                 coords[m, 0],
                 coords[m, 1],
-                s=34 if is_qc else 15,
-                alpha=0.92 if is_qc else 0.55,
-                marker="D" if is_qc else "o",
-                edgecolors="black" if is_qc else "none",
-                linewidths=0.4 if is_qc else 0.0,
-                color=type_palette.get(stype, "#333333"),
-                label=f"{stype} ({int(m.sum())})",
+                s=20,
+                alpha=0.78,
+                color=matrix_palette.get(mtype, "#333333"),
+                label=f"{mtype} ({int(m.sum())})",
+                linewidths=0,
             )
-        ax2.set_title(f"{proj_lbl} — Colored by Sample Type & Polarity", fontsize=11, fontweight="bold")
+        ax2.set_title(
+            f"{proj_lbl} — Colored by Biological Sample Matrix (sil={matrix_sil})",
+            fontsize=11,
+            fontweight="bold",
+        )
         ax2.grid(alpha=0.2)
         if r_i == 0:
-            ax2.legend(fontsize=8.5, loc="best", framealpha=0.9, markerscale=1.2)
+            ax2.legend(fontsize=7.8, ncol=2, loc="best", framealpha=0.9, markerscale=1.3)
 
     fig.suptitle(
-        f"ChromaFM Held-Out Sample Embeddings ({len(ds)} runs across {len(set(study_ids))} unseen studies, MS1-only)",
+        f"ChromaFM Sample Embeddings ({len(ds)} runs across {len(set(study_ids))} studies, split={split}, MS1-only)",
         fontsize=13,
         fontweight="bold",
         y=0.995,
@@ -414,7 +632,7 @@ def generate_visualizations(
     # ------------------------------------------------------------------
     # Figure 2: Within-Study Batch / Polarity vs Biological Classes
     # ------------------------------------------------------------------
-    showcase = _select_showcase_studies(ds, studies, max_studies=4)
+    showcase = _select_showcase_studies(ds, ont_map, studies, max_studies=4)
     if showcase:
         fig, axes = plt.subplots(len(showcase), 3, figsize=(18, 5.0 * len(showcase)), dpi=220)
         if len(showcase) == 1:
@@ -422,14 +640,15 @@ def generate_visualizations(
         tab10 = plt.get_cmap("tab10")
 
         for row_i, sid in enumerate(showcase):
-            s_idxs = [
-                i
-                for i, e in enumerate(ds.index_entries)
-                if e.study_id == sid and e.role == "biological" and e.phenotype_label
-            ]
+            all_bio_idxs = [i for i, e in enumerate(ds.index_entries) if e.study_id == sid and e.role == "biological"]
+            bio_res = _best_study_bio_labels(ds, all_bio_idxs, ont_map)
+            if bio_res is None:
+                continue
+            raw_bio_vals, bio_var_name = bio_res
+            s_idxs = [idx_g for idx_g, val in zip(all_bio_idxs, raw_bio_vals, strict=True) if val]
+            s_phenos = [val for val in raw_bio_vals if val]
             s_assays = sorted({ds.index_entries[i].assay_id for i in s_idxs})
             s_emb = embs[s_idxs]
-            s_phenos = [str(ds.index_entries[i].phenotype_label) for i in s_idxs]
             top_phenos = [p for p, _ in Counter(s_phenos).most_common(6)]
             p_colors = {p: tab10(k / 10.0) for k, p in enumerate(top_phenos)}
 
@@ -456,31 +675,43 @@ def generate_visualizations(
                     color=p_colors[p],
                     label=f"{p[:22]} ({len(m)})",
                 )
-            ax0.set_title(f"{sid} ({main_assay})\nRaw MS1 PCA ({rv1:.0f}%+{rv2:.0f}%) — Biology", fontsize=10, fontweight="bold")
+            ax0.set_title(
+                f"{sid} ({main_assay[:26]}, n={len(main_local)})\nRaw MS1 PCA ({rv1:.0f}%+{rv2:.0f}%) — {bio_var_name}",
+                fontsize=9.5,
+                fontweight="bold",
+            )
             ax0.grid(alpha=0.2)
             ax0.legend(fontsize=7.5, loc="best", framealpha=0.85)
 
-            # Col 2: ChromaFM h_bio colored by Analytical Batch (Assay/Polarity if multi-assay, else Run-Order Quartiles)
+            # Col 2: ChromaFM h_bio colored by explicit batch_id -> assay/polarity -> run-order quartiles
             ax1 = axes[row_i, 1]
-            if len(s_assays) >= 2:
+            explicit_batches = [
+                ont_map.get((ds.index_entries[i].unit_id, ds.index_entries[i].run_id), {}).get("batch_id", "")
+                for i in s_idxs
+            ]
+            uniq_exp_b = sorted({b for b in explicit_batches if b})
+            if len(uniq_exp_b) >= 2:
+                batch_labels = [b or "Batch Unk" for b in explicit_batches]
+                batch_title = f"{sid} (n={len(s_idxs)})\nChromaFM h_bio PCA ({cv1:.0f}%+{cv2:.0f}%) — Analytical Batch"
+            elif len(s_assays) >= 2:
                 batch_labels = [ds.index_entries[i].assay_id for i in s_idxs]
-                batch_title = f"{sid} (all {len(s_assays)} assays)\nChromaFM h_bio PCA ({cv1:.0f}%+{cv2:.0f}%) — Assay/Batch"
+                batch_title = f"{sid} ({len(s_assays)} assays, n={len(s_idxs)})\nChromaFM h_bio PCA ({cv1:.0f}%+{cv2:.0f}%) — Assay/Method"
             else:
                 batch_labels = _run_order_quartiles([ds.index_entries[i].run_id for i in s_idxs])
-                batch_title = f"{sid}\nChromaFM h_bio PCA ({cv1:.0f}%+{cv2:.0f}%) — Run-Order Batch"
+                batch_title = f"{sid} (n={len(s_idxs)})\nChromaFM h_bio PCA ({cv1:.0f}%+{cv2:.0f}%) — Run-Order Quartile"
             uniq_b = sorted(set(batch_labels))
             b_cmap = plt.get_cmap("Set2")
-            for bi, bl in enumerate(uniq_b):
+            for bi, bl in enumerate(uniq_b[:8]):
                 m = np.array([x == bl for x in batch_labels], dtype=bool)
                 ax1.scatter(
                     c_pca[m, 0],
                     c_pca[m, 1],
                     s=28,
                     alpha=0.80,
-                    color=b_cmap(bi / max(len(uniq_b), 1)),
-                    label=f"{bl[:22]} ({int(m.sum())})",
+                    color=b_cmap(bi / max(min(len(uniq_b), 8), 1)),
+                    label=f"{bl[:24]} ({int(m.sum())})",
                 )
-            ax1.set_title(batch_title, fontsize=10, fontweight="bold")
+            ax1.set_title(batch_title, fontsize=9.5, fontweight="bold")
             ax1.grid(alpha=0.2)
             ax1.legend(fontsize=7.5, loc="best", framealpha=0.85)
 
@@ -497,8 +728,8 @@ def generate_visualizations(
                     label=f"{p[:22]} ({int(m.sum())})",
                 )
             ax2.set_title(
-                f"{sid}\nChromaFM h_bio PCA ({cv1:.0f}%+{cv2:.0f}%) — Biological Class",
-                fontsize=10,
+                f"{sid} (n={len(s_idxs)})\nChromaFM h_bio PCA ({cv1:.0f}%+{cv2:.0f}%) — {bio_var_name}",
+                fontsize=9.5,
                 fontweight="bold",
             )
             ax2.grid(alpha=0.2)
@@ -682,6 +913,8 @@ def generate_visualizations(
         "n_runs": len(ds),
         "n_studies": len(set(study_ids)),
         "study_cosine_silhouette": sil,
+        "bio_matrix_cosine_silhouette": matrix_sil,
+        "bio_matrix_counts": dict(mat_counts.most_common(12)),
         "nonlinear_method": nl_name,
         "effective_rank": round(erank, 2),
         "dims_for_90pct_var": d90,

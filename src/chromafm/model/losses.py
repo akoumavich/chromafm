@@ -28,11 +28,11 @@ class LossWeights:
     ms2_distillation: float = 1.0
     cross_study_feature: float = 1.0
     twin_clip: float = 1.0
-    qc_invariance: float = 0.25
+    qc_invariance: float = 1.0
     study_adversary: float = 0.10
     within_study_phenotype: float = 0.50
-    disjoint_view: float = 1.0
-    anticollapse: float = 0.50
+    disjoint_view: float = 0.35
+    anticollapse: float = 0.30
     temperature: float = 0.10
 
 

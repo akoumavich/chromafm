@@ -281,6 +281,7 @@ def main() -> None:
     parser.add_argument("--mask-ratio", type=float, default=0.15)
     parser.add_argument("--grl-max", type=float, default=0.15, help="Max GRL study-adversary lambda (kept gentle to preserve subject identity).")
     parser.add_argument("--n-pool-queries", type=int, default=8, help="Number of learned multi-pathway sample pooling queries.")
+    parser.add_argument("--l7-every", type=int, default=3, help="Run L7 disjoint-half view pass every N steps (0=disable; default 3 for ~23s epochs).")
     parser.add_argument("--no-disjoint-views", action="store_true", help="Disable L7 disjoint-compound-half self-supervision.")
     parser.add_argument("--eval-every", type=int, default=2, help="Run held-out validation every N epochs (always runs on epoch 1 & last).")
     parser.add_argument("--num-workers", type=int, default=2, help="DataLoader worker processes (with persistent LRU cache).")
@@ -389,7 +390,8 @@ def main() -> None:
         rem = (args.max_tokens + 2) % 8
         padded_m = args.max_tokens if rem == 0 else args.max_tokens + (8 - rem)
         compiled_map = {padded_m: _compile_static_bb(model)}
-        if not args.no_disjoint_views and padded_m >= 16:
+        use_l7 = (not args.no_disjoint_views) and args.l7_every > 0
+        if use_l7 and padded_m >= 16:
             compiled_map[_disjoint_half_len(padded_m)] = _compile_static_bb(model)
         model._compiled_backbones = compiled_map  # type: ignore[attr-defined]
 
@@ -478,7 +480,13 @@ def main() -> None:
                 )
                 h_view_a: torch.Tensor | None = None
                 h_view_b: torch.Tensor | None = None
-                if not args.no_disjoint_views and batch_dev["mz"].shape[1] >= 16:
+                run_l7_step = (
+                    (not args.no_disjoint_views)
+                    and args.l7_every > 0
+                    and (step % args.l7_every == 0)
+                    and batch_dev["mz"].shape[1] >= 16
+                )
+                if run_l7_step:
                     v_dev, v_all_valid = _gather_disjoint_views(batch_dev, all_valid_parent=all_valid)
                     v_out = model(
                         mz=v_dev["mz"],

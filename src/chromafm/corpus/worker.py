@@ -955,10 +955,10 @@ def process_catalog_shard(
 
     ledger_path = wroot / f"shard_{shard_index:03d}_ledger.jsonl"
     results: list[dict[str, object]] = []
-    attempted_new = 0
+    succeeded_new = 0
 
     for u_idx, ((sid, aid), r_list) in enumerate(shard_units, start=1):
-        if max_units is not None and attempted_new >= max_units:
+        if max_units is not None and succeeded_new >= max_units:
             break
         unit_id = f"{sid}__{aid}"
         # Fast idempotency check in parent avoids spawning a child process for already-extracted units.
@@ -996,8 +996,8 @@ def process_catalog_shard(
         else:
             rec = process_study_assay(r_list, **study_kwargs)  # type: ignore[arg-type]
         results.append(rec)
-        if rec.get("status") != "skipped_exists":
-            attempted_new += 1
+        if rec.get("status") == "ok":
+            succeeded_new += 1
         print(f"  -> {json.dumps(rec)}", flush=True)
         with open(ledger_path, "a", encoding="utf-8") as lf:
             lf.write(json.dumps(rec) + "\n")
