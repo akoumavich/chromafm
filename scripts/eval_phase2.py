@@ -118,7 +118,7 @@ def evaluate_checkpoint(
     split: str = "heldout",
     max_tokens: int = 1024,
     min_dqs: float = 0.35,
-    cache_dir: str = "/tmp/chromafm_eval_cache",
+    cache_dir: str = "/tmp/chromafm_train_cache",
 ) -> dict[str, object]:
     """Load checkpoint and evaluate all 3 Phase 2 goals strictly MS1-only."""
     cdir = Path(cache_dir)
@@ -146,7 +146,7 @@ def evaluate_checkpoint(
     else:
         allowed = set()
 
-    assay_dirs = sync_corpus_for_training(corpus_location, cache_dir=cdir / "corpus")
+    assay_dirs = sync_corpus_for_training(corpus_location, cache_dir=cdir)
     ds = DiskBackedChromaFMDataset.from_assay_dirs(
         assay_dirs,
         allowed_studies=allowed if allowed else None,
@@ -349,6 +349,30 @@ def evaluate_checkpoint(
                 if ev["n_gt"] > 0:
                     align_results[f"{ua_s} <-> {ub_s}"] = ev
 
+    align_summary: dict[str, float] = {}
+    if align_results:
+        tot_gt = sum(v["n_gt"] for v in align_results.values())
+        if tot_gt > 0:
+            align_summary = {
+                "n_study_pairs": float(len(align_results)),
+                "total_gt_pairs": float(tot_gt),
+                "weighted_recall_at_1": round(sum(v["recall_at_1"] * v["n_gt"] for v in align_results.values()) / tot_gt, 4),
+                "weighted_recall_at_5": round(sum(v["recall_at_5"] * v["n_gt"] for v in align_results.values()) / tot_gt, 4),
+                "weighted_mrr": round(sum(v["mrr"] * v["n_gt"] for v in align_results.values()) / tot_gt, 4),
+                "weighted_mass_only_recall_at_1": round(
+                    sum(v.get("mass_only_recall_at_1", 0.0) * v["n_gt"] for v in align_results.values()) / tot_gt, 4
+                ),
+                "weighted_mass_only_mrr": round(
+                    sum(v.get("mass_only_mrr", 0.0) * v["n_gt"] for v in align_results.values()) / tot_gt, 4
+                ),
+                "weighted_random_recall_at_1": round(
+                    sum(v.get("random_recall_at_1", 0.0) * v["n_gt"] for v in align_results.values()) / tot_gt, 4
+                ),
+                "mean_mass_candidates": round(
+                    sum(v.get("mean_mass_candidates", 0.0) * v["n_gt"] for v in align_results.values()) / tot_gt, 3
+                ),
+            }
+
     return {
         "split": split,
         "n_runs": len(ds),
@@ -362,6 +386,7 @@ def evaluate_checkpoint(
             "multi_method_twin_n": twin_n,
             "study_cosine_silhouette": _study_silhouette_cosine(embs, studies),
         },
+        "goal3_summary": align_summary,
         "goal3_zero_shot_cross_study_alignment": align_results,
     }
 
@@ -370,6 +395,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate a trained ChromaFM Phase 2 checkpoint strictly MS1-only.")
     parser.add_argument("--checkpoint", required=True, help="Local path or s3:// URI to chromafm_best.pt.")
     parser.add_argument("--corpus", default=DEFAULT_CORPUS, help="Local corpus dir or s3://.../corpus prefix.")
+    parser.add_argument("--cache-dir", default="/tmp/chromafm_train_cache", help="Shared local corpus cache dir.")
     parser.add_argument("--split", default="heldout", choices=["heldout", "val", "test", "train", "all"])
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--min-dqs", type=float, default=0.35)
@@ -382,6 +408,7 @@ def main() -> None:
         split=args.split,
         max_tokens=args.max_tokens,
         min_dqs=args.min_dqs,
+        cache_dir=args.cache_dir,
     )
     txt = json.dumps(report, indent=2)
     print(txt, flush=True)
