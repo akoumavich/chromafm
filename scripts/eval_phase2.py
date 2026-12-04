@@ -362,8 +362,14 @@ def evaluate_checkpoint(
                 "n_study_pairs": float(len(align_results)),
                 "total_gt_pairs": float(tot_gt),
                 "weighted_recall_at_1": round(sum(v["recall_at_1"] * v["n_gt"] for v in align_results.values()) / tot_gt, 4),
+                "weighted_sinkhorn_recall_at_1": round(
+                    sum(v.get("sinkhorn_recall_at_1", 0.0) * v["n_gt"] for v in align_results.values()) / tot_gt, 4
+                ),
                 "weighted_recall_at_5": round(sum(v["recall_at_5"] * v["n_gt"] for v in align_results.values()) / tot_gt, 4),
                 "weighted_mrr": round(sum(v["mrr"] * v["n_gt"] for v in align_results.values()) / tot_gt, 4),
+                "weighted_sinkhorn_mrr": round(
+                    sum(v.get("sinkhorn_mrr", 0.0) * v["n_gt"] for v in align_results.values()) / tot_gt, 4
+                ),
                 "weighted_mass_only_recall_at_1": round(
                     sum(v.get("mass_only_recall_at_1", 0.0) * v["n_gt"] for v in align_results.values()) / tot_gt, 4
                 ),
@@ -430,9 +436,15 @@ def main() -> None:
                 "n_study_pairs": len(hard),
                 "total_gt_pairs": tot,
                 "chromafm_r1": round(sum(float(v["recall_at_1"]) * float(v["n_gt"]) for v in hard) / tot, 4),
+                "chromafm_sinkhorn_r1": round(
+                    sum(float(v.get("sinkhorn_recall_at_1", 0.0)) * float(v["n_gt"]) for v in hard) / tot, 4
+                ),
                 "mass_only_r1": round(sum(float(v.get("mass_only_recall_at_1", 0.0)) * float(v["n_gt"]) for v in hard) / tot, 4),
                 "random_r1": round(sum(float(v.get("random_recall_at_1", 0.0)) * float(v["n_gt"]) for v in hard) / tot, 4),
                 "chromafm_mrr": round(sum(float(v["mrr"]) * float(v["n_gt"]) for v in hard) / tot, 4),
+                "chromafm_sinkhorn_mrr": round(
+                    sum(float(v.get("sinkhorn_mrr", 0.0)) * float(v["n_gt"]) for v in hard) / tot, 4
+                ),
                 "mass_only_mrr": round(sum(float(v.get("mass_only_mrr", 0.0)) * float(v["n_gt"]) for v in hard) / tot, 4),
                 "chromafm_r5": round(sum(float(v["recall_at_5"]) * float(v["n_gt"]) for v in hard) / tot, 4),
             }

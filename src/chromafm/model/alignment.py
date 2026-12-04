@@ -192,13 +192,18 @@ def evaluate_zero_shot_alignment(
     ground_truth_pairs: set[tuple[str, str]],
     *,
     mass_tol_ppm: float = 10.0,
+    min_mass_tol_da: float = 0.005,
+    reg_eps: float = 0.08,
+    mass_penalty_weight: float = 0.08,
 ) -> dict[str, float]:
-    """Evaluate MS1-only contextual embeddings vs exact-mass-only baseline on held-out MS2 pairs."""
+    """Evaluate MS1-only contextual embeddings (greedy cosine + 1-to-1 Sinkhorn OT) vs baselines."""
     empty = {
         "n_gt": 0.0,
         "recall_at_1": 0.0,
         "recall_at_5": 0.0,
         "mrr": 0.0,
+        "sinkhorn_recall_at_1": 0.0,
+        "sinkhorn_mrr": 0.0,
         "mass_only_recall_at_1": 0.0,
         "mass_only_mrr": 0.0,
         "random_recall_at_1": 0.0,
@@ -215,6 +220,8 @@ def evaluate_zero_shot_alignment(
     r1 = 0
     r5 = 0
     mrr_sum = 0.0
+    sk_r1 = 0
+    sk_mrr_sum = 0.0
     mass_r1 = 0
     mass_mrr_sum = 0.0
     rand_r1_sum = 0.0
@@ -226,14 +233,14 @@ def evaluate_zero_shot_alignment(
         ia = fid_to_a[fa]
         ib = fid_to_b[fb]
         evaluated += 1
-        tol_da = max(float(mz_a[ia]) * (mass_tol_ppm * 1e-6), 0.005)
+        tol_da = max(float(mz_a[ia]) * (mass_tol_ppm * 1e-6), min_mass_tol_da)
         cand_b = np.flatnonzero(np.abs(mz_b - mz_a[ia]) <= tol_da)
         if cand_b.size == 0 or ib not in cand_b:
             continue
         cand_count_sum += float(cand_b.size)
         rand_r1_sum += 1.0 / float(cand_b.size)
 
-        # ChromaFM contextual MS1 embedding ranking
+        # 1. Greedy ChromaFM contextual MS1 cosine ranking
         sims = eb[cand_b] @ ea[ia]
         ranked = cand_b[np.argsort(sims)[::-1]]
         rank_pos = int(np.flatnonzero(ranked == ib)[0]) + 1
@@ -243,7 +250,29 @@ def evaluate_zero_shot_alignment(
             r5 += 1
         mrr_sum += 1.0 / float(rank_pos)
 
-        # Pure exact-mass baseline: rank solely by closest |m/z_a - m/z_b|
+        # 2. Local 1-to-1 Mass-Gated Sinkhorn OT (enforces mutual exclusivity among co-mass isomers!)
+        if cand_b.size == 1:
+            sk_pos = 1
+        else:
+            cand_a = np.flatnonzero(np.abs(mz_a - mz_a[ia]) <= tol_da)
+            pos_a = int(np.flatnonzero(cand_a == ia)[0])
+            sim_blk = ea[cand_a] @ eb[cand_b].T
+            diff_da = np.abs(mz_a[cand_a][:, None] - mz_b[cand_b][None, :])
+            tol_blk = np.maximum(
+                np.maximum(mz_a[cand_a][:, None], mz_b[cand_b][None, :]) * (mass_tol_ppm * 1e-6),
+                min_mass_tol_da,
+            )
+            in_gate = diff_da <= tol_blk
+            score_blk = sim_blk - mass_penalty_weight * (diff_da / np.maximum(tol_blk, 1e-9)) ** 2
+            log_k = np.where(in_gate, score_blk / max(reg_eps, 1e-4), -1e4)
+            plan = _log_sinkhorn_unbalanced(log_k, n_iters=20, dustbin_cost=0.15 / max(reg_eps, 1e-4))
+            sk_ranked = cand_b[np.argsort(plan[pos_a])[::-1]]
+            sk_pos = int(np.flatnonzero(sk_ranked == ib)[0]) + 1
+        if sk_pos == 1:
+            sk_r1 += 1
+        sk_mrr_sum += 1.0 / float(sk_pos)
+
+        # 3. Pure exact-mass baseline: rank solely by closest |m/z_a - m/z_b|
         dmz = np.abs(mz_b[cand_b] - mz_a[ia])
         mass_ranked = cand_b[np.argsort(dmz)]
         mass_pos = int(np.flatnonzero(mass_ranked == ib)[0]) + 1
@@ -259,6 +288,8 @@ def evaluate_zero_shot_alignment(
         "recall_at_1": r1 / denom,
         "recall_at_5": r5 / denom,
         "mrr": mrr_sum / denom,
+        "sinkhorn_recall_at_1": sk_r1 / denom,
+        "sinkhorn_mrr": sk_mrr_sum / denom,
         "mass_only_recall_at_1": mass_r1 / denom,
         "mass_only_mrr": mass_mrr_sum / denom,
         "random_recall_at_1": rand_r1_sum / denom,

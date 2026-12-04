@@ -182,7 +182,9 @@ def test_sinkhorn_alignment_isomer_disambiguation_and_dustbin() -> None:
         ground_truth_pairs={("FA0", "FB1"), ("FA1", "FB0"), ("FA2", "FB2")},
     )
     assert metrics["recall_at_1"] == pytest.approx(1.0)
+    assert metrics["sinkhorn_recall_at_1"] == pytest.approx(1.0)
     assert metrics["mrr"] == pytest.approx(1.0)
+    assert metrics["sinkhorn_mrr"] == pytest.approx(1.0)
     # Isomer pair has FB1 closer to FA0? Let's verify baseline metrics are computed & bounded.
     assert 0.0 <= metrics["mass_only_recall_at_1"] <= 1.0
     assert metrics["mean_mass_candidates"] >= 1.5
