@@ -22,6 +22,12 @@ def main() -> None:
         help="MS2 embedding backend: auto (uses DreaMS if installed, else highres_proj), dreams, or highres_proj.",
     )
     parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument(
+        "--max-spectra-per-unit",
+        type=int,
+        default=3000,
+        help="Cap spectra embedded per study-assay (ranked by feature DQS * log-area; 0 = all).",
+    )
     parser.add_argument("--precursor-tol-ppm", type=float, default=10.0)
     parser.add_argument("--min-embed-cosine", type=float, default=0.85)
     parser.add_argument("--min-mod-cosine", type=float, default=0.60)
@@ -35,6 +41,7 @@ def main() -> None:
         args.corpus,
         backend=args.backend,
         batch_size=args.batch_size,
+        max_spectra_per_unit=args.max_spectra_per_unit,
         skip_existing=not args.overwrite,
         precursor_tol_ppm=args.precursor_tol_ppm,
         min_embed_cosine=args.min_embed_cosine,

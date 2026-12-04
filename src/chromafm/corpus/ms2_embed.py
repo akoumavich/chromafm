@@ -458,11 +458,53 @@ def _infer_unit_polarity(unit_id: str, runs_meta_path: Path | None) -> str:
     return "unknown"
 
 
+def _select_top_ms2_rows(
+    ms2_df: pd.DataFrame,
+    features_path: Path | None,
+    max_spectra: int,
+) -> pd.DataFrame:
+    """Keep the top `max_spectra` highest-quality consensus MS2 rows (ranked by feature DQS & area)."""
+    if max_spectra <= 0 or len(ms2_df) <= max_spectra:
+        return ms2_df
+
+    scores = np.zeros(len(ms2_df), dtype=np.float64)
+    used_features = False
+    if features_path is not None and features_path.exists():
+        try:
+            fdf = pd.read_parquet(features_path)
+            if not fdf.empty and "feature_id" in fdf.columns:
+                area_cols = [c for c in fdf.columns if c.startswith("datafile:") and c.endswith(":area")]
+                dqs = fdf["dqs"].to_numpy(dtype=np.float64) if "dqs" in fdf.columns else np.ones(len(fdf))
+                if area_cols:
+                    mean_area = np.nanmean(fdf[area_cols].to_numpy(dtype=np.float64), axis=1)
+                    f_score = dqs * np.log1p(np.maximum(mean_area, 0.0))
+                else:
+                    f_score = dqs
+                score_map = dict(zip(fdf["feature_id"].astype(str), f_score, strict=True))
+                scores = np.array([score_map.get(str(fid), 0.0) for fid in ms2_df["feature_id"]], dtype=np.float64)
+                used_features = bool(np.any(scores > 0.0))
+        except Exception:
+            used_features = False
+
+    if not used_features:
+        # Fallback: rank by fragment count * log1p(total fragment intensity)
+        for i, row in enumerate(ms2_df.itertuples(index=False)):
+            ints = getattr(row, "fragment_intensities", None)
+            if ints is not None:
+                arr = np.asarray(ints, dtype=np.float64)
+                scores[i] = min(arr.size, 50) * np.log1p(float(np.sum(np.maximum(arr, 0.0))))
+
+    top_idx = np.argpartition(scores, -max_spectra)[-max_spectra:]
+    top_idx = top_idx[np.argsort(scores[top_idx])[::-1]]
+    return ms2_df.iloc[top_idx].reset_index(drop=True)
+
+
 def run_corpus_ms2_pipeline(
     corpus_location: str,
     *,
     backend: str = "auto",
     batch_size: int = 256,
+    max_spectra_per_unit: int = 3000,
     skip_existing: bool = True,
     precursor_tol_ppm: float = 10.0,
     min_embed_cosine: float = 0.85,
@@ -491,21 +533,78 @@ def run_corpus_ms2_pipeline(
 
         local_ms2 = unit_work / "paired_ms2.parquet"
         local_meta = unit_work / "runs_metadata.parquet"
+        local_feat = unit_work / "features.parquet"
         if is_s3:
-            s3_download_file(ms2_loc, local_ms2)
+            if not local_ms2.exists():
+                s3_download_file(ms2_loc, local_ms2)
             meta_uri = f"{base}/{unit_id}/runs_metadata.parquet"
-            if s3_object_exists(meta_uri):
+            if not local_meta.exists() and s3_object_exists(meta_uri):
                 s3_download_file(meta_uri, local_meta)
         else:
             local_ms2 = Path(ms2_loc)
             local_meta = local_ms2.parent / "runs_metadata.parquet"
+            local_feat = local_ms2.parent / "features.parquet"
 
         ms2_df = pd.read_parquet(local_ms2)
         if ms2_df.empty:
             continue
 
+        emb_s3_uri = f"{base}/{unit_id}/ms2_embeddings.parquet"
+        emb_local = (unit_work / "ms2_embeddings.parquet") if is_s3 else (local_ms2.parent / "ms2_embeddings.parquet")
+
+        edf: pd.DataFrame | None = None
+        if skip_existing and is_s3 and s3_object_exists(emb_s3_uri):
+            s3_download_file(emb_s3_uri, emb_local)
+            cand_edf = pd.read_parquet(emb_local)
+            if not cand_edf.empty:
+                mname = str(cand_edf["embed_model"].iloc[0])
+                if backend != "dreams" or mname == "dreams":
+                    edf = cand_edf
+                    used_model = mname
+                    print(f"[{idx}/{len(units)}] {unit_id}: reused {len(edf)} cached embeddings ({used_model})", flush=True)
+        elif skip_existing and not is_s3 and emb_local.exists():
+            cand_edf = pd.read_parquet(emb_local)
+            if not cand_edf.empty:
+                mname = str(cand_edf["embed_model"].iloc[0])
+                if backend != "dreams" or mname == "dreams":
+                    edf = cand_edf
+                    used_model = mname
+
+        if edf is None:
+            if max_spectra_per_unit > 0 and len(ms2_df) > max_spectra_per_unit:
+                if is_s3 and not local_feat.exists():
+                    feat_uri = f"{base}/{unit_id}/features.parquet"
+                    if s3_object_exists(feat_uri):
+                        s3_download_file(feat_uri, local_feat)
+                n_orig = len(ms2_df)
+                ms2_df = _select_top_ms2_rows(ms2_df, local_feat, max_spectra_per_unit)
+                print(
+                    f"[{idx}/{len(units)}] {unit_id}: selected top {len(ms2_df)}/{n_orig} high-DQS MS2 spectra",
+                    flush=True,
+                )
+
+            pol = _infer_unit_polarity(unit_id, local_meta)
+            edf, used_model = embed_paired_ms2_df(
+                ms2_df,
+                study_id=study_id,
+                unit_id=unit_id,
+                polarity=pol,
+                backend=backend,
+                batch_size=batch_size,
+            )
+            if edf.empty:
+                continue
+
+            edf.to_parquet(emb_local, index=False)
+            if is_s3:
+                s3_upload_file(emb_local, emb_s3_uri)
+            print(f"[{idx}/{len(units)}] {unit_id}: embedded {len(edf)} MS2 spectra ({used_model})", flush=True)
+
+        all_embs.append(edf)
         if verify_mod_cosine:
-            for row in ms2_df.itertuples(index=False):
+            kept_fids = set(edf["feature_id"].astype(str))
+            sub_ms2 = ms2_df[ms2_df["feature_id"].astype(str).isin(kept_fids)]
+            for row in sub_ms2.itertuples(index=False):
                 mzs_r = getattr(row, "fragment_mzs", None)
                 ints_r = getattr(row, "fragment_intensities", None)
                 if mzs_r is not None and ints_r is not None:
@@ -514,41 +613,6 @@ def run_corpus_ms2_pipeline(
                         np.asarray(ints_r, dtype=np.float32),
                         float(row.precursor_mz),
                     )
-
-        emb_s3_uri = f"{base}/{unit_id}/ms2_embeddings.parquet"
-        emb_local = (unit_work / "ms2_embeddings.parquet") if is_s3 else (local_ms2.parent / "ms2_embeddings.parquet")
-
-        if skip_existing and is_s3 and s3_object_exists(emb_s3_uri):
-            s3_download_file(emb_s3_uri, emb_local)
-            edf = pd.read_parquet(emb_local)
-            if not edf.empty:
-                used_model = str(edf["embed_model"].iloc[0])
-                all_embs.append(edf)
-            continue
-        if skip_existing and not is_s3 and emb_local.exists():
-            edf = pd.read_parquet(emb_local)
-            if not edf.empty:
-                used_model = str(edf["embed_model"].iloc[0])
-                all_embs.append(edf)
-            continue
-
-        pol = _infer_unit_polarity(unit_id, local_meta)
-        edf, used_model = embed_paired_ms2_df(
-            ms2_df,
-            study_id=study_id,
-            unit_id=unit_id,
-            polarity=pol,
-            backend=backend,
-            batch_size=batch_size,
-        )
-        if edf.empty:
-            continue
-
-        edf.to_parquet(emb_local, index=False)
-        if is_s3:
-            s3_upload_file(emb_local, emb_s3_uri)
-        all_embs.append(edf)
-        print(f"[{idx}/{len(units)}] {unit_id}: embedded {len(edf)} MS2 spectra ({used_model})", flush=True)
 
     if not all_embs:
         return {"n_units": len(units), "n_embedded_spectra": 0, "n_alignment_pairs": 0, "backend": used_model}
