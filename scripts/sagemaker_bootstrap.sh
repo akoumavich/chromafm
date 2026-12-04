@@ -54,11 +54,11 @@ fi
 
 echo ""
 echo "=== [3/5] Verifying AWS credentials ==="
-aws sts get-caller-identity --output table
+aws --no-cli-pager sts get-caller-identity --output table
 
 echo ""
 echo "=== [4/5] Recent SageMaker Processing Jobs ==="
-aws sagemaker list-processing-jobs --max-results 12 \
+aws --no-cli-pager sagemaker list-processing-jobs --max-results 12 \
   --query "ProcessingJobSummaries[].{Name:ProcessingJobName,Status:ProcessingJobStatus}" \
   --output table
 
