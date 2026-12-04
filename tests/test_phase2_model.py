@@ -41,8 +41,104 @@ def test_tokenize_extracted_assay_and_within_study_scaling(tmp_path: Path) -> No
         assert tok.kmd is not None and np.all((tok.kmd >= -0.51) & (tok.kmd <= 0.51))
         assert float(np.min(tok.relative_rt)) >= 0.0 and float(np.max(tok.relative_rt)) <= 1.0
         assert tok.eic_patches is not None and tok.eic_patches.shape == (m, 32)
-        assert tok.isotope_features is not None and tok.isotope_features.shape == (m, 8)
+        assert tok.isotope_features is not None and tok.isotope_features.shape == (m, 12)
         assert np.all(np.isfinite(tok.normalized_abundance))
+
+
+def test_compound_deduplication_and_empirical_isotope_ratios(tmp_path: Path) -> None:
+    import pandas as pd
+
+    adir = tmp_path / "STUDY_DEDUP__rp_pos"
+    adir.mkdir(parents=True)
+    # 1 compound group G001 with 4 degenerate ions + 1 singleton S001 -> must collapse to 2 tokens!
+    fdf = pd.DataFrame(
+        [
+            {
+                "feature_id": "F_MH",
+                "mz": 300.1234,
+                "rt_sec": 120.0,
+                "dqs": 0.95,
+                "asymmetry": 1.2,
+                "mz_stability": 0.99,
+                "is_deconvolved": False,
+                "group_id": "G001",
+                "adduct": "[M+H]+",
+                "datafile:run1:area": 1000.0,
+                "datafile:run2:area": 2000.0,
+            },
+            {
+                "feature_id": "F_M1",
+                "mz": 301.1268,
+                "rt_sec": 120.1,
+                "dqs": 0.90,
+                "asymmetry": 1.2,
+                "mz_stability": 0.98,
+                "is_deconvolved": False,
+                "group_id": "G001",
+                "adduct": "[M+13C]",
+                "datafile:run1:area": 150.0,
+                "datafile:run2:area": 300.0,
+            },
+            {
+                "feature_id": "F_M2",
+                "mz": 302.1301,
+                "rt_sec": 120.1,
+                "dqs": 0.85,
+                "asymmetry": 1.1,
+                "mz_stability": 0.97,
+                "is_deconvolved": False,
+                "group_id": "G001",
+                "adduct": "[M+2]",
+                "datafile:run1:area": 40.0,
+                "datafile:run2:area": 80.0,
+            },
+            {
+                "feature_id": "F_NA",
+                "mz": 322.1053,
+                "rt_sec": 120.0,
+                "dqs": 0.92,
+                "asymmetry": 1.1,
+                "mz_stability": 0.99,
+                "is_deconvolved": False,
+                "group_id": "G001",
+                "adduct": "[M+Na]+",
+                "datafile:run1:area": 350.0,
+                "datafile:run2:area": 700.0,
+            },
+            {
+                "feature_id": "F_SINGLE",
+                "mz": 412.2500,
+                "rt_sec": 240.0,
+                "dqs": 0.88,
+                "asymmetry": 1.0,
+                "mz_stability": 0.96,
+                "is_deconvolved": True,
+                "group_id": "",
+                "adduct": "",
+                "datafile:run1:area": 500.0,
+                "datafile:run2:area": 900.0,
+            },
+        ]
+    )
+    fdf.to_parquet(adir / "features.parquet", index=False)
+
+    # Deduplicated mode: 5 raw ions collapse cleanly into 2 compound tokens
+    toks_dedup = tokenize_extracted_assay(adir, max_tokens=32, min_dqs=0.20, deduplicate_compounds=True)
+    assert len(toks_dedup) == 2
+    t0 = toks_dedup[0]
+    assert t0.feature_ids == ["F_MH", "F_SINGLE"]
+    assert t0.isotope_features is not None and t0.isotope_features.shape == (2, 12)
+    # Empirical M+1/M = 0.15, M+2/M = 0.04, has_m1=1, has_m2=1, has_na_or_k=1
+    assert float(t0.isotope_features[0, 0]) == pytest.approx(0.15, abs=1e-4)
+    assert float(t0.isotope_features[0, 1]) == pytest.approx(0.04, abs=1e-4)
+    assert float(t0.isotope_features[0, 2]) == pytest.approx(1.0)
+    assert float(t0.isotope_features[0, 3]) == pytest.approx(1.0)
+    assert float(t0.isotope_features[0, 4]) == pytest.approx(1.0)
+
+    # Raw-ion fallback mode still retains all 5 ions with 8-dim signatures
+    toks_raw = tokenize_extracted_assay(adir, max_tokens=32, min_dqs=0.20, deduplicate_compounds=False)
+    assert len(toks_raw[0].mz) == 5
+    assert toks_raw[0].isotope_features is not None and toks_raw[0].isotope_features.shape == (5, 8)
 
 
 def test_sinkhorn_alignment_isomer_disambiguation_and_dustbin() -> None:
@@ -140,7 +236,7 @@ def test_strict_study_level_split_and_pytorch_model() -> None:
     abund = torch.randn(b, m)
     dqs = torch.rand(b, m) * 0.5 + 0.5
     eic = torch.rand(b, m, 32)
-    iso = torch.rand(b, m, 8)
+    iso = torch.rand(b, m, 12)
     tok_mask = torch.ones(b, m, dtype=torch.bool)
     abund_mask = torch.zeros(b, m, dtype=torch.bool)
     abund_mask[:, :4] = True

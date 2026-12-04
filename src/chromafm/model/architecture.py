@@ -29,21 +29,36 @@ class ChromaFMConfig:
     ms2_embed_dim: int = 1024
     n_studies_adv: int = 512
     eic_len: int = 32
-    iso_dim: int = 8
+    iso_dim: int = 12
     n_mass_freqs: int = 64
     n_rt_freqs: int = 16
 
     @classmethod
-    def preset(cls, name: str, *, ms2_embed_dim: int = 1024, n_studies_adv: int = 512) -> ChromaFMConfig:
+    def preset(
+        cls,
+        name: str,
+        *,
+        ms2_embed_dim: int = 1024,
+        n_studies_adv: int = 512,
+        iso_dim: int = 12,
+    ) -> ChromaFMConfig:
         key = name.lower()
         if key == "tiny":
-            return cls(d_model=128, n_heads=4, n_layers=3, ms2_embed_dim=ms2_embed_dim, n_studies_adv=n_studies_adv)
+            return cls(
+                d_model=128, n_heads=4, n_layers=3, ms2_embed_dim=ms2_embed_dim, n_studies_adv=n_studies_adv, iso_dim=iso_dim
+            )
         if key == "small":
-            return cls(d_model=256, n_heads=8, n_layers=6, ms2_embed_dim=ms2_embed_dim, n_studies_adv=n_studies_adv)
+            return cls(
+                d_model=256, n_heads=8, n_layers=6, ms2_embed_dim=ms2_embed_dim, n_studies_adv=n_studies_adv, iso_dim=iso_dim
+            )
         if key == "base":
-            return cls(d_model=512, n_heads=8, n_layers=8, ms2_embed_dim=ms2_embed_dim, n_studies_adv=n_studies_adv)
+            return cls(
+                d_model=512, n_heads=8, n_layers=8, ms2_embed_dim=ms2_embed_dim, n_studies_adv=n_studies_adv, iso_dim=iso_dim
+            )
         if key == "large":
-            return cls(d_model=768, n_heads=12, n_layers=12, ms2_embed_dim=ms2_embed_dim, n_studies_adv=n_studies_adv)
+            return cls(
+                d_model=768, n_heads=12, n_layers=12, ms2_embed_dim=ms2_embed_dim, n_studies_adv=n_studies_adv, iso_dim=iso_dim
+            )
         raise ValueError(f"Unknown ChromaFM preset: {name!r} (expected tiny, small, base, large)")
 
 

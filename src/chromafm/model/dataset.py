@@ -331,6 +331,13 @@ class ChromaFMDataset(Dataset[SampleFeatureTokens]):
                 return int(s.paired_ms2_embeddings.shape[1])
         return 1024
 
+    @property
+    def iso_feature_dim(self) -> int:
+        for s in self.samples:
+            if s.isotope_features is not None and s.isotope_features.ndim == 2:
+                return int(s.isotope_features.shape[1])
+        return 12
+
 
 class DiskBackedChromaFMDataset(ChromaFMDataset):
     """Scalable LRU-cached disk-backed dataset supporting 50k-500k+ runs in < 2 GiB RAM.
@@ -344,11 +351,13 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
         index_entries: list[RunIndexEntry],
         *,
         ms2_dim: int = 1024,
+        iso_dim: int = 12,
         max_cached_assays: int = 160,
     ) -> None:
         self.samples = []
         self.index_entries = list(index_entries)
         self._ms2_dim = ms2_dim
+        self._iso_dim = iso_dim
         self._max_cached = max(4, max_cached_assays)
         self._lru: OrderedDict[Path, list[dict[str, object]]] = OrderedDict()
         self._build_vocab()
@@ -361,6 +370,7 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
         allowed_studies: set[str] | None = None,
         max_tokens: int = 1024,
         min_dqs: float = 0.35,
+        deduplicate_compounds: bool = True,
         token_cache_dir: Path | str = "/tmp/chromafm_token_shards",
         max_cached_assays: int = 160,
     ) -> DiskBackedChromaFMDataset:
@@ -368,6 +378,8 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
         troot.mkdir(parents=True, exist_ok=True)
         entries: list[RunIndexEntry] = []
         detected_ms2_dim = 0
+        detected_iso_dim = 12 if deduplicate_compounds else 8
+        mode_tag = "cmpd" if deduplicate_compounds else "ion"
 
         selected_dirs = [
             adir
@@ -375,7 +387,7 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
             if allowed_studies is None or adir.name.split("__", 1)[0] in allowed_studies
         ]
         for idx_a, adir in enumerate(selected_dirs, start=1):
-            shard_p = troot / f"{adir.name}_m{max_tokens}_d{int(round(min_dqs * 100))}_v2.pt"
+            shard_p = troot / f"{adir.name}_m{max_tokens}_d{int(round(min_dqs * 100))}_{mode_tag}_v3.pt"
 
             # Rebuild token shard if missing or older than updated features/ms2_embeddings
             src_mtime = max(
@@ -383,7 +395,12 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
                 default=0.0,
             )
             if not shard_p.exists() or shard_p.stat().st_mtime < src_mtime:
-                toks = tokenize_extracted_assay(adir, max_tokens=max_tokens, min_dqs=min_dqs)
+                toks = tokenize_extracted_assay(
+                    adir,
+                    max_tokens=max_tokens,
+                    min_dqs=min_dqs,
+                    deduplicate_compounds=deduplicate_compounds,
+                )
                 packed = [_pack_token_compact(t) for t in toks]
                 torch.save(packed, shard_p)
                 del toks
@@ -397,6 +414,9 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
                 md = int(rec.get("ms2_dim", 0) or 0)
                 if md > 0:
                     detected_ms2_dim = md
+                iso_arr = rec.get("isotope_features")
+                if iso_arr is not None and hasattr(iso_arr, "shape") and len(iso_arr.shape) == 2:
+                    detected_iso_dim = int(iso_arr.shape[1])
                 entries.append(
                     RunIndexEntry(
                         run_id=str(rec["run_id"]),
@@ -414,11 +434,16 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
             if idx_a % 15 == 0 or idx_a == len(selected_dirs):
                 gc.collect()
                 print(
-                    f"  [dataset] indexed {idx_a}/{len(selected_dirs)} assays ({len(entries)} runs)",
+                    f"  [dataset] indexed {idx_a}/{len(selected_dirs)} assays ({len(entries)} runs, mode={mode_tag})",
                     flush=True,
                 )
 
-        return cls(entries, ms2_dim=detected_ms2_dim or 1024, max_cached_assays=max_cached_assays)
+        return cls(
+            entries,
+            ms2_dim=detected_ms2_dim or 1024,
+            iso_dim=detected_iso_dim,
+            max_cached_assays=max_cached_assays,
+        )
 
     def __len__(self) -> int:
         return len(self.index_entries)
@@ -439,6 +464,10 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
     @property
     def ms2_embed_dim(self) -> int:
         return self._ms2_dim
+
+    @property
+    def iso_feature_dim(self) -> int:
+        return self._iso_dim
 
 
 class StudyAwareBatchSampler(Sampler[list[int]]):
@@ -545,8 +574,13 @@ def make_collate_fn(
         rel_rt = torch.zeros((b, max_m), dtype=torch.float32)
         abund = torch.zeros((b, max_m), dtype=torch.float32)
         dqs = torch.zeros((b, max_m), dtype=torch.float32)
+        iso_dim = int(getattr(dataset, "iso_feature_dim", 12))
+        for s_chk in batch:
+            if s_chk.isotope_features is not None and s_chk.isotope_features.ndim == 2:
+                iso_dim = int(s_chk.isotope_features.shape[1])
+                break
         eic = torch.zeros((b, max_m, 32), dtype=torch.float32)
-        iso = torch.zeros((b, max_m, 8), dtype=torch.float32)
+        iso = torch.zeros((b, max_m, iso_dim), dtype=torch.float32)
         token_mask = torch.zeros((b, max_m), dtype=torch.bool)
         abund_mask = torch.zeros((b, max_m), dtype=torch.bool)
         align_cids = torch.full((b, max_m), -1, dtype=torch.long)
@@ -573,7 +607,7 @@ def make_collate_fn(
             dqs[i, :m] = torch.from_numpy(s.dqs_score.astype(np.float32, copy=False))
             if s.eic_patches is not None and s.eic_patches.shape == (m, 32):
                 eic[i, :m] = torch.from_numpy(s.eic_patches.astype(np.float32, copy=False))
-            if s.isotope_features is not None and s.isotope_features.shape == (m, 8):
+            if s.isotope_features is not None and s.isotope_features.shape == (m, iso_dim):
                 iso[i, :m] = torch.from_numpy(s.isotope_features.astype(np.float32, copy=False))
             token_mask[i, :m] = True
 

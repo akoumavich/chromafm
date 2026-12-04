@@ -71,7 +71,7 @@ def _make_synthetic_dataset(n_studies: int = 6, runs_per_study: int = 12, n_toke
                         normalized_abundance=abund,
                         dqs_score=rng.uniform(0.6, 1.0, size=n_tokens).astype(np.float32),
                         eic_patches=eic,
-                        isotope_features=rng.uniform(0.0, 1.0, size=(n_tokens, 8)).astype(np.float32),
+                        isotope_features=rng.uniform(0.0, 1.0, size=(n_tokens, 12)).astype(np.float32),
                         paired_ms2_embeddings=base_ms2,
                         paired_ms2_mask=(np.arange(n_tokens) < n_tokens // 4),
                         modality_ids={"analyzer": 1 + (s_idx % 2), "polarity": pol, "chromatography": 1 + (s_idx % 2)},
@@ -204,8 +204,9 @@ def main() -> None:
     parser.add_argument("--output-dir", default="/tmp/chromafm_phase2_run", help="Local checkpoint & log directory.")
     parser.add_argument("--s3-checkpoint-prefix", default=None, help=f"Optional S3 prefix (e.g. {DEFAULT_S3_CKPT}/run1).")
     parser.add_argument("--preset", default="small", choices=["tiny", "small", "base", "large"])
-    parser.add_argument("--max-tokens", type=int, default=1024, help="Max high-DQS feature tokens per sample.")
+    parser.add_argument("--max-tokens", type=int, default=1024, help="Max compound/feature tokens per sample.")
     parser.add_argument("--min-dqs", type=float, default=0.35, help="Minimum DQS filter to drop Orbitrap/TOF grass.")
+    parser.add_argument("--no-dedup-compounds", action="store_true", help="Disable compound-level group_id deduplication (keep raw ions).")
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--studies-per-batch", type=int, default=2)
     parser.add_argument("--samples-per-study", type=int, default=8)
@@ -247,11 +248,13 @@ def main() -> None:
             f"val={sorted(splits['val'])}, test={sorted(splits['test'])}",
             flush=True,
         )
+        dedup = not args.no_dedup_compounds
         train_ds = DiskBackedChromaFMDataset.from_assay_dirs(
             assay_dirs,
             allowed_studies=splits["train"],
             max_tokens=args.max_tokens,
             min_dqs=args.min_dqs,
+            deduplicate_compounds=dedup,
             token_cache_dir=Path(args.cache_dir) / "_token_shards",
         )
         val_ds = DiskBackedChromaFMDataset.from_assay_dirs(
@@ -259,6 +262,7 @@ def main() -> None:
             allowed_studies=splits["val"],
             max_tokens=args.max_tokens,
             min_dqs=args.min_dqs,
+            deduplicate_compounds=dedup,
             token_cache_dir=Path(args.cache_dir) / "_token_shards",
         )
         align_cluster_map = load_alignment_cluster_map(
@@ -277,14 +281,19 @@ def main() -> None:
         raise RuntimeError("Need at least 2 training runs to run Phase 2 pretraining.")
 
     ms2_dim = train_ds.ms2_embed_dim
+    iso_dim = train_ds.iso_feature_dim
     cfg = ChromaFMConfig.preset(
         args.preset,
         ms2_embed_dim=ms2_dim,
         n_studies_adv=max(64, len(train_ds.study_to_int) + 16),
+        iso_dim=iso_dim,
     )
     model = ChromaFMModel(cfg).to(device)
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"ChromaFMModel ({args.preset}): {n_params / 1e6:.2f}M trainable parameters | ms2_dim={ms2_dim}", flush=True)
+    print(
+        f"ChromaFMModel ({args.preset}): {n_params / 1e6:.2f}M trainable parameters | ms2_dim={ms2_dim} | iso_dim={iso_dim}",
+        flush=True,
+    )
     raw_model = model
     if args.compile and device.type == "cuda":
         model = torch.compile(model)  # type: ignore[assignment]

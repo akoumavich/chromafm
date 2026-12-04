@@ -146,12 +146,14 @@ def evaluate_checkpoint(
     else:
         allowed = set()
 
+    dedup = cfg.iso_dim >= 12
     assay_dirs = sync_corpus_for_training(corpus_location, cache_dir=cdir)
     ds = DiskBackedChromaFMDataset.from_assay_dirs(
         assay_dirs,
         allowed_studies=allowed if allowed else None,
         max_tokens=max_tokens,
         min_dqs=min_dqs,
+        deduplicate_compounds=dedup,
         token_cache_dir=cdir / "_token_shards",
     )
     if len(ds) == 0:
@@ -287,6 +289,7 @@ def evaluate_checkpoint(
                     allowed_studies=partner_studies,
                     max_tokens=max_tokens,
                     min_dqs=min_dqs,
+                    deduplicate_compounds=dedup,
                     token_cache_dir=cdir / "_token_shards",
                 )
                 if len(p_ds) > 0:

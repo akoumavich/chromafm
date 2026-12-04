@@ -50,6 +50,7 @@ ROLE_VOCAB: dict[str, int] = {
 
 # Exact CH2 Kendrick mass scaling factor (14.00000 / 14.01565)
 _CH2_KENDRICK_FACTOR = 14.0 / 14.01565
+ISO_FEATURE_DIM = 12
 
 
 def compute_kendrick_mass_defect(mz: np.ndarray) -> np.ndarray:
@@ -118,17 +119,182 @@ def _encode_isotope_adduct_features(feat_df: pd.DataFrame) -> np.ndarray:
     return out
 
 
+def _is_m1_adduct(low: str) -> bool:
+    return "13c" in low or "m+1" in low or "[m+1]" in low
+
+
+def _is_m2_adduct(low: str) -> bool:
+    return "m+2" in low or "[m+2]" in low or "34s" in low or "37cl" in low
+
+
+def _is_primary_adduct(low: str) -> bool:
+    return low in ("[m+h]+", "[m-h]-", "m+h", "m-h")
+
+
+def _collapse_compound_groups(
+    feat_df: pd.DataFrame,
+    keep_idx: np.ndarray,
+    area_cols: list[str],
+    dqs_raw: np.ndarray,
+    ms2_map: dict[str, np.ndarray],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Collapse co-eluting isotope/adduct groups (`group_id`) to 1 compound token each.
+
+    Picks one canonical monoisotopic anchor per `group_id` (preferring paired MS2 -> primary
+    [M+H]+/[M-H]- -> highest DQS*log(mean_area)) and folds all collapsed siblings into a 12-dim
+    elemental/adduct micro-signature:
+      [0] M+1/M empirical intensity ratio (carbon count proxy)
+      [1] M+2/M empirical intensity ratio (S/Cl/Br proxy)
+      [2] has_m1 flag
+      [3] has_m2 flag
+      [4] has_na_or_k adduct flag
+      [5] has_nh4_or_acn adduct flag
+      [6] has_h2o_loss in-source fragment flag
+      [7] has_fa_or_cl negative adduct flag
+      [8] log1p(group_size) / 3.0
+      [9] is_deconvolved flag
+      [10] log(clip(asymmetry, 0.2, 5.0))
+      [11] mz_stability in [0, 1]
+    """
+    n_keep = int(keep_idx.size)
+    if n_keep == 0:
+        return np.empty(0, dtype=np.int64), np.zeros((0, ISO_FEATURE_DIM), dtype=np.float32)
+
+    sub_df = feat_df.iloc[keep_idx]
+    fids = sub_df["feature_id"].astype(str).tolist() if "feature_id" in sub_df.columns else [f"F{i}" for i in keep_idx]
+    adducts = sub_df["adduct"].fillna("").astype(str).tolist() if "adduct" in sub_df.columns else [""] * n_keep
+    gids = sub_df["group_id"].fillna("").astype(str).tolist() if "group_id" in sub_df.columns else [""] * n_keep
+    deconv = (
+        sub_df["is_deconvolved"].fillna(False).astype(np.float32).to_numpy()
+        if "is_deconvolved" in sub_df.columns
+        else np.zeros(n_keep, dtype=np.float32)
+    )
+    asym = (
+        np.log(np.clip(sub_df["asymmetry"].fillna(1.0).to_numpy(dtype=np.float32), 0.2, 5.0))
+        if "asymmetry" in sub_df.columns
+        else np.zeros(n_keep, dtype=np.float32)
+    )
+    mz_stab = (
+        np.clip(sub_df["mz_stability"].fillna(1.0).to_numpy(dtype=np.float32), 0.0, 1.0)
+        if "mz_stability" in sub_df.columns
+        else np.ones(n_keep, dtype=np.float32)
+    )
+    areas_sub = sub_df[area_cols].to_numpy(dtype=np.float32)
+    mean_areas = np.nanmean(np.maximum(areas_sub, 0.0), axis=1)
+    dqs_sub = dqs_raw[keep_idx]
+    scores = dqs_sub * np.log1p(mean_areas)
+
+    # Partition local indices 0..n_keep-1 by non-empty group_id; singletons keep unique keys.
+    groups: dict[str, list[int]] = {}
+    singleton_indices: list[int] = []
+    for loc_i, g in enumerate(gids):
+        if g:
+            groups.setdefault(g, []).append(loc_i)
+        else:
+            singleton_indices.append(loc_i)
+
+    anchor_orig_indices: list[int] = []
+    iso_rows: list[np.ndarray] = []
+
+    # Fast path for ungrouped singletons
+    for loc_i in singleton_indices:
+        row_vec = np.zeros(ISO_FEATURE_DIM, dtype=np.float32)
+        low = adducts[loc_i].lower()
+        row_vec[2] = 1.0 if _is_m1_adduct(low) else 0.0
+        row_vec[3] = 1.0 if _is_m2_adduct(low) else 0.0
+        row_vec[8] = np.log1p(1.0) / 3.0
+        row_vec[9] = float(deconv[loc_i])
+        row_vec[10] = float(asym[loc_i])
+        row_vec[11] = float(mz_stab[loc_i])
+        anchor_orig_indices.append(int(keep_idx[loc_i]))
+        iso_rows.append(row_vec)
+
+    # Collapse each multi-feature pseudospectrum group into 1 compound token
+    for members in groups.values():
+        best_loc = members[0]
+        best_key = (-1, -1, -1, -1.0)
+        for loc_i in members:
+            low = adducts[loc_i].lower()
+            is_mono = 0 if (_is_m1_adduct(low) or _is_m2_adduct(low)) else 1
+            has_ms2 = 1 if fids[loc_i] in ms2_map else 0
+            is_prim = 1 if _is_primary_adduct(low) else 0
+            key = (is_mono, has_ms2, is_prim, float(scores[loc_i]))
+            if key > best_key:
+                best_key = key
+                best_loc = loc_i
+
+        base_area = max(float(mean_areas[best_loc]), 1e-6)
+        m1_ratio = 0.0
+        m2_ratio = 0.0
+        has_m1 = 0.0
+        has_m2 = 0.0
+        has_na_k = 0.0
+        has_nh4_acn = 0.0
+        has_h2o = 0.0
+        has_fa_cl = 0.0
+
+        for loc_i in members:
+            low = adducts[loc_i].lower()
+            if _is_m1_adduct(low):
+                has_m1 = 1.0
+                r = float(mean_areas[loc_i]) / base_area
+                if np.isfinite(r):
+                    m1_ratio = max(m1_ratio, min(r, 1.5))
+            elif _is_m2_adduct(low):
+                has_m2 = 1.0
+                r = float(mean_areas[loc_i]) / base_area
+                if np.isfinite(r):
+                    m2_ratio = max(m2_ratio, min(r, 1.5))
+            else:
+                if "+na" in low or "+k" in low:
+                    has_na_k = 1.0
+                if "+nh4" in low or "+acn" in low:
+                    has_nh4_acn = 1.0
+                if "-h2o" in low:
+                    has_h2o = 1.0
+                if "+hcoo" in low or "+ch3coo" in low or "+cl" in low:
+                    has_fa_cl = 1.0
+
+        row_vec = np.array(
+            [
+                m1_ratio,
+                m2_ratio,
+                has_m1,
+                has_m2,
+                has_na_k,
+                has_nh4_acn,
+                has_h2o,
+                has_fa_cl,
+                float(np.log1p(float(len(members))) / 3.0),
+                float(deconv[best_loc]),
+                float(asym[best_loc]),
+                float(mz_stab[best_loc]),
+            ],
+            dtype=np.float32,
+        )
+        anchor_orig_indices.append(int(keep_idx[best_loc]))
+        iso_rows.append(row_vec)
+
+    order = np.argsort(anchor_orig_indices)
+    out_idx = np.asarray(anchor_orig_indices, dtype=np.int64)[order]
+    out_iso = np.stack(iso_rows, axis=0)[order]
+    return out_idx, out_iso
+
+
 def tokenize_extracted_assay(
     assay_dir: Path | str,
     *,
     max_tokens: int = 1024,
     min_dqs: float = 0.35,
     include_blanks: bool = False,
+    deduplicate_compounds: bool = True,
 ) -> list[SampleFeatureTokens]:
     """Convert one Phase 1 extracted study-assay directory into SampleFeatureTokens per run.
 
-    Performs strictly within-study abundance standardization (anchored to Pooled QCs when >= 2
-    QCs exist, otherwise robust median/IQR across the assay) to prevent study-scale leakage.
+    When `deduplicate_compounds=True` (default), collapses co-eluting isotopes and adducts sharing
+    a Phase 1 `group_id` into one representative compound token carrying empirical M+1/M, M+2/M
+    ratios and co-eluting adduct fingerprints. This doubles/triples chemical coverage per token
+    budget and prevents L1 masked-abundance leakage between isotopes/adducts of the same molecule.
     """
     adir = Path(assay_dir)
     feat_path = adir / "features.parquet"
@@ -144,8 +310,8 @@ def tokenize_extracted_assay(
         return []
     sample_ids = [c[len("datafile:") : -len(":area")] for c in area_cols]
 
-    # Load optional frozen DreaMS / MS2 embeddings (training-only) BEFORE pre-pruning so
-    # every feature with paired MS2 supervision is guaranteed to be retained.
+    # Load optional frozen DreaMS / MS2 embeddings (training-only) BEFORE grouping/pruning so
+    # every feature with paired MS2 supervision is prioritized as group anchor & retained.
     ms2_map: dict[str, np.ndarray] = {}
     ms2_dim = 0
     ms2_path = adir / "ms2_embeddings.parquet"
@@ -157,8 +323,7 @@ def tokenize_extracted_assay(
                 ms2_map[str(row.feature_id)] = vec
                 ms2_dim = int(vec.shape[0])
 
-    # Filter out low-DQS Orbitrap/TOF baseline grass up front and bound candidate count on huge assays
-    # (prevents 10+ GiB RAM spikes when loading eic_patches.npz on 500k-feature assays).
+    # Filter out low-DQS Orbitrap/TOF baseline grass up front.
     if "dqs" in feat_df.columns:
         dqs_raw = feat_df["dqs"].to_numpy(dtype=np.float32)
         keep_mask = dqs_raw >= min_dqs
@@ -169,19 +334,26 @@ def tokenize_extracted_assay(
         keep_mask = np.ones(len(feat_df), dtype=bool)
     keep_idx = np.flatnonzero(keep_mask)
 
+    iso_precomputed: np.ndarray | None = None
+    if deduplicate_compounds:
+        keep_idx, iso_precomputed = _collapse_compound_groups(feat_df, keep_idx, area_cols, dqs_raw, ms2_map)
+
     max_cand = max(max_tokens * 12, 16_000)
     if keep_idx.size > max_cand:
         raw_areas_sub = feat_df.iloc[keep_idx][area_cols].to_numpy(dtype=np.float32)
         row_peak = np.nanmax(np.maximum(raw_areas_sub, 0.0), axis=1)
         cand_score = dqs_raw[keep_idx] * np.log1p(row_peak)
         top_local = np.argpartition(cand_score, -max_cand)[-max_cand:]
-        chosen_set = set(keep_idx[top_local].tolist())
+        chosen_pos = set(top_local.tolist())
         if ms2_map and "feature_id" in feat_df.columns:
             raw_fids = feat_df["feature_id"].astype(str).tolist()
-            for r_i in keep_idx.tolist():
+            for loc_p, r_i in enumerate(keep_idx.tolist()):
                 if raw_fids[r_i] in ms2_map:
-                    chosen_set.add(r_i)
-        keep_idx = np.array(sorted(chosen_set), dtype=np.int64)
+                    chosen_pos.add(loc_p)
+        sel_pos = np.array(sorted(chosen_pos), dtype=np.int64)
+        keep_idx = keep_idx[sel_pos]
+        if iso_precomputed is not None:
+            iso_precomputed = iso_precomputed[sel_pos]
         del raw_areas_sub
 
     feat_sub = feat_df.iloc[keep_idx].reset_index(drop=True)
@@ -249,7 +421,7 @@ def tokenize_extracted_assay(
         if "dqs" in feat_sub.columns
         else np.ones(len(feat_sub), dtype=np.float32)
     )
-    iso_all = _encode_isotope_adduct_features(feat_sub)
+    iso_all = iso_precomputed if iso_precomputed is not None else _encode_isotope_adduct_features(feat_sub)
     fids_all = feat_sub["feature_id"].astype(str).tolist() if "feature_id" in feat_sub.columns else [f"F{i}" for i in range(len(feat_sub))]
 
     tokens_list: list[SampleFeatureTokens] = []
