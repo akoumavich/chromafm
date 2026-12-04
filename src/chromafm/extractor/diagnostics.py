@@ -54,34 +54,47 @@ def build_feature_dataframe(
                 feat_to_adduct[fid] = grp.inferred_adducts.get(fid, "")
                 feat_to_neutral[fid] = grp.estimated_neutral_mass
 
-    rows: list[dict[str, object]] = []
-    for idx, feat in enumerate(result.features, start=1):
-        row: dict[str, object] = {
-            "id": idx,
-            "feature_id": feat.feature_id,
-            "mz": round(feat.consensus_mz, 6),
-            "rt": round(feat.apex_rt_sec / 60.0, 4),  # MZmine convention: minutes
-            "rt_sec": round(feat.apex_rt_sec, 3),
-            "rt_start_sec": round(feat.rt_start_sec, 3),
-            "rt_end_sec": round(feat.rt_end_sec, 3),
-            "dqs": round(feat.dqs_score, 4),
-            "asymmetry": round(feat.asymmetry_factor, 3),
-            "snr": round(feat.snr, 2),
-            "mz_stability": round(feat.mz_stability, 4),
-            "is_deconvolved": bool(feat.is_deconvolved),
-            "max_abs_shift_sec": round(float(np.max(np.abs(feat.sample_micro_shifts_sec))), 3)
-            if feat.sample_micro_shifts_sec.size > 0
-            else 0.0,
-            "group_id": feat_to_group.get(feat.feature_id, ""),
-            "adduct": feat_to_adduct.get(feat.feature_id, ""),
-            "neutral_mass": feat_to_neutral.get(feat.feature_id),
-            "has_paired_ms2": (feat.feature_id in paired_ms2_ids) if paired_ms2_ids else False,
-        }
+    feats = result.features
+    n_f = len(feats)
+    cols: dict[str, object] = {
+        "id": np.arange(1, n_f + 1, dtype=np.int64),
+        "feature_id": [f.feature_id for f in feats],
+        "mz": np.round(np.fromiter((f.consensus_mz for f in feats), dtype=np.float64, count=n_f), 6),
+        "rt": np.round(np.fromiter((f.apex_rt_sec / 60.0 for f in feats), dtype=np.float64, count=n_f), 4),
+        "rt_sec": np.round(np.fromiter((f.apex_rt_sec for f in feats), dtype=np.float64, count=n_f), 3),
+        "rt_start_sec": np.round(np.fromiter((f.rt_start_sec for f in feats), dtype=np.float64, count=n_f), 3),
+        "rt_end_sec": np.round(np.fromiter((f.rt_end_sec for f in feats), dtype=np.float64, count=n_f), 3),
+        "dqs": np.round(np.fromiter((f.dqs_score for f in feats), dtype=np.float32, count=n_f), 4),
+        "asymmetry": np.round(np.fromiter((f.asymmetry_factor for f in feats), dtype=np.float32, count=n_f), 3),
+        "snr": np.round(np.fromiter((f.snr for f in feats), dtype=np.float32, count=n_f), 2),
+        "mz_stability": np.round(np.fromiter((f.mz_stability for f in feats), dtype=np.float32, count=n_f), 4),
+        "is_deconvolved": np.fromiter((bool(f.is_deconvolved) for f in feats), dtype=bool, count=n_f),
+        "max_abs_shift_sec": np.round(
+            np.fromiter(
+                (float(np.max(np.abs(f.sample_micro_shifts_sec))) if f.sample_micro_shifts_sec.size > 0 else 0.0 for f in feats),
+                dtype=np.float32,
+                count=n_f,
+            ),
+            3,
+        ),
+        "group_id": [feat_to_group.get(f.feature_id, "") for f in feats],
+        "adduct": [feat_to_adduct.get(f.feature_id, "") for f in feats],
+        "neutral_mass": [feat_to_neutral.get(f.feature_id) for f in feats],
+        "has_paired_ms2": np.fromiter(
+            ((f.feature_id in paired_ms2_ids) if paired_ms2_ids else False for f in feats),
+            dtype=bool,
+            count=n_f,
+        ),
+    }
+    if n_f > 0 and result.sample_ids:
+        area_mat = np.vstack([f.sample_areas.astype(np.float32, copy=False) for f in feats])
         for s_idx, sid in enumerate(result.sample_ids):
-            row[f"datafile:{sid}:area"] = float(feat.sample_areas[s_idx])
-        rows.append(row)
+            cols[f"datafile:{sid}:area"] = area_mat[:, s_idx]
+    else:
+        for sid in result.sample_ids:
+            cols[f"datafile:{sid}:area"] = np.empty(0, dtype=np.float32)
 
-    return pd.DataFrame(rows)
+    return pd.DataFrame(cols)
 
 
 def export_paired_ms2(

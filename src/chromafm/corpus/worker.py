@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ftplib
 import json
+import multiprocessing as mp
 import os
 import random
 import re
@@ -864,6 +865,46 @@ def process_study_assay(
             shutil.rmtree(out_dir, ignore_errors=True)
 
 
+def _isolated_study_worker(
+    runs_meta: list[RunMetadata],
+    kwargs: dict[str, object],
+    result_file: str,
+) -> None:
+    """Top-level picklable entrypoint executing one study assay in an isolated child process."""
+    rec = process_study_assay(runs_meta, **kwargs)  # type: ignore[arg-type]
+    Path(result_file).write_text(json.dumps(rec), encoding="utf-8")
+
+
+def _run_study_in_subprocess(
+    runs_meta: list[RunMetadata],
+    *,
+    unit_id: str,
+    work_dir: Path,
+    kwargs: dict[str, object],
+) -> dict[str, object]:
+    """Run one study extraction in a spawned child process so an OOM never kills the whole shard."""
+    res_path = work_dir / f"_res_{unit_id}.json"
+    res_path.unlink(missing_ok=True)
+    ctx = mp.get_context("spawn")
+    proc = ctx.Process(target=_isolated_study_worker, args=(runs_meta, kwargs, str(res_path)))
+    proc.start()
+    proc.join()
+
+    try:
+        if proc.exitcode == 0 and res_path.exists():
+            return json.loads(res_path.read_text(encoding="utf-8"))
+        # Child process was killed (e.g. Linux OOM killer exitcode == -9): clean temp dirs & continue shard!
+        shutil.rmtree(work_dir / "tmp_raw" / unit_id, ignore_errors=True)
+        shutil.rmtree(work_dir / "tmp_out" / unit_id, ignore_errors=True)
+        return {
+            "unit_id": unit_id,
+            "status": "oom_or_crash",
+            "exitcode": int(proc.exitcode) if proc.exitcode is not None else -1,
+        }
+    finally:
+        res_path.unlink(missing_ok=True)
+
+
 def process_catalog_shard(
     runs_catalog_path: str | Path,
     *,
@@ -880,6 +921,7 @@ def process_catalog_shard(
     workers: int = 4,
     download_workers: int = 3,
     skip_existing: bool = True,
+    isolate_studies: bool = True,
 ) -> list[dict[str, object]]:
     """Process one deterministic shard of (study_id, assay_id) units from a runs.parquet catalog."""
     wroot = Path(work_dir)
@@ -918,19 +960,41 @@ def process_catalog_shard(
     for u_idx, ((sid, aid), r_list) in enumerate(shard_units, start=1):
         if max_units is not None and attempted_new >= max_units:
             break
-        print(f"[shard {shard_index}/{num_shards}] ({u_idx}/{len(shard_units)}) Processing {sid}__{aid} ({len(r_list)} runs)...", flush=True)
-        rec = process_study_assay(
-            r_list,
-            work_dir=wroot,
-            s3_corpus_prefix=s3_corpus_prefix,
-            local_corpus_dir=local_corpus_dir,
-            max_runs=max_runs_per_unit,
-            max_file_mb=max_file_mb,
-            allow_profile=allow_profile,
-            workers=workers,
-            download_workers=download_workers,
-            skip_existing=skip_existing,
-        )
+        unit_id = f"{sid}__{aid}"
+        # Fast idempotency check in parent avoids spawning a child process for already-extracted units.
+        if skip_existing and s3_corpus_prefix:
+            marker = f"{s3_corpus_prefix.rstrip('/')}/{unit_id}/summary.json"
+            if s3_object_exists(marker):
+                rec: dict[str, object] = {
+                    "unit_id": unit_id,
+                    "status": "skipped_exists",
+                    "s3_prefix": f"{s3_corpus_prefix.rstrip('/')}/{unit_id}",
+                }
+                results.append(rec)
+                continue
+        if skip_existing and local_corpus_dir:
+            local_marker = Path(local_corpus_dir) / unit_id / "summary.json"
+            if local_marker.exists():
+                rec = {"unit_id": unit_id, "status": "skipped_exists", "output_dir": str(local_marker.parent)}
+                results.append(rec)
+                continue
+
+        print(f"[shard {shard_index}/{num_shards}] ({u_idx}/{len(shard_units)}) Processing {unit_id} ({len(r_list)} runs)...", flush=True)
+        study_kwargs: dict[str, object] = {
+            "work_dir": str(wroot),
+            "s3_corpus_prefix": s3_corpus_prefix,
+            "local_corpus_dir": str(local_corpus_dir) if local_corpus_dir is not None else None,
+            "max_runs": max_runs_per_unit,
+            "max_file_mb": max_file_mb,
+            "allow_profile": allow_profile,
+            "workers": workers,
+            "download_workers": download_workers,
+            "skip_existing": skip_existing,
+        }
+        if isolate_studies:
+            rec = _run_study_in_subprocess(r_list, unit_id=unit_id, work_dir=wroot, kwargs=study_kwargs)
+        else:
+            rec = process_study_assay(r_list, **study_kwargs)  # type: ignore[arg-type]
         results.append(rec)
         if rec.get("status") != "skipped_exists":
             attempted_new += 1

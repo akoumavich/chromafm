@@ -236,6 +236,7 @@ def evaluate_checkpoint(
     twin_r1 = 0
     twin_r5 = 0
     twin_mrr = 0.0
+    twin_rand_r1 = 0.0
     twin_n = 0
     for i in range(len(embs)):
         if not bios[i]:
@@ -252,6 +253,7 @@ def evaluate_checkpoint(
         ranked = [cand[int(k)] for k in order]
         best_rank = min(ranked.index(p) + 1 for p in partners if p in ranked)
         twin_n += 1
+        twin_rand_r1 += min(1.0, len(partners) / float(len(cand)))
         if best_rank == 1:
             twin_r1 += 1
         if best_rank <= 5:
@@ -384,6 +386,7 @@ def evaluate_checkpoint(
         "goal2_batch_invariance": {
             "pooled_qc_cosine": round(float(np.mean(qc_cos)), 4) if qc_cos else None,
             "multi_method_twin_r1": round(twin_r1 / float(twin_n), 4) if twin_n > 0 else None,
+            "multi_method_twin_random_r1": round(twin_rand_r1 / float(twin_n), 4) if twin_n > 0 else None,
             "multi_method_twin_r5": round(twin_r5 / float(twin_n), 4) if twin_n > 0 else None,
             "multi_method_twin_mrr": round(twin_mrr / float(twin_n), 4) if twin_n > 0 else None,
             "multi_method_twin_n": twin_n,
