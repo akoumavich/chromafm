@@ -144,25 +144,59 @@ def tokenize_extracted_assay(
         return []
     sample_ids = [c[len("datafile:") : -len(":area")] for c in area_cols]
 
-    # Filter out low-DQS Orbitrap/TOF baseline grass up front.
+    # Load optional frozen DreaMS / MS2 embeddings (training-only) BEFORE pre-pruning so
+    # every feature with paired MS2 supervision is guaranteed to be retained.
+    ms2_map: dict[str, np.ndarray] = {}
+    ms2_dim = 0
+    ms2_path = adir / "ms2_embeddings.parquet"
+    if ms2_path.exists():
+        edf = pd.read_parquet(ms2_path)
+        if not edf.empty and "embedding" in edf.columns:
+            for row in edf.itertuples(index=False):
+                vec = np.asarray(row.embedding, dtype=np.float32)
+                ms2_map[str(row.feature_id)] = vec
+                ms2_dim = int(vec.shape[0])
+
+    # Filter out low-DQS Orbitrap/TOF baseline grass up front and bound candidate count on huge assays
+    # (prevents 10+ GiB RAM spikes when loading eic_patches.npz on 500k-feature assays).
     if "dqs" in feat_df.columns:
-        keep_mask = feat_df["dqs"].to_numpy(dtype=np.float64) >= min_dqs
+        dqs_raw = feat_df["dqs"].to_numpy(dtype=np.float32)
+        keep_mask = dqs_raw >= min_dqs
         if not np.any(keep_mask):
             keep_mask = np.ones(len(feat_df), dtype=bool)
     else:
+        dqs_raw = np.ones(len(feat_df), dtype=np.float32)
         keep_mask = np.ones(len(feat_df), dtype=bool)
     keep_idx = np.flatnonzero(keep_mask)
-    feat_sub = feat_df.iloc[keep_idx].reset_index(drop=True)
 
-    # Load 32-pt EIC patches if available.
+    max_cand = max(max_tokens * 12, 16_000)
+    if keep_idx.size > max_cand:
+        raw_areas_sub = feat_df.iloc[keep_idx][area_cols].to_numpy(dtype=np.float32)
+        row_peak = np.nanmax(np.maximum(raw_areas_sub, 0.0), axis=1)
+        cand_score = dqs_raw[keep_idx] * np.log1p(row_peak)
+        top_local = np.argpartition(cand_score, -max_cand)[-max_cand:]
+        chosen_set = set(keep_idx[top_local].tolist())
+        if ms2_map and "feature_id" in feat_df.columns:
+            raw_fids = feat_df["feature_id"].astype(str).tolist()
+            for r_i in keep_idx.tolist():
+                if raw_fids[r_i] in ms2_map:
+                    chosen_set.add(r_i)
+        keep_idx = np.array(sorted(chosen_set), dtype=np.int64)
+        del raw_areas_sub
+
+    feat_sub = feat_df.iloc[keep_idx].reset_index(drop=True)
+    n_total_feats = len(feat_df)
+    del feat_df
+
+    # Load 32-pt EIC patches directly in compact float16 (cast only <=max_tokens slice per sample).
     patches_all: np.ndarray | None = None
     patches_path = adir / "eic_patches.npz"
     if patches_path.exists():
-        npz = np.load(patches_path, allow_pickle=False)
-        if "eic_patches" in npz:
-            raw_p = np.asarray(npz["eic_patches"], dtype=np.float32)
-            if raw_p.shape[0] == len(feat_df) and raw_p.shape[1] == len(sample_ids):
-                patches_all = raw_p[keep_idx]
+        with np.load(patches_path, allow_pickle=False) as npz:
+            if "eic_patches" in npz:
+                raw_p = npz["eic_patches"]
+                if raw_p.shape[0] == n_total_feats and raw_p.shape[1] == len(sample_ids):
+                    patches_all = np.asarray(raw_p[keep_idx], dtype=np.float16)
 
     # Load enriched 4-layer run metadata if available.
     run_meta_map: dict[str, dict[str, object]] = {}
@@ -181,20 +215,8 @@ def tokenize_extracted_assay(
                 if rec.get("assay_id"):
                     assay_id = str(rec["assay_id"])
 
-    # Load optional frozen DreaMS / MS2 embeddings (training-only).
-    ms2_map: dict[str, np.ndarray] = {}
-    ms2_dim = 0
-    ms2_path = adir / "ms2_embeddings.parquet"
-    if ms2_path.exists():
-        edf = pd.read_parquet(ms2_path)
-        if not edf.empty and "embedding" in edf.columns:
-            for row in edf.itertuples(index=False):
-                vec = np.asarray(row.embedding, dtype=np.float32)
-                ms2_map[str(row.feature_id)] = vec
-                ms2_dim = int(vec.shape[0])
-
     # Build study-level log1p abundance matrix (F, N) and standardize per feature strictly within study.
-    areas = feat_sub[area_cols].to_numpy(dtype=np.float64)  # (F, N)
+    areas = feat_sub[area_cols].to_numpy(dtype=np.float32)  # (F, N)
     log_areas = np.log1p(np.maximum(areas, 0.0))
 
     qc_cols = [
@@ -222,18 +244,6 @@ def tokenize_extracted_assay(
     )
     iso_all = _encode_isotope_adduct_features(feat_sub)
     fids_all = feat_sub["feature_id"].astype(str).tolist() if "feature_id" in feat_sub.columns else [f"F{i}" for i in range(len(feat_sub))]
-
-    # Pre-build aligned MS2 embedding matrix (F, ms2_dim) + mask (F,)
-    ms2_mat: np.ndarray | None = None
-    ms2_mask_all: np.ndarray | None = None
-    if ms2_dim > 0:
-        ms2_mat = np.zeros((len(feat_sub), ms2_dim), dtype=np.float32)
-        ms2_mask_all = np.zeros(len(feat_sub), dtype=bool)
-        for i, fid in enumerate(fids_all):
-            v = ms2_map.get(fid)
-            if v is not None and v.shape[0] == ms2_dim:
-                ms2_mat[i] = v
-                ms2_mask_all[i] = True
 
     tokens_list: list[SampleFeatureTokens] = []
     for s_idx, sid in enumerate(sample_ids):
@@ -306,13 +316,26 @@ def tokenize_extracted_assay(
             else None
         )
 
+        # Build per-run MS2 matrix ONLY for the selected <=max_tokens features (avoids multi-GB F x 1024 arrays).
+        sel_fids = [fids_all[i] for i in sel]
+        sel_ms2: np.ndarray | None = None
+        sel_ms2_mask: np.ndarray | None = None
+        if ms2_dim > 0:
+            sel_ms2 = np.zeros((sel.size, ms2_dim), dtype=np.float32)
+            sel_ms2_mask = np.zeros(sel.size, dtype=bool)
+            for pos_j, fid in enumerate(sel_fids):
+                v = ms2_map.get(fid)
+                if v is not None and v.shape[0] == ms2_dim:
+                    sel_ms2[pos_j] = v
+                    sel_ms2_mask[pos_j] = True
+
         tokens_list.append(
             SampleFeatureTokens(
                 run_id=sid,
                 study_id=study_id,
                 assay_id=assay_id,
                 unit_id=unit_id,
-                feature_ids=[fids_all[i] for i in sel],
+                feature_ids=sel_fids,
                 mz=mz_all[sel],
                 kmd=kmd_all[sel],
                 relative_rt=rel_rt,
@@ -320,8 +343,8 @@ def tokenize_extracted_assay(
                 dqs_score=dqs_all[sel],
                 eic_patches=p,
                 isotope_features=iso_all[sel],
-                paired_ms2_embeddings=ms2_mat[sel] if ms2_mat is not None else None,
-                paired_ms2_mask=ms2_mask_all[sel] if ms2_mask_all is not None else None,
+                paired_ms2_embeddings=sel_ms2,
+                paired_ms2_mask=sel_ms2_mask,
                 modality_ids=mod_ids,
                 biospecimen_id=bio_str,
                 role=role,

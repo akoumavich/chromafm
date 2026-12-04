@@ -7,6 +7,7 @@ generalization.
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import random
 from collections import OrderedDict, defaultdict
@@ -368,10 +369,12 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
         entries: list[RunIndexEntry] = []
         detected_ms2_dim = 0
 
-        for adir in assay_dirs:
-            study_guess = adir.name.split("__", 1)[0]
-            if allowed_studies is not None and study_guess not in allowed_studies:
-                continue
+        selected_dirs = [
+            adir
+            for adir in assay_dirs
+            if allowed_studies is None or adir.name.split("__", 1)[0] in allowed_studies
+        ]
+        for idx_a, adir in enumerate(selected_dirs, start=1):
             shard_p = troot / f"{adir.name}_m{max_tokens}_d{int(round(min_dqs * 100))}.pt"
 
             # Rebuild token shard if missing or older than updated features/ms2_embeddings
@@ -383,6 +386,7 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
                 toks = tokenize_extracted_assay(adir, max_tokens=max_tokens, min_dqs=min_dqs)
                 packed = [_pack_token_compact(t) for t in toks]
                 torch.save(packed, shard_p)
+                del toks
             else:
                 packed = torch.load(shard_p, map_location="cpu", weights_only=False)
 
@@ -405,6 +409,13 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
                         cache_path=shard_p,
                         local_idx=loc_i,
                     )
+                )
+            del packed
+            if idx_a % 15 == 0 or idx_a == len(selected_dirs):
+                gc.collect()
+                print(
+                    f"  [dataset] indexed {idx_a}/{len(selected_dirs)} assays ({len(entries)} runs)",
+                    flush=True,
                 )
 
         return cls(entries, ms2_dim=detected_ms2_dim or 1024, max_cached_assays=max_cached_assays)
