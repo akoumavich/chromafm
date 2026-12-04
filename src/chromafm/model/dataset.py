@@ -13,6 +13,8 @@ import json
 import multiprocessing as mp
 import os
 import random
+import shutil
+import tempfile
 from collections import OrderedDict, defaultdict
 from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -134,12 +136,21 @@ def sync_corpus_for_training(
     corpus_location: str,
     cache_dir: Path | str = "/tmp/chromafm_train_cache",
 ) -> list[Path]:
-    """Return local assay directories ready for tokenization, syncing compact artifacts from S3 if needed."""
+    """Return local assay directories ready for streaming tokenization without filling local disk.
+
+    For S3 corpora, writes lightweight `_s3_manifest.json` pointers + downloads only tiny
+    `runs_metadata.parquet` files (~15 KB each). Giant raw artifacts (`eic_patches.npz`,
+    `features.parquet`, `ms2_embeddings.parquet`) are streamed per-assay on demand during
+    token-shard construction and deleted immediately after compact `.pt` shard creation (~14x less disk!).
+    """
     if not corpus_location.startswith("s3://"):
         root = Path(corpus_location)
         if not root.exists():
             return []
-        return sorted(p.parent for p in root.glob("*/features.parquet"))
+        found = {p.parent for p in root.glob("*/features.parquet")} | {
+            p.parent for p in root.glob("*/_s3_manifest.json")
+        }
+        return sorted(found)
 
     import boto3  # type: ignore[import-not-found]
 
@@ -152,7 +163,7 @@ def sync_corpus_for_training(
     for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
         for obj in page.get("Contents", []):
             key = str(obj["Key"])
-            if "/_logs/" in key or "/_ledgers/" in key:
+            if "/_logs/" in key or "/_ledgers/" in key or "/_skipped/" in key:
                 continue
             fname = key.rsplit("/", 1)[-1]
             if fname in _TRAIN_ARTIFACTS:
@@ -162,22 +173,26 @@ def sync_corpus_for_training(
     croot = Path(cache_dir)
     croot.mkdir(parents=True, exist_ok=True)
     local_dirs: list[Path] = []
-    download_tasks: list[tuple[str, Path]] = []
+    meta_dl_tasks: list[tuple[str, Path]] = []
     for unit_id in sorted(unit_keys):
         files = unit_keys[unit_id]
         if "features.parquet" not in files:
             continue
         udir = croot / unit_id
         udir.mkdir(parents=True, exist_ok=True)
-        for fname, (uri, remote_sz) in files.items():
-            dst = udir / fname
+        manifest = {fname: {"uri": uri, "size": remote_sz} for fname, (uri, remote_sz) in files.items()}
+        (udir / "_s3_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        # Eagerly sync only the tiny runs_metadata.parquet (~15 KB) for visualization & ontology lookups.
+        if "runs_metadata.parquet" in files:
+            uri, remote_sz = files["runs_metadata.parquet"]
+            dst = udir / "runs_metadata.parquet"
             if not dst.exists() or dst.stat().st_size == 0 or (remote_sz > 0 and dst.stat().st_size != remote_sz):
-                download_tasks.append((uri, dst))
+                meta_dl_tasks.append((uri, dst))
         local_dirs.append(udir)
-    if download_tasks:
-        n_thr = min(16, len(download_tasks))
+    if meta_dl_tasks:
+        n_thr = min(16, len(meta_dl_tasks))
         with ThreadPoolExecutor(max_workers=n_thr) as pool:
-            list(pool.map(lambda pair: s3_download_file(pair[0], pair[1]), download_tasks))
+            list(pool.map(lambda pair: s3_download_file(pair[0], pair[1]), meta_dl_tasks))
     return local_dirs
 
 
@@ -340,41 +355,95 @@ class ChromaFMDataset(Dataset[SampleFeatureTokens]):
         return 12
 
 
+def _manifest_sig(adir: Path) -> str:
+    """Compute a compact S3 content signature from `_s3_manifest.json` (detects new DreaMS embeddings)."""
+    mp_path = adir / "_s3_manifest.json"
+    if not mp_path.exists():
+        return ""
+    try:
+        m = json.loads(mp_path.read_text(encoding="utf-8"))
+        f_sz = int((m.get("features.parquet") or {}).get("size", 0))
+        e_sz = int((m.get("eic_patches.npz") or {}).get("size", 0))
+        ms2_sz = int((m.get("ms2_embeddings.parquet") or {}).get("size", 0))
+        return f"f{f_sz}:e{e_sz}:m{ms2_sz}"
+    except Exception:
+        return ""
+
+
 def _build_token_shard_worker(
-    args: tuple[str, str, str, int, float, bool],
+    args: tuple[str, str, str, int, float, bool, str],
 ) -> None:
-    """Worker-safe helper to tokenize one assay into a `.pt` shard + lightweight `.meta.json` sidecar."""
-    adir_s, shard_s, meta_s, max_tokens, min_dqs, deduplicate_compounds = args
+    """Worker-safe helper to stream one assay from S3 (if needed), tokenize to `.pt`, and purge raw files."""
+    adir_s, shard_s, meta_s, max_tokens, min_dqs, deduplicate_compounds, s3_sig = args
     adir = Path(adir_s)
     shard_p = Path(shard_s)
     meta_p = Path(meta_s)
-    toks = tokenize_extracted_assay(
-        adir,
-        max_tokens=max_tokens,
-        min_dqs=min_dqs,
-        deduplicate_compounds=deduplicate_compounds,
-    )
-    packed = [_pack_token_compact(t) for t in toks]
-    torch.save(packed, shard_p)
-    meta_records = []
-    for loc_i, rec in enumerate(packed):
-        iso_arr = rec.get("isotope_features")
-        iso_d = int(iso_arr.shape[1]) if (iso_arr is not None and hasattr(iso_arr, "shape") and len(iso_arr.shape) == 2) else 0
-        meta_records.append(
-            {
-                "loc_i": loc_i,
-                "run_id": str(rec["run_id"]),
-                "study_id": str(rec["study_id"]),
-                "assay_id": str(rec["assay_id"]),
-                "unit_id": str(rec["unit_id"]),
-                "biospecimen_id": rec.get("biospecimen_id"),
-                "role": str(rec.get("role") or "biological"),
-                "phenotype_label": rec.get("phenotype_label"),
-                "ms2_dim": int(rec.get("ms2_dim", 0) or 0),
-                "iso_dim": iso_d,
-            }
+    manifest_p = adir / "_s3_manifest.json"
+
+    tmp_stage: Path | None = None
+    try:
+        if manifest_p.exists():
+            manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+            tmp_stage = Path(tempfile.mkdtemp(prefix=f"cfm_{adir.name[:24]}_"))
+            stage_unit = tmp_stage / adir.name
+            stage_unit.mkdir(parents=True, exist_ok=True)
+            for fname, info in manifest.items():
+                dst = stage_unit / fname
+                local_existing = adir / fname
+                expected_sz = int(info.get("size", 0) or 0)
+                if (
+                    local_existing.exists()
+                    and local_existing.stat().st_size > 0
+                    and (expected_sz == 0 or local_existing.stat().st_size == expected_sz)
+                ):
+                    shutil.copy2(local_existing, dst)
+                else:
+                    s3_download_file(str(info["uri"]), dst)
+            src_dir = stage_unit
+        elif (adir / "features.parquet").exists():
+            src_dir = adir
+        else:
+            return
+
+        toks = tokenize_extracted_assay(
+            src_dir,
+            max_tokens=max_tokens,
+            min_dqs=min_dqs,
+            deduplicate_compounds=deduplicate_compounds,
         )
-    meta_p.write_text(json.dumps(meta_records), encoding="utf-8")
+        packed = [_pack_token_compact(t) for t in toks]
+        torch.save(packed, shard_p)
+        meta_records = []
+        for loc_i, rec in enumerate(packed):
+            iso_arr = rec.get("isotope_features")
+            iso_d = (
+                int(iso_arr.shape[1])
+                if (iso_arr is not None and hasattr(iso_arr, "shape") and len(iso_arr.shape) == 2)
+                else 0
+            )
+            meta_records.append(
+                {
+                    "loc_i": loc_i,
+                    "run_id": str(rec["run_id"]),
+                    "study_id": str(rec["study_id"]),
+                    "assay_id": str(rec["assay_id"]),
+                    "unit_id": str(rec["unit_id"]),
+                    "biospecimen_id": rec.get("biospecimen_id"),
+                    "role": str(rec.get("role") or "biological"),
+                    "phenotype_label": rec.get("phenotype_label"),
+                    "ms2_dim": int(rec.get("ms2_dim", 0) or 0),
+                    "iso_dim": iso_d,
+                }
+            )
+        meta_p.write_text(json.dumps({"s3_sig": s3_sig, "records": meta_records}), encoding="utf-8")
+
+        # Clean up any legacy raw files left inside cache_dir/<unit_id> to keep disk footprint tiny!
+        if manifest_p.exists():
+            for heavy in ("features.parquet", "eic_patches.npz", "ms2_embeddings.parquet"):
+                (adir / heavy).unlink(missing_ok=True)
+    finally:
+        if tmp_stage is not None:
+            shutil.rmtree(tmp_stage, ignore_errors=True)
 
 
 class DiskBackedChromaFMDataset(ChromaFMDataset):
@@ -426,24 +495,44 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
         ]
 
         # Build any missing/stale shards in parallel across CPU cores (spawn context is CUDA-safe).
-        build_jobs: list[tuple[str, str, str, int, float, bool]] = []
-        shard_pairs: list[tuple[Path, Path, Path]] = []
+        build_jobs: list[tuple[str, str, str, int, float, bool, str]] = []
+        shard_pairs: list[tuple[Path, Path, Path, str]] = []
         for adir in selected_dirs:
             stem = f"{adir.name}_m{max_tokens}_d{int(round(min_dqs * 100))}_{mode_tag}_v3"
             shard_p = troot / f"{stem}.pt"
             meta_p = troot / f"{stem}.meta.json"
-            src_mtime = max(
-                (p.stat().st_mtime for p in (adir / "features.parquet", adir / "ms2_embeddings.parquet") if p.exists()),
-                default=0.0,
-            )
-            if not shard_p.exists() or shard_p.stat().st_mtime < src_mtime:
-                build_jobs.append((str(adir), str(shard_p), str(meta_p), max_tokens, min_dqs, deduplicate_compounds))
-            shard_pairs.append((adir, shard_p, meta_p))
+            s3_sig = _manifest_sig(adir)
+            needs_build = not shard_p.exists()
+            if not needs_build and s3_sig:
+                cached_sig = ""
+                if meta_p.exists():
+                    try:
+                        raw_m = json.loads(meta_p.read_text(encoding="utf-8"))
+                        if isinstance(raw_m, dict):
+                            cached_sig = str(raw_m.get("s3_sig") or "")
+                    except Exception:
+                        cached_sig = ""
+                if cached_sig != s3_sig:
+                    needs_build = True
+            elif not needs_build:
+                src_mtime = max(
+                    (p.stat().st_mtime for p in (adir / "features.parquet", adir / "ms2_embeddings.parquet") if p.exists()),
+                    default=0.0,
+                )
+                if shard_p.stat().st_mtime < src_mtime:
+                    needs_build = True
+            if needs_build:
+                build_jobs.append((str(adir), str(shard_p), str(meta_p), max_tokens, min_dqs, deduplicate_compounds, s3_sig))
+            shard_pairs.append((adir, shard_p, meta_p, s3_sig))
 
         if build_jobs:
-            n_proc = min(8, len(build_jobs), max(1, (os.cpu_count() or 2) // 2))
+            n_proc = min(6, len(build_jobs), max(1, (os.cpu_count() or 2) // 2))
             if n_proc >= 2 and len(build_jobs) >= 4:
-                print(f"  [dataset] tokenizing {len(build_jobs)} new assays in parallel ({n_proc} CPU workers)...", flush=True)
+                print(
+                    f"  [dataset] streaming & tokenizing {len(build_jobs)} new/updated assays "
+                    f"({n_proc} CPU workers, low-disk mode)...",
+                    flush=True,
+                )
                 ctx = mp.get_context("spawn")
                 with ProcessPoolExecutor(max_workers=n_proc, mp_context=ctx) as pool:
                     list(pool.map(_build_token_shard_worker, build_jobs))
@@ -451,10 +540,14 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
                 for job in build_jobs:
                     _build_token_shard_worker(job)
 
-        for idx_a, (_adir, shard_p, meta_p) in enumerate(shard_pairs, start=1):
+        for idx_a, (_adir, shard_p, meta_p, s3_sig) in enumerate(shard_pairs, start=1):
+            if not shard_p.exists():
+                continue
+            meta_records: list[dict[str, object]] | None = None
             if meta_p.exists() and meta_p.stat().st_mtime >= shard_p.stat().st_mtime:
-                meta_records = json.loads(meta_p.read_text(encoding="utf-8"))
-            else:
+                raw_m = json.loads(meta_p.read_text(encoding="utf-8"))
+                meta_records = raw_m["records"] if isinstance(raw_m, dict) and "records" in raw_m else raw_m
+            if meta_records is None:
                 packed = torch.load(shard_p, map_location="cpu", weights_only=False)
                 meta_records = []
                 for loc_i, rec in enumerate(packed):
@@ -478,7 +571,7 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
                             "iso_dim": iso_d,
                         }
                     )
-                meta_p.write_text(json.dumps(meta_records), encoding="utf-8")
+                meta_p.write_text(json.dumps({"s3_sig": s3_sig, "records": meta_records}), encoding="utf-8")
                 del packed
 
             for mrec in meta_records:
