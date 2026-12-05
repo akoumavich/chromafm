@@ -266,7 +266,9 @@ def _fetch_mt02_dataset(dest_dir: Path) -> list[Path]:
     return mzmls
 
 
-_FRAC_TS_RE = re.compile(rb'(startTimeStamp="\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\.\d+(Z")')
+_FRAC_TS_RE = re.compile(
+    rb'(startTimeStamp="\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:\+00:00|Z)(")'
+)
 
 
 def _stage_mzml_for_baseline(
@@ -304,7 +306,7 @@ def _stage_mzml_for_baseline(
             # Strip fractional seconds ONLY in header startTimeStamp="..." (MassCube crashes on .1156263Z).
             data = src.read_bytes()
             head = data[:65536]
-            patched_head, n_sub = _FRAC_TS_RE.subn(rb"\1\2", head)
+            patched_head, n_sub = _FRAC_TS_RE.subn(rb"\1Z\2", head)
             if n_sub > 0:
                 out_f.write_bytes(patched_head + data[65536:])
             else:
