@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import html.parser
 import json
+import re
 import shutil
 import subprocess
 import time
@@ -24,7 +25,7 @@ from chromafm.benchmarks.metrics import (
 )
 from chromafm.benchmarks.synthetic import SyntheticCohort, generate_synthetic_cohort
 from chromafm.corpus.schema import InjectionRole
-from chromafm.extractor.io import infer_injection_role, write_mzml
+from chromafm.extractor.io import infer_injection_role, read_mzml, write_mzml
 from chromafm.extractor.pipeline import extract_directory
 
 DEFAULT_S3_PREFIX = "s3://sagemaker-eu-central-2-302263068870/mohsen_folder/chromafm"
@@ -265,8 +266,56 @@ def _fetch_mt02_dataset(dest_dir: Path) -> list[Path]:
     return mzmls
 
 
+_FRAC_TS_RE = re.compile(rb'(startTimeStamp="\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\.\d+(Z")')
+
+
+def _stage_mzml_for_baseline(
+    input_dir: Path,
+    dst_dir: Path,
+    *,
+    strip_fractional_ts: bool = False,
+) -> Path:
+    """Stage .mzML inputs for competitor tools (converting .mzXML losslessly and optionally fixing timestamps)."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    raw_files = sorted(
+        p
+        for p in input_dir.iterdir()
+        if p.is_file() and p.name.lower().endswith((".mzml", ".mzml.gz", ".mzxml", ".mzxml.gz"))
+    )
+    for src in raw_files:
+        low = src.name.lower()
+        if low.endswith((".mzxml", ".mzxml.gz")):
+            stem = src.name
+            for suf in (".gz", ".mzXML", ".mzxml"):
+                if stem.endswith(suf):
+                    stem = stem[: -len(suf)]
+            out_f = dst_dir / f"{stem}.mzML"
+            if not out_f.exists():
+                run = read_mzml(src, load_ms2=False)
+                if strip_fractional_ts and run.start_timestamp is not None:
+                    run.start_timestamp = run.start_timestamp.replace(microsecond=0)
+                write_mzml(run, out_f, compress=True)
+            continue
+
+        out_f = dst_dir / src.name
+        if out_f.exists():
+            continue
+        if strip_fractional_ts and low.endswith(".mzml"):
+            # Strip fractional seconds ONLY in header startTimeStamp="..." (MassCube crashes on .1156263Z).
+            data = src.read_bytes()
+            head = data[:65536]
+            patched_head, n_sub = _FRAC_TS_RE.subn(rb"\1\2", head)
+            if n_sub > 0:
+                out_f.write_bytes(patched_head + data[65536:])
+            else:
+                out_f.symlink_to(src.resolve())
+        else:
+            out_f.symlink_to(src.resolve())
+    return dst_dir
+
+
 def _find_asari_feature_table(asari_out: Path) -> Path | None:
-    for pattern in ("preferred_Feature_table.tsv", "full_Feature_table.tsv"):
+    for pattern in ("preferred_Feature_table.tsv", "full_Feature_table.tsv", "Feature_table.tsv"):
         hits = list(asari_out.rglob(pattern))
         if hits:
             return hits[0]
@@ -360,12 +409,17 @@ def _maybe_run_asari(
     asari_out = out_dir / "asari_baseline"
     if asari_out.exists():
         shutil.rmtree(asari_out)
+
+    # Convert .mzXML inputs losslessly to .mzML so asari can be benchmarked on .mzXML cohorts too.
+    has_mzxml = any(p.name.lower().endswith((".mzxml", ".mzxml.gz")) for p in input_dir.iterdir() if p.is_file())
+    run_in = _stage_mzml_for_baseline(input_dir, out_dir / "_asari_mzml_stage", strip_fractional_ts=False) if has_mzxml else input_dir
+
     t0 = time.perf_counter()
     cmd = [
         "asari",
         "process",
         "-i",
-        str(input_dir),
+        str(run_in),
         "-o",
         str(asari_out),
         "--mode",
@@ -423,12 +477,8 @@ def _maybe_run_masscube(
     data_dir = mc_dir / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
 
-    # Symlink mzML files into MassCube's expected `data/` directory.
-    mzmls = sorted(p for p in input_dir.iterdir() if p.name.lower().endswith((".mzml", ".mzml.gz")))
-    for src in mzmls:
-        dst = data_dir / src.name
-        if not dst.exists():
-            dst.symlink_to(src.resolve())
+    # Stage mzML files into MassCube's expected `data/` directory (converting .mzXML & sanitizing fractional timestamps).
+    _stage_mzml_for_baseline(input_dir, data_dir, strip_fractional_ts=True)
 
     t0 = time.perf_counter()
     ion_mode = "negative" if polarity == "negative" else "positive"
@@ -490,8 +540,31 @@ def _maybe_run_masscube(
                 d_fac = np.array([p[1] for p in dil_pairs], dtype=np.float64)
                 if np.std(d_fac) > 0:
                     r2 = compute_dilution_linearity(areas[d_idx], d_fac)
+                    sl = compute_dilution_slope_accuracy(areas[d_idx], d_fac)
                     fin_r2 = r2[np.isfinite(r2)]
+                    fin_sl = sl[np.isfinite(sl)]
                     res["dilution_median_r2"] = round(float(np.median(fin_r2)), 4) if fin_r2.size > 0 else None
+                    res["dilution_median_slope"] = round(float(np.median(fin_sl)), 4) if fin_sl.size > 0 else None
+
+        if synthetic_cohort is not None and len(df) > 0:
+            mz_col = next((c for c in ("m/z", "mz", "m_z", "precursor_mz") if c in df.columns), None)
+            rt_col = next((c for c in ("RT", "rt", "rtime", "retention_time") if c in df.columns), None)
+            if mz_col and rt_col:
+                pred_mz = pd.to_numeric(df[mz_col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+                pred_rt = pd.to_numeric(df[rt_col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+                # MassCube reports RT in minutes when max(RT) < 60 while truth is in seconds.
+                if pred_rt.size > 0 and float(np.nanmax(pred_rt)) < 60.0 and float(max(t.apex_rt_sec for t in synthetic_cohort.truths)) > 60.0:
+                    pred_rt = pred_rt * 60.0
+                truth_mz = np.array([t.mz for t in synthetic_cohort.truths])
+                truth_rt = np.array([t.apex_rt_sec for t in synthetic_cohort.truths])
+                truth_areas = np.stack([t.true_areas for t in synthetic_cohort.truths], axis=1)
+                rec = evaluate_feature_recovery(
+                    truth_mz, truth_rt, truth_areas, pred_mz, pred_rt, areas, mz_tol_ppm=15.0, rt_tol_sec=8.0
+                )
+                res["precision"] = round(rec.precision, 4)
+                res["recall"] = round(rec.recall, 4)
+                res["f1"] = round(rec.f1, 4)
+                res["median_area_corr"] = round(rec.median_area_corr, 4)
     return res
 
 
@@ -593,6 +666,16 @@ def cmd_synthetic(args: argparse.Namespace) -> None:
             dilution_factors=[r.dilution_factor for r in cohort.runs],
             synthetic_cohort=cohort,
             workers=1,
+        )
+    if args.compare_masscube:
+        report["masscube"] = _maybe_run_masscube(
+            mzml_dir,
+            out_dir,
+            polarity="positive",
+            sample_ids=ext.result.sample_ids,
+            sample_roles=ext.result.sample_roles,
+            dilution_factors=[r.dilution_factor for r in cohort.runs],
+            synthetic_cohort=cohort,
         )
 
     report_path = out_dir / "benchmark_report.json"
@@ -709,6 +792,7 @@ def main() -> None:
     p_syn.add_argument("--workers", type=int, default=4)
     p_syn.add_argument("--seed", type=int, default=42)
     p_syn.add_argument("--compare-asari", action="store_true")
+    p_syn.add_argument("--compare-masscube", action="store_true")
     p_syn.add_argument("--upload-s3", action="store_true")
     p_syn.set_defaults(func=cmd_synthetic)
 

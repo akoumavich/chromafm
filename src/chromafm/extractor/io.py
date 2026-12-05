@@ -29,8 +29,8 @@ _DILUTION_X_RE = re.compile(
     re.IGNORECASE,
 )
 _DILUTION_PCT_RE = re.compile(
-    r"(?:^|[_\-\s.])(?:dil(?:ution)?[_\-\s.]*(?P<dil_pct>100|75|50|25|12\.5|10|5)(?:%|pct)?"
-    r"|(?:qc|pool)[_\-\s.]*(?P<qc_pct>100|75|50|25|12\.5|10|5)(?:%|pct))(?:$|[_\-\s.])",
+    r"(?:^|[_\-\s.])(?:dil(?:ution)?[_\-\s.]*(?P<dil_pct>100|\d{1,2}(?:\.\d+)?)(?:%|pct)?"
+    r"|(?:qc|pool)[_\-\s.]*(?P<qc_pct>100|\d{1,2}(?:\.\d+)?)(?:%|pct))(?:$|[_\-\s.])",
     re.IGNORECASE,
 )
 _REF_STD_RE = re.compile(
@@ -140,7 +140,10 @@ def infer_injection_role(filename: str) -> tuple[InjectionRole, float | None]:
     if m:
         pct_s = m.group("dil_pct") or m.group("qc_pct")
         if pct_s:
-            return InjectionRole.DILUTION_QC, float(pct_s) / 100.0
+            pct_val = float(pct_s)
+            if pct_val <= 0.0:
+                return InjectionRole.BLANK, 0.0
+            return InjectionRole.DILUTION_QC, pct_val / 100.0
 
     if _REF_STD_RE.search(stem):
         return InjectionRole.REFERENCE_STANDARD, None
