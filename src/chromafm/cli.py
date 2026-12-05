@@ -11,8 +11,13 @@ from rich.console import Console
 from rich.table import Table
 
 from chromafm import __version__
+from chromafm.corpus.massive import harvest_massive_study, list_public_massive_metabolomics_datasets
 from chromafm.corpus.metabolights import harvest_metabolights_study, list_public_metabolights_studies
-from chromafm.corpus.metabolomics_workbench import harvest_mw_study, list_public_mw_studies
+from chromafm.corpus.metabolomics_workbench import (
+    fetch_mw_ftp_archive_index,
+    harvest_mw_study,
+    list_public_mw_studies,
+)
 from chromafm.corpus.ms2_embed import run_corpus_ms2_pipeline
 from chromafm.corpus.panredu import download_redu_dump, ingest_panredu_tsv
 from chromafm.corpus.schema import RunMetadata, dataframe_to_runs, runs_to_dataframe, summarize_study_assays
@@ -134,8 +139,12 @@ def harvest_mtbls(
         int,
         typer.Option(help="Concurrent HTTP worker threads (keep-alive pooled) for harvesting ISA-Tab metadata."),
     ] = 4,
+    skip_existing: Annotated[
+        bool,
+        typer.Option(help="Skip MTBLS study_ids that already have runs in --merge-catalog."),
+    ] = False,
 ) -> None:
-    """Harvest 4-layer ISA-Tab metadata + verified mzML URLs from MetaboLights."""
+    """Harvest 4-layer ISA-Tab metadata + verified mzML/mzXML URLs from MetaboLights."""
     output_dir.mkdir(parents=True, exist_ok=True)
     existing_runs: list[RunMetadata] = []
     if merge_catalog:
@@ -151,6 +160,13 @@ def harvest_mtbls(
     else:
         console.print(f"[cyan]Fetching public MetaboLights study index (limit={limit}, order={order})...[/cyan]")
         study_ids = list_public_metabolights_studies(limit=limit, order=order)
+        if skip_existing and existing_runs:
+            have_mtbls = {r.study_id.upper() for r in existing_runs if r.study_id.upper().startswith("MTBLS")}
+            before = len(study_ids)
+            study_ids = [sid for sid in study_ids if sid.upper() not in have_mtbls]
+            console.print(
+                f"[cyan]--skip-existing: skipped {before - len(study_ids)} already-harvested MTBLS studies -> {len(study_ids)} to scan[/cyan]"
+            )
 
     t0 = time.perf_counter()
     new_runs: list[RunMetadata] = []
@@ -265,10 +281,18 @@ def harvest_mw(
         study_ids = list_public_mw_studies(limit=limit, order=order)
 
     t0 = time.perf_counter()
+    ftp_idx: dict[str, str] | None = None
+    if not skip_zip_probe:
+        console.print("[cyan]Fetching single-shot Metabolomics Workbench FTP /Studies archive index...[/cyan]")
+        ftp_idx = fetch_mw_ftp_archive_index()
+        console.print(f"[cyan]Indexed {len(ftp_idx):,} public MW raw archives from FTP /Studies[/cyan]")
     new_runs: list[RunMetadata] = []
     hits = 0
     with ThreadPoolExecutor(max_workers=max(1, min(workers, len(study_ids) or 1))) as pool:
-        fut_to_sid = {pool.submit(harvest_mw_study, sid, probe_raw_zip=not skip_zip_probe): sid for sid in study_ids}
+        fut_to_sid = {
+            pool.submit(harvest_mw_study, sid, probe_raw_zip=not skip_zip_probe, ftp_archive_index=ftp_idx): sid
+            for sid in study_ids
+        }
         for idx, fut in enumerate(as_completed(fut_to_sid), start=1):
             sid = fut_to_sid[fut]
             cat = fut.result()
@@ -377,6 +401,175 @@ def harvest_redu(
     console.print(
         f"[bold green]Saved {len(runs_df):,} runs across {len(studies_df):,} study-assays to {output_dir} "
         f"({time.perf_counter() - t0:.1f}s)[/bold green]"
+    )
+    if s3_catalog_prefix:
+        prefix = s3_catalog_prefix.rstrip("/")
+        s3_upload_file(runs_path, f"{prefix}/runs.parquet")
+        s3_upload_file(studies_path, f"{prefix}/studies.parquet")
+        console.print(f"[bold cyan]Uploaded catalog to {prefix}/[/bold cyan]")
+
+
+@app.command("backfill-mw-ftp")
+def backfill_mw_ftp(
+    catalog_path: Annotated[
+        str,
+        typer.Argument(help="Local path or s3:// URI to existing runs.parquet catalog."),
+    ],
+    output_dir: Annotated[
+        Path,
+        typer.Argument(help="Local directory to write updated runs.parquet and studies.parquet."),
+    ],
+    s3_catalog_prefix: Annotated[
+        str | None,
+        typer.Option(help="Optional s3://.../catalog prefix to upload updated runs.parquet and studies.parquet."),
+    ] = None,
+) -> None:
+    """Fast 5-second backfill of non-standard MW raw archive URLs from anonymous FTP `/Studies`."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+    src = Path(catalog_path)
+    if catalog_path.startswith("s3://"):
+        src = s3_download_file(catalog_path, output_dir / "_prev_runs.parquet")
+    df = pd.read_parquet(src)
+    console.print(f"[cyan]Loaded {len(df):,} runs from {catalog_path}[/cyan]")
+
+    ftp_idx = fetch_mw_ftp_archive_index()
+    console.print(f"[cyan]Indexed {len(ftp_idx):,} public MW raw archives from FTP /Studies[/cyan]")
+    if not ftp_idx:
+        console.print("[red]Failed to list FTP /Studies; aborting without overwriting catalog.[/red]")
+        raise typer.Exit(code=1)
+
+    is_mw = df["repository"].astype(str) == "metabolomics_workbench"
+    missing_url = df["download_url"].isna() | (df["download_url"].astype(str).str.len() == 0)
+    mapped = df["study_id"].astype(str).str.upper().map(ftp_idx)
+    fill_mask = is_mw & missing_url & mapped.notna()
+    n_filled_runs = int(fill_mask.sum())
+    n_filled_studies = int(df.loc[fill_mask, "study_id"].nunique()) if n_filled_runs > 0 else 0
+    if n_filled_runs > 0:
+        df.loc[fill_mask, "download_url"] = mapped[fill_mask]
+
+    runs_path = output_dir / "runs.parquet"
+    studies_path = output_dir / "studies.parquet"
+    df.to_parquet(runs_path, index=False)
+    studies_df = summarize_study_assays(dataframe_to_runs(df))
+    studies_df.to_parquet(studies_path, index=False)
+
+    dl_total = int((df["download_url"].notna() & (df["download_url"].astype(str).str.len() > 0)).sum())
+    console.print(
+        f"[bold green]Backfilled {n_filled_runs:,} MW runs across {n_filled_studies:,} newly unlocked studies "
+        f"(total downloadable={dl_total:,}, {time.perf_counter() - t0:.1f}s)[/bold green]"
+    )
+    if s3_catalog_prefix:
+        prefix = s3_catalog_prefix.rstrip("/")
+        s3_upload_file(runs_path, f"{prefix}/runs.parquet")
+        s3_upload_file(studies_path, f"{prefix}/studies.parquet")
+        console.print(f"[bold cyan]Uploaded catalog to {prefix}/[/bold cyan]")
+
+
+@app.command("harvest-massive")
+def harvest_massive(
+    output_dir: Annotated[
+        Path,
+        typer.Argument(help="Local directory to write harvested runs.parquet and studies.parquet."),
+    ],
+    limit: Annotated[
+        int,
+        typer.Option(help="Max new MassIVE/GNPS metabolomics MSV* studies (outside existing catalog) to scan."),
+    ] = 1500,
+    order: Annotated[
+        str,
+        typer.Option(help="Study scan order: newest, oldest, or stratified."),
+    ] = "newest",
+    min_runs_per_study: Annotated[int, typer.Option(help="Minimum open-format MS runs per assay.")] = 5,
+    max_runs_per_study: Annotated[int, typer.Option(help="Cap runs indexed per massive study.")] = 600,
+    merge_catalog: Annotated[
+        str | None,
+        typer.Option(help="Optional existing runs.parquet (local or s3://) to merge and skip already-cataloged MSV studies."),
+    ] = None,
+    s3_catalog_prefix: Annotated[
+        str | None,
+        typer.Option(help="Optional s3://.../catalog prefix to upload runs.parquet and studies.parquet."),
+    ] = None,
+    workers: Annotated[
+        int,
+        typer.Option(help="Concurrent FTPS indexing threads (recommended 4-8 to stay polite to massive-ftp.ucsd.edu)."),
+    ] = 6,
+) -> None:
+    """Harvest public MassIVE / GNPS2 untargeted LC-HRMS metabolomics datasets beyond ReDU via FTPS."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.perf_counter()
+
+    existing_runs: list[RunMetadata] = []
+    existing_msv: set[str] = set()
+    if merge_catalog:
+        src = Path(merge_catalog)
+        if merge_catalog.startswith("s3://"):
+            src = s3_download_file(merge_catalog, output_dir / "_prev_runs.parquet")
+        if src.exists():
+            existing_runs = dataframe_to_runs(pd.read_parquet(src))
+            existing_msv = {r.study_id.upper() for r in existing_runs if r.study_id.upper().startswith("MSV")}
+            console.print(
+                f"[cyan]Loaded {len(existing_runs):,} existing runs ({len(existing_msv):,} MSV studies already cataloged)[/cyan]"
+            )
+
+    console.print(
+        f"[cyan]Querying MassIVE public dataset index (limit={limit}, order={order}, excluding {len(existing_msv)} existing MSV)...[/cyan]"
+    )
+    candidates = list_public_massive_metabolomics_datasets(
+        exclude_studies=existing_msv,
+        limit=limit if limit > 0 else None,
+        order=order,
+    )
+    console.print(f"[cyan]Found {len(candidates):,} candidate new MassIVE metabolomics datasets to FTPS-index[/cyan]")
+
+    new_runs: list[RunMetadata] = []
+    hits = 0
+    if candidates:
+        with ThreadPoolExecutor(max_workers=max(1, min(workers, len(candidates)))) as pool:
+            fut_to_meta = {
+                pool.submit(
+                    harvest_massive_study,
+                    meta,
+                    min_runs_per_study=min_runs_per_study,
+                    max_runs_per_study=max_runs_per_study,
+                ): meta
+                for meta in candidates
+            }
+            for idx, fut in enumerate(as_completed(fut_to_meta), start=1):
+                meta = fut_to_meta[fut]
+                sid = meta["study_id"]
+                try:
+                    cat = fut.result()
+                except Exception:
+                    continue
+                if cat.runs:
+                    hits += 1
+                    new_runs.extend(cat.runs)
+                    console.print(
+                        f"[{idx}/{len(candidates)}] {sid}: {len(cat.runs)} open-MS runs "
+                        f"({meta.get('analyzer', 'unknown')}, title={(cat.title or '-')[:60]})"
+                    )
+                elif idx % 25 == 0 or idx == len(candidates):
+                    console.print(
+                        f"  [dim]progress {idx}/{len(candidates)} ({hits} new MSV studies, {len(new_runs):,} runs, {time.perf_counter() - t0:.0f}s)[/dim]"
+                    )
+
+    dedup: dict[tuple[str, str, str, str], RunMetadata] = {}
+    for r in existing_runs:
+        dedup[(r.repository, r.study_id, r.assay_id, r.filename.lower())] = r
+    for r in new_runs:
+        dedup[(r.repository, r.study_id, r.assay_id, r.filename.lower())] = r
+    all_runs = list(dedup.values())
+
+    runs_df = runs_to_dataframe(all_runs)
+    studies_df = summarize_study_assays(all_runs)
+    runs_path = output_dir / "runs.parquet"
+    studies_path = output_dir / "studies.parquet"
+    runs_df.to_parquet(runs_path, index=False)
+    studies_df.to_parquet(studies_path, index=False)
+
+    console.print(
+        f"[bold green]Saved {len(runs_df):,} runs across {len(studies_df):,} study-assays (+{len(new_runs):,} new MassIVE runs across {hits} studies in {time.perf_counter() - t0:.1f}s)[/bold green]"
     )
     if s3_catalog_prefix:
         prefix = s3_catalog_prefix.rstrip("/")

@@ -189,7 +189,7 @@ def _index_massive_ftp_peak_files(study_id: str) -> dict[str, tuple[str, int | N
     ftp: _ReuseFTP_TLS | None = None
     try:
         ftp = _open_massive_ftps(timeout=30)
-        queue: list[tuple[str, int]] = [(f"{base_dir}/peak", 0)]
+        queue: list[tuple[str, int]] = [(f"{base_dir}/peak", 0), (f"{base_dir}/ccms_peak", 0)]
         visited = 0
         while queue and visited < 80:
             cur_dir, depth = queue.pop(0)

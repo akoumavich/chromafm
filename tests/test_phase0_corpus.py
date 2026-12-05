@@ -551,3 +551,72 @@ def test_harvesters_accept_mzxml_formats(tmp_path: Path) -> None:
     assert len(mw_cat.runs) == 1
     assert mw_cat.runs[0].filename == "S1.mzXML"
 
+
+def test_mw_ftp_archive_parser_and_massive_harvester(monkeypatch: pytest.MonkeyPatch) -> None:
+    from chromafm.corpus.massive import filter_massive_metabolomics_datasets, harvest_massive_study
+    from chromafm.corpus.metabolomics_workbench import parse_mw_ftp_entries
+
+    # 1) MW FTP /Studies parser picks raw archives and ignores *_Results.txt
+    idx = parse_mw_ftp_entries(
+        [
+            "/Studies/ST005208_AN008893_Results.txt",
+            "/Studies/ST005216_Rawfiles.zip",
+            "/Studies/ST005216_Extra.zip",
+            "/Studies/ST005219_Omics-PAH.zip",
+            "/Studies/ST005220_results_summary.zip",
+        ]
+    )
+    assert "ST005208" not in idx
+    assert "ST005220" not in idx
+    assert idx["ST005216"].endswith("/ST005216_Rawfiles.zip")
+    assert idx["ST005219"].endswith("/ST005219_Omics-PAH.zip")
+
+    # 2) MassIVE public dataset filter keeps untargeted metabolomics and drops proteomics/GC-MS/existing
+    records = [
+        {
+            "dataset": "MSV000090001",
+            "title": "GNPS human plasma untargeted metabolomics",
+            "keywords": "DatasetType:Metabolomics, GNPS",
+            "instrument": "Q Exactive Orbitrap",
+            "species": "Homo sapiens",
+            "private": False,
+        },
+        {
+            "dataset": "MSV000090002",
+            "title": "Shotgun proteomics TMT HeLa peptides",
+            "keywords": "proteomics, TMT",
+            "instrument": "Orbitrap Exploris",
+            "private": False,
+        },
+        {
+            "dataset": "MSV000090003",
+            "title": "GNPS GC-MS volatile metabolomics",
+            "keywords": "GNPS, GC-MS",
+            "instrument": "Agilent GC-MS",
+            "private": False,
+        },
+        {
+            "dataset": "MSV000090004",
+            "title": "Already in ReDU lipidomics",
+            "keywords": "lipidomics",
+            "instrument": "Q-TOF",
+            "private": False,
+        },
+    ]
+    kept = filter_massive_metabolomics_datasets(records, exclude_studies={"MSV000090004"})
+    assert [r["study_id"] for r in kept] == ["MSV000090001"]
+    assert kept[0]["analyzer"] == "orbitrap"
+
+    # 3) harvest_massive_study builds canonical ProteoSAFe download URLs from FTPS peak index
+    fake_idx = {
+        f"s{i}": (f"/v04/MSV000090001/ccms_peak/S{i}_C18_pos.mzXML", 25 * 1024 * 1024)
+        for i in range(6)
+    }
+    monkeypatch.setattr("chromafm.corpus.massive._index_massive_ftp_peak_files", lambda sid: fake_idx)
+    cat = harvest_massive_study(kept[0], min_runs_per_study=5)
+    assert len(cat.runs) == 6
+    assert all(r.assay_id == "rp_c18_pos" for r in cat.runs)
+    assert all(r.file_size_mb == pytest.approx(25.0) for r in cat.runs)
+    assert all("f.MSV000090001/ccms_peak/" in (r.download_url or "") for r in cat.runs)
+
+

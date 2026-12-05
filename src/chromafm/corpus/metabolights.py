@@ -647,7 +647,10 @@ def harvest_metabolights_study(
             role, dil = infer_injection_role(fname)
             pol = infer_polarity(fname)
             assay_id = f"auto_{pol[:3]}" if pol != "unknown" else "auto"
-            run_stem = fname.removesuffix(".gz").removesuffix(".mzML").removesuffix(".mzml")
+            run_stem = fname
+            for suf in (".gz", ".mzML", ".mzml", ".mzXML", ".mzxml"):
+                if run_stem.endswith(suf):
+                    run_stem = run_stem[: -len(suf)]
             all_runs.append(
                 RunMetadata(
                     run_id=run_stem,

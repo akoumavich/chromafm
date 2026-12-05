@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ftplib
 import json
 import re
 from pathlib import Path
@@ -210,7 +211,71 @@ def list_public_mw_studies(
     return [ids[int(i * step)] for i in range(limit)]
 
 
-def harvest_mw_study(study_id: str, *, probe_raw_zip: bool = True) -> StudyCatalog:
+_MW_ARCHIVE_RE = re.compile(r"^(ST\d+)(?:[_\-\.].+)?\.(?:zip|tar\.gz|tgz|tar)$", re.IGNORECASE)
+_MW_SKIP_ARCHIVE_RE = re.compile(r"(?:results|metadata|mwtab|protocol|readme|summary)", re.IGNORECASE)
+
+
+def _mw_archive_priority(filename: str) -> int:
+    low = filename.lower()
+    if low.endswith("_rawfiles.zip"):
+        return 0
+    if "rawfile" in low or "rawdata" in low or "_raw" in low:
+        return 1
+    if "mzml" in low or "mzxml" in low:
+        return 2
+    if low.endswith(".zip"):
+        return 3
+    return 4
+
+
+def parse_mw_ftp_entries(entries: list[str]) -> dict[str, str]:
+    """Map MW study_id -> direct HTTPS studydownload URL from an FTP `/Studies` listing."""
+    best: dict[str, tuple[int, str]] = {}
+    for raw in entries:
+        fname = Path(raw).name
+        m = _MW_ARCHIVE_RE.match(fname)
+        if not m:
+            continue
+        if _MW_SKIP_ARCHIVE_RE.search(fname):
+            continue
+        sid = m.group(1).upper()
+        prio = _mw_archive_priority(fname)
+        prev = best.get(sid)
+        if prev is None or prio < prev[0]:
+            best[sid] = (prio, f"{MW_RAW_ZIP_BASE}/{fname}")
+    return {sid: url for sid, (_, url) in best.items()}
+
+
+def fetch_mw_ftp_archive_index(
+    host: str = "www.metabolomicsworkbench.org",
+    timeout: int = 30,
+) -> dict[str, str]:
+    """Fetch all public raw archive filenames from anonymous MW FTP `/Studies` in a single call."""
+    ftp: ftplib.FTP | None = None
+    try:
+        ftp = ftplib.FTP(host, timeout=timeout)
+        ftp.login()
+        entries = ftp.nlst("/Studies")
+        return parse_mw_ftp_entries(entries)
+    except Exception:
+        return {}
+    finally:
+        if ftp is not None:
+            try:
+                ftp.quit()
+            except Exception:
+                try:
+                    ftp.close()
+                except Exception:
+                    pass
+
+
+def harvest_mw_study(
+    study_id: str,
+    *,
+    probe_raw_zip: bool = True,
+    ftp_archive_index: dict[str, str] | None = None,
+) -> StudyCatalog:
     """Fetch all LC-HRMS analyses for one Metabolomics Workbench study via REST API."""
     an_txt = _http_get_text(f"{MW_REST_BASE}/study_id/{study_id}/analysis", user_agent=_MW_USER_AGENT)
     analysis_ids: list[str] = []
@@ -246,15 +311,22 @@ def harvest_mw_study(study_id: str, *, probe_raw_zip: bool = True) -> StudyCatal
                 title = cat.title
             all_runs.extend(cat.runs)
 
-    # Probe downloadable raw-files ZIP on NMDR so workers know which MW studies have direct raw archives.
-    if probe_raw_zip and all_runs:
-        zip_url = f"{MW_RAW_ZIP_BASE}/{study_id}_Rawfiles.zip"
-        zip_mb = _http_head_size_mb(zip_url, user_agent=_MW_USER_AGENT)
-        if zip_mb is not None and zip_mb > 0:
-            per_run_mb = round(zip_mb / max(1, len(all_runs)), 2)
+    # Resolve downloadable raw-files archive URL (prefer single-shot FTP index, fallback to HTTP HEAD probe).
+    if all_runs:
+        resolved_url: str | None = None
+        if ftp_archive_index is not None:
+            resolved_url = ftp_archive_index.get(study_id.upper())
+        if resolved_url:
             for r in all_runs:
-                r.download_url = zip_url
-                r.file_size_mb = per_run_mb
+                r.download_url = resolved_url
+        elif probe_raw_zip:
+            zip_url = f"{MW_RAW_ZIP_BASE}/{study_id}_Rawfiles.zip"
+            zip_mb = _http_head_size_mb(zip_url, user_agent=_MW_USER_AGENT)
+            if zip_mb is not None and zip_mb > 0:
+                per_run_mb = round(zip_mb / max(1, len(all_runs)), 2)
+                for r in all_runs:
+                    r.download_url = zip_url
+                    r.file_size_mb = per_run_mb
 
     return StudyCatalog(
         study_id=study_id,
