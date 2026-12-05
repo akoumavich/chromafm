@@ -83,7 +83,7 @@ def parse_mwtab_text(study_id: str, mwtab_text: str, assay_id: str = "AN000001")
     for idx, (subj_id, samp_id, factors, extra) in enumerate(sample_rows):
         merged_factors = {**factors, **extra}
         raw_fname = extra.get("RAW_FILE_NAME") or f"{samp_id}.mzML"
-        if not raw_fname.lower().endswith((".mzml", ".mzml.gz")):
+        if not raw_fname.lower().endswith((".mzml", ".mzml.gz", ".mzxml", ".mzxml.gz")):
             raw_fname = Path(raw_fname).stem + ".mzML"
 
         role, dil = infer_injection_role(f"{samp_id}_{raw_fname}")

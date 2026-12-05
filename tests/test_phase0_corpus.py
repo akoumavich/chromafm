@@ -494,3 +494,60 @@ def test_read_mzxml_nested_ms1_ms2_and_probe(tmp_path: Path) -> None:
     assert run.ms2_spectra[0].precursor_mz == pytest.approx(300.123)
     assert run.ms2_spectra[0].collision_energy == pytest.approx(30.0)
     assert run.ms2_spectra[0].mz.shape == (2,)
+
+
+def test_harvesters_accept_mzxml_formats(tmp_path: Path) -> None:
+    # 1) Pan-ReDU / MassIVE .mzXML and .mzXML.gz URLs + mzml_only=True
+    rows = [
+        {
+            "filename": f"f.MSV000077777/ccms_peak/sample_{i}.mzXML"
+            if i % 2 == 0
+            else f"f.MSV000077777/ccms_peak/sample_{i}.mzxml.gz",
+            "ATTRIBUTE_DatasetAccession": "MSV000077777",
+            "MassSpectrometer": "Thermo Q Exactive Orbitrap",
+            "ChromatographyAndPhase": "reverse phase (C18)",
+            "IonizationSourceAndPolarity": "positive",
+            "SampleTypeSub1": "biofluid",
+        }
+        for i in range(5)
+    ]
+    tsv = tmp_path / "redu_mzxml.tsv"
+    pd.DataFrame(rows).to_csv(tsv, sep="\t", index=False)
+    redu_runs = ingest_panredu_tsv(tsv, min_runs_per_study=5, mzml_only=True, massive_only=True)
+    assert len(redu_runs) == 5
+    assert all(r.download_url is not None and "MSV000077777" in r.download_url for r in redu_runs)
+    assert [r.run_id for r in redu_runs] == [f"sample_{i}" for i in range(5)]
+
+    # 2) MetaboLights ISA-Tab .mzXML + vendor .raw -> .mzXML.gz stem match
+    assay_tsv = "\n".join(
+        [
+            "Sample Name\tParameter Value[Instrument]\tParameter Value[Scan polarity]\tDerived Spectral Data File",
+            "S1\tAgilent 6545 Q-TOF\tpositive\tS1_pos.mzXML",
+            "S2\tAgilent 6545 Q-TOF\tpositive\tS2_pos.raw",
+        ]
+    )
+    url_idx = {
+        "S1_pos.mzXML": "https://example.org/S1_pos.mzXML",
+        "s1_pos.mzxml": "https://example.org/S1_pos.mzXML",
+        "S2_pos.mzXML.gz": "https://example.org/S2_pos.mzXML.gz",
+        "s2_pos.mzxml.gz": "https://example.org/S2_pos.mzXML.gz",
+    }
+    mtbls_runs = parse_isa_assay_table("MTBLS8888", "a_MTBLS8888_LC-MS.txt", assay_tsv, {}, url_idx)
+    assert len(mtbls_runs) == 2
+    assert mtbls_runs[0].run_id == "S1_pos"
+    assert mtbls_runs[0].download_url == "https://example.org/S1_pos.mzXML"
+    assert mtbls_runs[1].run_id == "S2_pos"
+    assert mtbls_runs[1].download_url == "https://example.org/S2_pos.mzXML.gz"
+
+    # 3) Metabolomics Workbench preserves .mzXML filenames
+    mwtab = "\n".join(
+        [
+            "MS:INSTRUMENT_NAME\tThermo Q Exactive Orbitrap",
+            "MS:ION_MODE\tPOSITIVE",
+            "SUBJECT_SAMPLE_FACTORS\tSUBJ_1\tS1\tGroup:Case\tRAW_FILE_NAME:S1.mzXML",
+        ]
+    )
+    mw_cat = parse_mwtab_text("ST008888", mwtab)
+    assert len(mw_cat.runs) == 1
+    assert mw_cat.runs[0].filename == "S1.mzXML"
+

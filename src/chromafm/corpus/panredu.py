@@ -72,10 +72,13 @@ def download_redu_dump(dest_path: Path | str, *, url: str = REDU_DUMP_URL) -> Pa
     return out
 
 
+_VALID_MS_EXTS = (".mzml", ".mzml.gz", ".mzxml", ".mzxml.gz")
+
+
 def _build_massive_download_url(raw_path: str, accession: str) -> str | None:
     """Build direct MassIVE ProteoSAFe HTTPS download URL from a ReDU `filename` path."""
     cleaned = raw_path.strip().lstrip("/")
-    if not cleaned.lower().endswith((".mzml", ".mzml.gz")):
+    if not cleaned.lower().endswith(_VALID_MS_EXTS):
         return None
     if cleaned.startswith("f.") and cleaned[2:].upper().startswith("MSV"):
         return MASSIVE_HTTPS_BASE + urllib.parse.quote(cleaned, safe="/.")
@@ -174,7 +177,7 @@ def ingest_panredu_tsv(
         # Drop MS2-only .mgf or non-LC-MS formats.
         if low_f.endswith((".mgf", ".msp", ".cdf", ".nmr", ".imzml")):
             continue
-        if mzml_only and not low_f.endswith((".mzml", ".mzml.gz")):
+        if mzml_only and not low_f.endswith(_VALID_MS_EXTS):
             continue
 
         ms_str = _clean_cv(row.get(c_ms)) if c_ms else None
@@ -208,7 +211,10 @@ def ingest_panredu_tsv(
         disease = _clean_cv(row.get(c_disease)) if c_disease else None
 
         assay_id = f"{chromatography}_{polarity[:3] if polarity != 'unknown' else 'unk'}"
-        run_stem = fname.removesuffix(".gz").removesuffix(".mzML").removesuffix(".mzml").removesuffix(".mzXML")
+        run_stem = fname
+        for suf in (".gz", ".mzML", ".mzml", ".mzXML", ".mzxml"):
+            if run_stem.endswith(suf):
+                run_stem = run_stem[: -len(suf)]
         raw_runs.append(
             RunMetadata(
                 run_id=run_stem,

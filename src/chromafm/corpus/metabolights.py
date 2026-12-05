@@ -262,7 +262,7 @@ def _discover_study_mzml_index(
         for h in hrefs:
             low = h.lower()
             full = url.rstrip("/") + "/" + h
-            if low.endswith((".mzml", ".mzml.gz")):
+            if low.endswith((".mzml", ".mzml.gz", ".mzxml", ".mzxml.gz")):
                 bname = Path(h).name
                 index[bname] = full
                 index[bname.lower()] = full
@@ -488,7 +488,7 @@ def parse_isa_assay_table(
     seen_files: set[str] = set()
 
     for row_idx, row in enumerate(data_rows):
-        # Find the .mzML / .mzML.gz file referenced by this row (checking derived first, then raw).
+        # Find the .mzML / .mzXML file referenced by this row (checking derived first, then raw).
         fname: str | None = None
         dl_url: str | None = None
         for fc in file_cols:
@@ -498,20 +498,19 @@ def parse_isa_assay_table(
             if not raw_cell:
                 continue
             bname = Path(raw_cell).name
-            if bname.lower().endswith((".mzml", ".mzml.gz")):
+            if bname.lower().endswith((".mzml", ".mzml.gz", ".mzxml", ".mzxml.gz")):
                 fname = bname
                 dl_url = mzml_url_index.get(bname) or mzml_url_index.get(bname.lower())
                 break
-            # Some assays list the vendor .raw name while FILES/ holds the converted .mzML with same stem.
-            stem_mzml = Path(bname).stem + ".mzML"
-            if stem_mzml.lower() in mzml_url_index:
-                fname = Path(mzml_url_index[stem_mzml.lower()]).name
-                dl_url = mzml_url_index[stem_mzml.lower()]
-                break
-            stem_gz = Path(bname).stem + ".mzML.gz"
-            if stem_gz.lower() in mzml_url_index:
-                fname = Path(mzml_url_index[stem_gz.lower()]).name
-                dl_url = mzml_url_index[stem_gz.lower()]
+            # Some assays list the vendor .raw name while FILES/ holds the converted .mzML/.mzXML with same stem.
+            stem = Path(bname).stem
+            for cand_ext in (".mzml", ".mzml.gz", ".mzxml", ".mzxml.gz"):
+                key = (stem + cand_ext).lower()
+                if key in mzml_url_index:
+                    fname = Path(mzml_url_index[key]).name
+                    dl_url = mzml_url_index[key]
+                    break
+            if fname:
                 break
 
         if not fname or fname.lower() in seen_files:
@@ -553,7 +552,7 @@ def parse_isa_assay_table(
         assay_id = f"{slug}{pol_suffix}"
 
         run_stem = fname
-        for suf in (".gz", ".mzml", ".mzML"):
+        for suf in (".gz", ".mzml", ".mzML", ".mzxml", ".mzXML"):
             if run_stem.endswith(suf):
                 run_stem = run_stem[: -len(suf)]
 

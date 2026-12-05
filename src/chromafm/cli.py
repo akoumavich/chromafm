@@ -358,7 +358,7 @@ def harvest_redu(
         mzml_only=True,
         massive_only=massive_only,
     )
-    console.print(f"[cyan]Filtered ReDU dump -> {len(new_runs):,} untargeted LC-HRMS .mzML runs[/cyan]")
+    console.print(f"[cyan]Filtered ReDU dump -> {len(new_runs):,} untargeted LC-HRMS .mzML/.mzXML runs[/cyan]")
 
     dedup: dict[tuple[str, str, str, str], RunMetadata] = {}
     for r in existing_runs:
