@@ -32,7 +32,7 @@ class LossWeights:
     study_adversary: float = 0.10
     within_study_phenotype: float = 0.50
     disjoint_view: float = 0.35
-    anticollapse: float = 0.30
+    anticollapse: float = 0.55
     temperature: float = 0.10
 
 
@@ -220,13 +220,13 @@ def multi_method_twin_clip_loss(
         lp_w = F.log_softmax(sim_w, dim=-1)
         p_w = pos_mask[use_within].float()
         l_clip = (-(lp_w * p_w).sum(dim=-1) / p_w.sum(dim=-1).clamp(min=1.0)).mean()
-        return l_clip + 0.25 * l_align_cos
+        return l_clip + 0.05 * l_align_cos
 
     sim = sim.masked_fill(eye, -1e4)
     log_prob = F.log_softmax(sim, dim=-1)
     pos_counts = pos_mask.float().sum(dim=-1).clamp(min=1.0)
     per_anchor = -(log_prob * pos_mask.float()).sum(dim=-1) / pos_counts
-    return per_anchor[has_pos].mean() + 0.25 * l_align_cos
+    return per_anchor[has_pos].mean() + 0.05 * l_align_cos
 
 
 def pooled_qc_invariance_loss(

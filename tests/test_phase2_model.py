@@ -516,3 +516,48 @@ def test_l4_penalizes_polarity_modality_gap() -> None:
     l_shifted = multi_method_twin_clip_loss(h_shifted, study_ids, assay_ids, bio_ids)
     # Adding a POS vs NEG polarity gap MUST strictly increase L4 loss by a wide margin!
     assert float(l_shifted.item()) > float(l_aligned.item()) + 1.0
+
+
+def test_variance_stratified_token_selection_retains_low_abundance_biomarker(tmp_path: Path) -> None:
+    """Verify 25% unsupervised P90-P10 dispersion slots recover low-abundance class biomarkers."""
+    import pandas as pd
+
+    from chromafm.model.tokenizer import tokenize_extracted_assay
+
+    adir = tmp_path / "ST_VAR__rp_pos"
+    adir.mkdir()
+    n_runs = 10
+    n_feats = 40
+    rng = np.random.default_rng(123)
+    # 38 high-abundance flat housekeeping features (constant across runs)
+    areas = rng.uniform(5e5, 9e5, size=(n_feats, n_runs)).astype(np.float32)
+    # 2 low-abundance, high-dispersion biomarkers (50x fold change between half the cohort!)
+    areas[38, :5] = 50.0
+    areas[38, 5:] = 25_000.0
+    areas[39, :5] = 20_000.0
+    areas[39, 5:] = 40.0
+
+    rows: dict[str, object] = {
+        "feature_id": [f"F{i:03d}" for i in range(n_feats)],
+        "mz": np.linspace(150.0, 750.0, n_feats),
+        "rt_sec": np.linspace(30.0, 600.0, n_feats),
+        "dqs": np.full(n_feats, 0.85, dtype=np.float32),
+        "group_id": [f"G{i:03d}" for i in range(n_feats)],
+        "adduct": ["[M+H]+"] * n_feats,
+    }
+    for j in range(n_runs):
+        rows[f"datafile:S{j}:area"] = areas[:, j]
+    pd.DataFrame(rows).to_parquet(adir / "features.parquet", index=False)
+
+    # With abundance-only (var_frac=0), max_tokens=16 drops F038 and F039 completely.
+    toks_abund = tokenize_extracted_assay(adir, max_tokens=16, min_dqs=0.35, variance_token_frac=0.0)
+    assert "F038" not in (toks_abund[0].feature_ids or [])
+    assert "F039" not in (toks_abund[0].feature_ids or [])
+
+    # With variance-stratified (default var_frac=0.25), BOTH low-abundance biomarkers are retained!
+    toks_var = tokenize_extracted_assay(adir, max_tokens=16, min_dqs=0.35, variance_token_frac=0.25)
+    assert len(toks_var) == n_runs
+    assert all(len(t.mz) == 16 for t in toks_var)
+    assert "F038" in (toks_var[0].feature_ids or [])
+    assert "F039" in (toks_var[0].feature_ids or [])
+

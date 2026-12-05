@@ -486,7 +486,7 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
         entries: list[RunIndexEntry] = []
         detected_ms2_dim = 0
         detected_iso_dim = 12 if deduplicate_compounds else 8
-        mode_tag = "cmpd" if deduplicate_compounds else "ion"
+        mode_tag = "cmpdv2" if deduplicate_compounds else "ionv2"
 
         selected_dirs = [
             adir

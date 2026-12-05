@@ -290,6 +290,7 @@ def tokenize_extracted_assay(
     min_dqs: float = 0.35,
     include_blanks: bool = False,
     deduplicate_compounds: bool = True,
+    variance_token_frac: float = 0.25,
 ) -> list[SampleFeatureTokens]:
     """Convert one Phase 1 extracted study-assay directory into SampleFeatureTokens per run.
 
@@ -343,10 +344,19 @@ def tokenize_extracted_assay(
     max_cand = max(max_tokens * 12, 16_000)
     if keep_idx.size > max_cand:
         raw_areas_sub = feat_df.iloc[keep_idx][area_cols].to_numpy(dtype=np.float32)
-        row_peak = np.nanmax(np.maximum(raw_areas_sub, 0.0), axis=1)
-        cand_score = dqs_raw[keep_idx] * np.log1p(row_peak)
-        top_local = np.argpartition(cand_score, -max_cand)[-max_cand:]
-        chosen_pos = set(top_local.tolist())
+        raw_log_sub = np.log1p(np.maximum(np.nan_to_num(raw_areas_sub, nan=0.0), 0.0))
+        row_peak = np.max(raw_log_sub, axis=1)
+        cand_score = dqs_raw[keep_idx] * row_peak
+        n_var_cand = int(round(max_cand * max(0.0, min(0.5, variance_token_frac)))) if raw_log_sub.shape[1] >= 4 else 0
+        n_ab_cand = max_cand - n_var_cand
+        top_ab = np.argpartition(cand_score, -n_ab_cand)[-n_ab_cand:]
+        chosen_pos = set(top_ab.tolist())
+        if n_var_cand > 0:
+            disp_cand = dqs_raw[keep_idx] * (
+                np.percentile(raw_log_sub, 90, axis=1) - np.percentile(raw_log_sub, 10, axis=1)
+            )
+            top_disp = np.argpartition(disp_cand, -n_var_cand)[-n_var_cand:]
+            chosen_pos.update(top_disp.tolist())
         if ms2_map and "feature_id" in feat_df.columns:
             raw_fids = feat_df["feature_id"].astype(str).tolist()
             for loc_p, r_i in enumerate(keep_idx.tolist()):
@@ -356,7 +366,7 @@ def tokenize_extracted_assay(
         keep_idx = keep_idx[sel_pos]
         if iso_precomputed is not None:
             iso_precomputed = iso_precomputed[sel_pos]
-        del raw_areas_sub
+        del raw_areas_sub, raw_log_sub
 
     feat_sub = feat_df.iloc[keep_idx].reset_index(drop=True)
     n_total_feats = len(feat_df)
@@ -426,6 +436,20 @@ def tokenize_extracted_assay(
     iso_all = iso_precomputed if iso_precomputed is not None else _encode_isotope_adduct_features(feat_sub)
     fids_all = feat_sub["feature_id"].astype(str).tolist() if "feature_id" in feat_sub.columns else [f"F{i}" for i in range(len(feat_sub))]
 
+    # Unsupervised cohort-level P90-P10 dispersion across non-blank runs (catches subtle multi-class
+    # low-abundance biomarkers without ever touching labels, while rejecting single-run spikes).
+    nonblank_cols = [
+        i
+        for i, sid in enumerate(sample_ids)
+        if str(run_meta_map.get(sid, {}).get("role", "")).lower() != "blank"
+    ]
+    disp_mat = log_areas[:, nonblank_cols] if len(nonblank_cols) >= 4 else log_areas
+    if disp_mat.shape[1] >= 4:
+        cohort_disp = (np.percentile(disp_mat, 90, axis=1) - np.percentile(disp_mat, 10, axis=1)).astype(np.float32)
+    else:
+        cohort_disp = np.zeros(len(feat_sub), dtype=np.float32)
+    var_frac = float(max(0.0, min(0.5, variance_token_frac)))
+
     tokens_list: list[SampleFeatureTokens] = []
     for s_idx, sid in enumerate(sample_ids):
         rm = run_meta_map.get(sid, {})
@@ -438,11 +462,25 @@ def tokenize_extracted_assay(
         if detected.size == 0:
             continue
 
-        # Select top-M detected features ranked by quality-weighted log-intensity.
+        # Variance-stratified selection: reserve (1 - var_frac) for top abundance backbone compounds
+        # and var_frac for highest unsupervised cohort dispersion (P90-P10) low-abundance biomarkers.
         if detected.size > max_tokens:
-            score = dqs_all[detected] * np.log1p(sample_areas[detected])
-            top_local = np.argpartition(score, -max_tokens)[-max_tokens:]
-            sel = np.sort(detected[top_local])
+            abund_score = dqs_all[detected] * np.log1p(sample_areas[detected])
+            n_var = int(round(max_tokens * var_frac)) if disp_mat.shape[1] >= 4 else 0
+            n_abund = max_tokens - n_var
+            if n_var <= 0 or n_abund >= detected.size:
+                top_local = np.argpartition(abund_score, -max_tokens)[-max_tokens:]
+                sel = np.sort(detected[top_local])
+            else:
+                ab_order = np.argpartition(abund_score, -n_abund)
+                ab_idx = ab_order[-n_abund:]
+                rem_idx = ab_order[:-n_abund]
+                disp_rem = dqs_all[detected[rem_idx]] * cohort_disp[detected[rem_idx]]
+                if rem_idx.size > n_var:
+                    var_local = rem_idx[np.argpartition(disp_rem, -n_var)[-n_var:]]
+                else:
+                    var_local = rem_idx
+                sel = np.sort(detected[np.concatenate([ab_idx, var_local])])
         else:
             sel = detected
 
