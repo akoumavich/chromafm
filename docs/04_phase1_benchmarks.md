@@ -19,14 +19,14 @@ Per `AGENTS.md`, we evaluate strictly on metrics that matter to analytical chemi
 | Extractor | Cohort | Features | Precision | Recall | F1 | Median Area Corr | Median Rel Area Err | Pooled-QC Median RSD | Dilution Median $R^2$ | Dilution Median Slope | Wall Time |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **ChromaFM Phase 1** | 34 truths | **34** | **1.0000** | **1.0000** | **1.0000** | **0.9997** | **2.76%** | **2.37%** | **0.9999** | **0.9998** | **1.75 s** |
-| **ChromaFM Phase 1** | 129 truths | **129** | **1.0000** | **1.0000** | **1.0000** | **0.9997** | **2.60%** | **2.39%** | **0.9999** | **1.0016** | **2.12 s** |
+| **ChromaFM Phase 1** | 129 truths | **129** | **1.0000** | **1.0000** | **1.0000** | **0.9997** | **2.60%** | 2.39% | **0.9999** | **1.0016** | **1.72 s** |
+| **`MassCube` (25 cores!)**² | 129 truths | 134 *(5 FP)* | 0.9627 | 1.0000 | 0.9810 | 0.9996 | — | **2.22%** | 0.9996 | 0.9978 | 11.71 s |
 | **`asari` (2.1.14)** | 34 & 129 truths | — | *crashed*¹ | — | — | — | — | — | — | — | — |
-| **`MassCube`** | 129 truths | *ready to rerun*² | — | — | — | — | — | — | — | — | — |
-| **`MZmine 4`** | — | *pending*³ | — | — | — | — | — | — | — | — | — |
+| **`MZmine 4`** | — | *optional*³ | — | — | — | — | — | — | — | — | — |
 
 > **Notes on baselines**:
 > ¹ `asari` failed on both synthetic cohorts with `IndexError: index 2 is out of bounds for axis 0 with size 2` inside its internal `ppm_distances[1]+ppm_distances[2]` landmark calibration kernel.
-> ² `MassCube` failed on `+00:00` timezone suffix (`2026-01-15T09:00:00+00:00` vs `%Y-%m-%dT%H:%M:%SZ`); `_FRAC_TS_RE` in `scripts/sagemaker_benchmark.py` now normalizes `+00:00` → `Z` too.
+> ² `MassCube` originally failed on `+00:00` timezone suffix (`2026-01-15T09:00:00+00:00` vs `%Y-%m-%dT%H:%M:%SZ`); header-only normalization (`+00:00 → Z`) in `scripts/sagemaker_benchmark.py` unlocked a clean run. ChromaFM ran **`6.8×` faster (`1.72s` vs `11.71s`)** with **zero false positives (`F1 = 1.000` vs `0.981`)** and higher dilution linearity (`R² = 0.9999` vs `0.9996`).
 > ³ `MZmine 4` requires the portable Linux Java CLI tarball (`mzmine -b batch.xml`); see Section 5 below.
 
 ---
@@ -37,19 +37,20 @@ Per `AGENTS.md`, we evaluate strictly on metrics that matter to analytical chemi
 - **Artifacts**: `s3://sagemaker-eu-central-2-302263068870/mohsen_folder/chromafm/results/MT02_HILIC_POS/` (`summary.json`, `audit.html`, `features.parquet`, `asari_baseline/`)
 
 ### 3-Way Head-to-Head Speed, Completeness & Reproducibility (`MT02`)
-| Extractor | Wall Time | Total Features | All-Feature Median RSD | All-Feature `RSD < 20%` (count) | 100%-Present (`8/8` runs) | Completeness (`8/8`) | `8/8` Median RSD | `8/8` `RSD < 30%` (count) |
+| Extractor | Wall Time | Total Features | All-Feature Median RSD | 100%-Present (`8/8` runs) | Completeness (`8/8`) | `8/8` Median RSD | `8/8` `RSD < 20%` (count) | `8/8` `RSD < 30%` (count) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **ChromaFM (all, `DQS≥0.2`)** | **8.38 s** | 27,789 | 0.7892 | 13.95% (**3,876**) | **13,837** | **49.8%** | 0.327 | 45.8% (**~6,337**) |
-| **ChromaFM (`DQS≥0.7`)** | **8.38 s** | 23,435 | — | — | **12,245** | **52.3%** | 0.309 | 48.3% (**~5,914**) |
-| **`asari` (2.1.14, `-c 1`)** | 10.50 s | 8,231 | 0.8299 | 13.85% (1,140) | 3,471 | 42.2% | 0.288 | 51.7% (~1,795) |
-| **`MassCube` (25 cores!)**⁴ | 41.92 s | 8,968 | 0.5192 | 17.25% (1,547) | *run paired script* | — | — | — |
+| **ChromaFM (all, `DQS≥0.2`)** | **8.38 s** | 27,789 | 0.7892 | **13,837** | 49.8% | 0.3268 | 28.0% (**3,876**) | 45.8% (**6,336**) |
+| **ChromaFM (`DQS≥0.7`)** | **8.38 s** | 23,435 | — | **12,245** | 52.3% | 0.3090 | 30.1% (**3,689**) | 48.3% (**5,912**) |
+| **`asari` (2.1.14, `-c 1`)** | 10.50 s | 8,231 | 0.8299 | 3,471 | 42.2% | 0.2884 | 32.8% (1,137) | 51.7% (1,795) |
+| **`MassCube` (25 cores!)**⁴ | 41.92 s | 8,968 | 0.5192 | 5,451 | **60.8%** | 0.2923 | 28.4% (1,547) | 51.6% (2,814) |
 
 ### Paired Apples-to-Apples Head-to-Head on Identical Metabolites ($\le 5\text{ ppm}$ & $\le 10\text{ s}$, `8/8` present in both)
-- **Matched shared metabolites (`ChromaFM` vs `asari`)**: **`n = 3,130`** (**90.2%** of all `asari` 100%-present features).
-- **ChromaFM median inter-batch RSD**: **`0.2728`** — **wins on `51.1%` of shared peaks**.
-- **`asari` median inter-batch RSD**: **`0.2737`** — wins on `48.9%` of shared peaks.
+- **ChromaFM vs `asari` (`n = 3,130` matched, 90.2% of `asari` 8/8 features)**:
+  - **ChromaFM median inter-batch RSD = `0.2728`** (wins `51.1%` of shared peaks) vs **`asari` = `0.2737`**.
+- **ChromaFM vs `MassCube` (`n = 4,534` matched, 83.2% of `MassCube` 8/8 features)**:
+  - **ChromaFM median inter-batch RSD = `0.2710`** vs **`MassCube` = `0.2781`** (essentially tied per-peak win rate `49.4%` vs `50.6%`, with lower overall median RSD for ChromaFM).
 
-> **Note⁴**: `MassCube` originally crashed on `MT02` due to Thermo fractional-second timestamps (`.1156263Z`); header-only timestamp sanitization in `scripts/sagemaker_benchmark.py` unlocked a clean 3-way run. ChromaFM runs **`5.0×` faster than `MassCube` (`8.38s` vs `41.92s` on 25 cores)** and **`1.25×` faster than `asari` (`10.50s`)**, while recovering **`2.5×` more `RSD < 20%` features than `MassCube`** (`3,876` vs `1,547`) and **`3.4×` more than `asari`** (`1,140`).
+> **Note⁴**: `MassCube` originally crashed on `MT02` due to Thermo fractional-second timestamps (`.1156263Z`); header-only timestamp sanitization in `scripts/sagemaker_benchmark.py` unlocked a clean 3-way run. ChromaFM runs **`5.0×` faster than `MassCube` (`8.38s` vs `41.92s` on 25 cores)** and **`1.25×` faster than `asari` (`10.50s`)**, beats **both** tools on paired exact-match median RSD (`0.2710` vs `0.2781` MassCube; `0.2728` vs `0.2737` `asari`), and recovers **`2.5×` more `8/8 & RSD < 20%` features than `MassCube`** (`3,876` vs `1,547`) and **`3.4×` more than `asari`** (`1,137`).
 
 ---
 
