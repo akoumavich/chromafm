@@ -612,11 +612,17 @@ def evaluate_checkpoint(
     t_stage = time.perf_counter()
     print("[eval 3/4] Computing Goal 2 batch invariance, Pooled-QC cosine & multi-method twins...", flush=True)
     qc_cos: list[float] = []
+    qc_clean_cos: list[float] = []
     for uid_pair in sorted(set(zip(studies, assays, strict=True))):
-        qi = [i for i in range(len(embs)) if (studies[i], assays[i]) == uid_pair and roles[i] == "pooled_qc"]
+        all_u = [i for i in range(len(embs)) if (studies[i], assays[i]) == uid_pair]
+        qi = [i for i in all_u if roles[i] == "pooled_qc"]
         if len(qi) >= 2:
             cmat = embs[qi] @ embs[qi].T
-            qc_cos.extend(cmat[np.triu_indices(len(qi), k=1)].tolist())
+            vals = cmat[np.triu_indices(len(qi), k=1)].tolist()
+            qc_cos.extend(vals)
+            # Exclude mislabeled all-QC studies (e.g. 44/44 QCs) for clean QC replicate fidelity reporting
+            if len(all_u) < 10 or len(qi) <= 0.45 * len(all_u):
+                qc_clean_cos.extend(vals)
 
     twin_r1 = 0
     twin_r5 = 0
@@ -911,6 +917,9 @@ def evaluate_checkpoint(
         "goal1_within_study_phenotype_probes": pheno_probes,
         "goal2_batch_invariance": {
             "pooled_qc_cosine": round(float(np.mean(qc_cos)), 4) if qc_cos else None,
+            "pooled_qc_median_cosine": round(float(np.median(qc_cos)), 4) if qc_cos else None,
+            "pooled_qc_clean_cosine": round(float(np.mean(qc_clean_cos)), 4) if qc_clean_cos else None,
+            "pooled_qc_clean_median_cosine": round(float(np.median(qc_clean_cos)), 4) if qc_clean_cos else None,
             "multi_method_twin_r1": round(twin_r1 / float(twin_n), 4) if twin_n > 0 else None,
             "multi_method_twin_random_r1": round(twin_rand_r1 / float(twin_n), 4) if twin_n > 0 else None,
             "multi_method_twin_r5": round(twin_r5 / float(twin_n), 4) if twin_n > 0 else None,

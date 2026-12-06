@@ -742,7 +742,29 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
                     _build_token_shard_worker(job)
 
         seen_assay_content: set[tuple[str, tuple[str, ...], str]] = set()
+        # Track (study_id, run_tuple) -> (shard_path, meta_path, s3_sig, feat_sig) so if a second assay
+        # shares the exact same run_ids, we ALWAYS compare exact m/z signatures (backfilling legacy meta.json once!).
+        seen_by_runs: dict[tuple[str, tuple[str, ...]], tuple[Path, Path, str, str]] = {}
         n_dup_assays_skipped = 0
+
+        def _ensure_mz_sig(
+            mrecs: list[dict[str, object]], sp: Path, mp: Path, sig_s3: str
+        ) -> str:
+            existing = str(mrecs[0].get("mz_sig") or "")
+            if existing:
+                return existing
+            if sp.exists():
+                try:
+                    sh_obj = torch.load(sp, map_location="cpu", weights_only=False)
+                    new_mrecs = _extract_meta_records_from_shard(sh_obj)
+                    del sh_obj
+                    if new_mrecs:
+                        mp.write_text(json.dumps({"s3_sig": sig_s3, "records": new_mrecs}), encoding="utf-8")
+                        return str(new_mrecs[0].get("mz_sig") or "")
+                except Exception:
+                    pass
+            return sig_s3.split(":", 1)[0] if sig_s3 else ""
+
         for idx_a, (adir, shard_p, meta_p, s3_sig) in enumerate(shard_pairs, start=1):
             if not shard_p.exists():
                 continue
@@ -757,24 +779,35 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
                 del packed
 
             # Deduplicate identical extractions under different assay IDs of the same study
-            # (e.g. MW ST002109__AN003450 & AN003451 extracting the exact same Rawfiles.zip).
-            # Uses BOTH sorted run_id tuple AND exact m/z / features.parquet fingerprint so genuine
+            # (e.g. MW ST002109__AN003450/3451 or MTBLS11996 NEG/POS pointing to identical raw files).
+            # Always checks exact m/z signature when two assays share identical run_ids so genuine
             # POS vs NEG assays with coincidentally matching basenames are NEVER dropped!
             if meta_records:
                 study_0 = str(meta_records[0]["study_id"])
                 run_tuple = tuple(sorted(str(mrec["run_id"]) for mrec in meta_records))
-                feat_sig = str(meta_records[0].get("mz_sig") or "")
-                if not feat_sig:
-                    # Fallback for pre-existing meta.json without mz_sig: use features.parquet byte size
-                    feat_sig = s3_sig.split(":", 1)[0] if s3_sig else ""
-                    if not feat_sig and (adir / "features.parquet").exists():
-                        feat_sig = f"f{(adir / 'features.parquet').stat().st_size}"
-                if feat_sig and len(run_tuple) >= 2:
-                    dup_key = (study_0, run_tuple, feat_sig)
-                    if dup_key in seen_assay_content:
-                        n_dup_assays_skipped += 1
-                        continue
-                    seen_assay_content.add(dup_key)
+                if len(run_tuple) >= 2:
+                    run_key = (study_0, run_tuple)
+                    feat_sig = str(meta_records[0].get("mz_sig") or "")
+                    if run_key in seen_by_runs:
+                        prev_sp, prev_mp, prev_s3, prev_sig = seen_by_runs[run_key]
+                        if not prev_sig:
+                            prev_raw = json.loads(prev_mp.read_text(encoding="utf-8")) if prev_mp.exists() else {}
+                            prev_mrecs = prev_raw["records"] if isinstance(prev_raw, dict) and "records" in prev_raw else []
+                            prev_sig = _ensure_mz_sig(prev_mrecs, prev_sp, prev_mp, prev_s3) if prev_mrecs else ""
+                            seen_by_runs[run_key] = (prev_sp, prev_mp, prev_s3, prev_sig)
+                            if prev_sig:
+                                seen_assay_content.add((study_0, run_tuple, prev_sig))
+                        if not feat_sig:
+                            feat_sig = _ensure_mz_sig(meta_records, shard_p, meta_p, s3_sig)
+                        if feat_sig and (study_0, run_tuple, feat_sig) in seen_assay_content:
+                            n_dup_assays_skipped += 1
+                            continue
+                        if feat_sig:
+                            seen_assay_content.add((study_0, run_tuple, feat_sig))
+                    else:
+                        seen_by_runs[run_key] = (shard_p, meta_p, s3_sig, feat_sig)
+                        if feat_sig:
+                            seen_assay_content.add((study_0, run_tuple, feat_sig))
 
             for mrec in meta_records:
                 sid = str(mrec["study_id"])
@@ -874,22 +907,52 @@ class StudyAwareBatchSampler(Sampler[list[int]]):
                 self.twins_by_study[s.study_id][s.biospecimen_id].append(idx)
             if s.role == "pooled_qc":
                 self.qcs_by_study_assay[s.study_id][s.assay_id].append(idx)
-        # Keep only true multi-assay twin groups per study
+        # Keep only true multi-assay twin groups per study AND pre-index shared (assay1, assay2) pairs
+        # (preferring cross-polarity POS <-> NEG pairs) so L4 gets dense 4-pair matched twin batches!
+        self.twin_assay_pairs_by_study: dict[str, list[tuple[bool, str, str, list[tuple[list[int], list[int]]]]]] = {}
         for sid in list(self.twins_by_study):
-            self.twins_by_study[sid] = {
+            valid_grps = {
                 bid: idxs
                 for bid, idxs in self.twins_by_study[sid].items()
                 if len({dataset.index_entries[i].assay_id for i in idxs}) >= 2
             }
-        # Keep only (study, assay) pools with >=2 Pooled QC replicates so L5a activates reliably!
+            self.twins_by_study[sid] = valid_grps
+            if not valid_grps:
+                continue
+            pair_map: dict[tuple[str, str], list[tuple[list[int], list[int]]]] = defaultdict(list)
+            for idxs in valid_grps.values():
+                by_a: dict[str, list[int]] = defaultdict(list)
+                for i in idxs:
+                    by_a[dataset.index_entries[i].assay_id].append(i)
+                a_keys = sorted(by_a.keys())
+                for ii in range(len(a_keys)):
+                    for jj in range(ii + 1, len(a_keys)):
+                        pair_map[(a_keys[ii], a_keys[jj])].append((by_a[a_keys[ii]], by_a[a_keys[jj]]))
+            pair_list: list[tuple[bool, str, str, list[tuple[list[int], list[int]]]]] = []
+            for (a1, a2), bios_list in pair_map.items():
+                if len(bios_list) >= 2:
+                    l1, l2 = a1.lower(), a2.lower()
+                    is_xpol = (("pos" in l1 and "neg" in l2) or ("neg" in l1 and "pos" in l2))
+                    pair_list.append((is_xpol, a1, a2, bios_list))
+            if pair_list:
+                self.twin_assay_pairs_by_study[sid] = pair_list
+
+        # Keep only genuine Pooled-QC pools: >=2 QCs AND (when assay has >=10 runs) <=45% QCs so
+        # mislabeled all-"pool" biological/dilution studies (e.g. 44/44 QCs) never poison L5a!
         for sid in list(self.qcs_by_study_assay):
-            self.qcs_by_study_assay[sid] = {
-                aid: idxs for aid, idxs in self.qcs_by_study_assay[sid].items() if len(idxs) >= 2
-            }
-            if not self.qcs_by_study_assay[sid]:
+            clean_qc: dict[str, list[int]] = {}
+            for aid, idxs in self.qcs_by_study_assay[sid].items():
+                n_tot = len(self.by_study_assay[sid][aid])
+                if len(idxs) >= 2 and (n_tot < 10 or len(idxs) <= 0.45 * n_tot):
+                    clean_qc[aid] = idxs
+            if clean_qc:
+                self.qcs_by_study_assay[sid] = clean_qc
+            else:
                 del self.qcs_by_study_assay[sid]
 
         self.study_keys = sorted(self.by_study.keys())
+        self.twin_study_keys = sorted(self.twin_assay_pairs_by_study.keys())
+        self.qc_study_keys = sorted(self.qcs_by_study_assay.keys())
         batch_sz = max(1, min(self.studies_per_batch, len(self.study_keys)) * self.samples_per_study)
         self._n_batches = batches_per_epoch or max(1, len(dataset) // batch_sz)
 
@@ -906,14 +969,44 @@ class StudyAwareBatchSampler(Sampler[list[int]]):
         k_studies = min(self.studies_per_batch, len(self.study_keys))
 
         for _ in range(self._n_batches):
-            chosen_studies = rng.sample(self.study_keys, k=k_studies)
+            chosen_studies: list[str] = []
+            # Guarantee 1 multi-method twin study and 1 genuine Pooled-QC study in every mini-batch
+            # so L4 (cross-polarity twins) and L5a (QC invariance) fire on 100% of gradient steps!
+            if k_studies >= 2 and self.twin_study_keys:
+                chosen_studies.append(rng.choice(self.twin_study_keys))
+            if k_studies >= 3 and self.qc_study_keys:
+                qc_cands = [s for s in self.qc_study_keys if s not in chosen_studies]
+                if qc_cands:
+                    chosen_studies.append(rng.choice(qc_cands))
+            rem_s = k_studies - len(chosen_studies)
+            if rem_s > 0:
+                other_s = [s for s in self.study_keys if s not in chosen_studies]
+                if len(other_s) >= rem_s:
+                    chosen_studies.extend(rng.sample(other_s, k=rem_s))
+                else:
+                    chosen_studies.extend(other_s)
+            rng.shuffle(chosen_studies)
+
             batch: list[int] = []
             for sid in chosen_studies:
                 pool = self.by_study[sid]
                 picked: list[int] = []
-                # 1. Include 1-2 TRUE cross-assay multi-method twin pairs when available in this study
-                twin_groups = list(self.twins_by_study.get(sid, {}).values())
-                if twin_groups and self.samples_per_study >= 4:
+                # 1. For twin studies, pack up to samples_per_study//2 (=4) matched pairs from ONE shared
+                #    assay pair (preferring POS <-> NEG 75% of the time) -> dense 6-way within-study L4 + exact CORAL!
+                pair_options = self.twin_assay_pairs_by_study.get(sid)
+                if pair_options and self.samples_per_study >= 4:
+                    xpol_opts = [opt for opt in pair_options if opt[0]]
+                    if xpol_opts and rng.random() < 0.75:
+                        _, _a1, _a2, bios_list = rng.choice(xpol_opts)
+                    else:
+                        _, _a1, _a2, bios_list = rng.choice(pair_options)
+                    max_pairs = self.samples_per_study // 2
+                    chosen_bios = rng.sample(bios_list, k=min(max_pairs, len(bios_list)))
+                    for idxs_a, idxs_b in chosen_bios:
+                        picked.append(rng.choice(idxs_a))
+                        picked.append(rng.choice(idxs_b))
+                elif self.twins_by_study.get(sid) and self.samples_per_study >= 4:
+                    twin_groups = list(self.twins_by_study[sid].values())
                     rng.shuffle(twin_groups)
                     for grp in twin_groups[: max(1, self.samples_per_study // 4)]:
                         by_a: dict[str, list[int]] = defaultdict(list)

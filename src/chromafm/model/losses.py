@@ -28,9 +28,9 @@ class LossWeights:
     ms2_distillation: float = 1.0
     cross_study_feature: float = 1.0
     twin_clip: float = 1.5
-    qc_invariance: float = 1.0
+    qc_invariance: float = 2.5
     study_adversary: float = 0.12
-    method_coral: float = 0.50
+    method_coral: float = 1.50
     within_study_phenotype: float = 1.0
     disjoint_view: float = 0.60
     anticollapse: float = 0.65
@@ -357,6 +357,36 @@ def method_coral_alignment_loss(
     return (loss / float(max(n_pairs, 1))).to(dtype=sample_embeddings.dtype)
 
 
+def within_study_assay_coral_loss(
+    sample_embeddings: torch.Tensor,
+    study_int_ids: torch.Tensor,
+    assay_int_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Align per-assay centroids inside each multi-assay study (eliminates within-study POS/NEG shift directly)."""
+    h = sample_embeddings.float()
+    loss = h.sum() * 0.0
+    n_pairs = 0
+    for sid in torch.unique(study_int_ids).tolist():
+        if int(sid) < 0:
+            continue
+        s_mask = study_int_ids == int(sid)
+        a_ids = [int(a) for a in torch.unique(assay_int_ids[s_mask]).tolist() if int(a) >= 0]
+        if len(a_ids) < 2:
+            continue
+        means: list[torch.Tensor] = []
+        for aid in a_ids:
+            m = s_mask & (assay_int_ids == aid)
+            if int(m.sum().item()) >= 2:
+                means.append(h[m].mean(dim=0))
+        for i in range(len(means)):
+            for j in range(i + 1, len(means)):
+                loss = loss + (means[i] - means[j]).pow(2).sum()
+                n_pairs += 1
+    if n_pairs == 0:
+        return sample_embeddings.sum() * 0.0
+    return (loss / float(n_pairs)).to(dtype=sample_embeddings.dtype)
+
+
 def within_study_phenotype_loss(
     sample_embedding: torch.Tensor,
     study_int_ids: torch.Tensor,
@@ -493,7 +523,7 @@ def sample_embedding_anticollapse_loss(
     else:
         unif_loss = h.sum() * 0.0
 
-    return mean_loss + 0.5 * unif_loss + 0.05 * cov_loss
+    return 2.0 * mean_loss + 0.5 * unif_loss + 0.05 * cov_loss
 
 
 class ChromaFMMultiTaskLoss(nn.Module):
@@ -565,8 +595,10 @@ class ChromaFMMultiTaskLoss(nn.Module):
             else out.study_logits.sum() * 0.0
         )
         l_adv = l_adv_study + 0.75 * l_adv_pol + 0.50 * l_adv_chrom
-        l_coral = method_coral_alignment_loss(out.sample_embedding, polarity_id) + 0.50 * method_coral_alignment_loss(
-            out.sample_embedding, chrom_id
+        l_coral = (
+            method_coral_alignment_loss(out.sample_embedding, polarity_id)
+            + 0.50 * method_coral_alignment_loss(out.sample_embedding, chrom_id)
+            + 1.00 * within_study_assay_coral_loss(out.sample_embedding, study_int_ids, assay_int_ids)
         )
         l_pheno = within_study_phenotype_loss(
             out.sample_embedding,
