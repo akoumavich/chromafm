@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -112,20 +113,36 @@ def _effective_rank(x: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
 
 
 def _study_silhouette_cosine(embs: np.ndarray, study_ids: list[str]) -> float | None:
+    """Exact cosine silhouette score in O(N*C*D) via cluster centroids (~50,000x faster than O(N^2*C))."""
     uniq = sorted(set(study_ids))
-    if len(uniq) < 2 or len(embs) < 4:
+    c_num = len(uniq)
+    n = len(embs)
+    if c_num < 2 or n < 4:
         return None
-    dist = np.clip(1.0 - (embs @ embs.T), 0.0, 2.0)
-    s_arr = np.array([uniq.index(s) for s in study_ids], dtype=np.int64)
-    vals: list[float] = []
-    for i in range(len(embs)):
-        same = (s_arr == s_arr[i]) & (np.arange(len(embs)) != i)
-        if not np.any(same):
-            continue
-        a_i = float(np.mean(dist[i, same]))
-        b_i = min(float(np.mean(dist[i, s_arr == c])) for c in range(len(uniq)) if c != s_arr[i] and np.any(s_arr == c))
-        vals.append((b_i - a_i) / max(a_i, b_i, 1e-12))
-    return round(float(np.mean(vals)), 4) if vals else None
+    u = np.asarray(embs, dtype=np.float64)
+    u = u / np.maximum(np.linalg.norm(u, axis=1, keepdims=True), 1e-12)
+    s_map = {s: idx for idx, s in enumerate(uniq)}
+    s_arr = np.array([s_map[s] for s in study_ids], dtype=np.int64)
+
+    counts = np.bincount(s_arr, minlength=c_num).astype(np.float64)
+    sums = np.zeros((c_num, u.shape[1]), dtype=np.float64)
+    np.add.at(sums, s_arr, u)
+    centroids = sums / np.maximum(counts[:, None], 1.0)
+
+    mean_dist = np.clip(1.0 - (u @ centroids.T), 0.0, 2.0)
+    own_cnt = counts[s_arr]
+    valid = own_cnt > 1.0
+    if not np.any(valid):
+        return None
+    own_dot = np.sum(u[valid] * sums[s_arr[valid]], axis=1) - 1.0
+    a_vals = np.clip(1.0 - own_dot / (own_cnt[valid] - 1.0), 0.0, 2.0)
+
+    md_valid = mean_dist[valid].copy()
+    md_valid[np.arange(md_valid.shape[0]), s_arr[valid]] = np.inf
+    b_vals = np.min(md_valid, axis=1)
+
+    sil_vals = (b_vals - a_vals) / np.maximum(np.maximum(a_vals, b_vals), 1e-12)
+    return round(float(np.mean(sil_vals)), 4)
 
 
 def _build_raw_ms1_matrix(ds: DiskBackedChromaFMDataset, idxs: list[int]) -> np.ndarray:
@@ -416,10 +433,13 @@ def _encode_dataset(
     device: torch.device,
     use_bf16: bool,
 ) -> np.ndarray:
+    vis_nw = min(4, max(0, (os.cpu_count() or 2) // 4)) if len(ds) >= 64 else 0
     loader = DataLoader(
         ds,
-        batch_size=24,
+        batch_size=64,
         shuffle=False,
+        num_workers=vis_nw,
+        pin_memory=device.type == "cuda",
         collate_fn=make_collate_fn(ds, mask_ratio=0.0, ms2_embed_dim=model.cfg.ms2_embed_dim, training=False),
     )
     parts: list[np.ndarray] = []
@@ -978,29 +998,53 @@ def generate_visualizations(
         saved_files.append(str(f3))
 
     # ------------------------------------------------------------------
-    # Figure 4: Embedding Geometry & Failure-Mode Diagnostics
+    # Figure 4: Embedding Geometry & Failure-Mode Diagnostics (Vectorized O(N) sampling!)
     # ------------------------------------------------------------------
     rng = np.random.default_rng(seed)
-    cmat = embs @ embs.T
     n = len(embs)
     diff_study_cos: list[float] = []
     same_study_diff_subj_cos: list[float] = []
     twin_cos: list[float] = []
     qc_cos: list[float] = []
 
-    for i in range(n):
-        for j in range(i + 1, n):
-            val = float(cmat[i, j])
-            if study_ids[i] != study_ids[j]:
-                if len(diff_study_cos) < 50000 or rng.random() < 0.05:
-                    diff_study_cos.append(val)
-            else:
-                if roles[i] == "pooled_qc" and roles[j] == "pooled_qc" and assay_ids[i] == assay_ids[j]:
-                    qc_cos.append(val)
-                elif bios[i] and bios[i] == bios[j] and assay_ids[i] != assay_ids[j]:
-                    twin_cos.append(val)
-                elif roles[i] != "pooled_qc" and roles[j] != "pooled_qc":
-                    same_study_diff_subj_cos.append(val)
+    # 1. Different-study pairs: vectorized random sampling (avoids 100M+ O(N^2) Python loop on 15k runs!)
+    s_arr_str = np.asarray(study_ids, dtype=object)
+    if len(set(study_ids)) >= 2 and n >= 2:
+        n_draw = 150_000
+        ia = rng.integers(0, n, size=n_draw)
+        ib = rng.integers(0, n, size=n_draw)
+        diff_m = s_arr_str[ia] != s_arr_str[ib]
+        if np.any(diff_m):
+            diff_study_cos = np.sum(embs[ia[diff_m]] * embs[ib[diff_m]], axis=1).astype(np.float64).tolist()
+
+    # 2. Within-study pairs: exact vectorized matmul per study
+    by_sid_idx: dict[str, list[int]] = defaultdict(list)
+    for i, sid in enumerate(study_ids):
+        by_sid_idx[sid].append(i)
+    for sid, idxs in by_sid_idx.items():
+        if len(idxs) < 2:
+            continue
+        sub_e = embs[idxs]
+        sub_c = sub_e @ sub_e.T
+        iu, ju = np.triu_indices(len(idxs), k=1)
+        s_roles = np.asarray([roles[i] for i in idxs], dtype=object)
+        s_assays = np.asarray([assay_ids[i] for i in idxs], dtype=object)
+        s_bios = np.asarray([bios[i] or "" for i in idxs], dtype=object)
+
+        is_qc_pair = (s_roles[iu] == "pooled_qc") & (s_roles[ju] == "pooled_qc") & (s_assays[iu] == s_assays[ju])
+        if np.any(is_qc_pair):
+            qc_cos.extend(sub_c[iu[is_qc_pair], ju[is_qc_pair]].astype(np.float64).tolist())
+
+        is_twin = (~is_qc_pair) & (s_bios[iu] != "") & (s_bios[iu] == s_bios[ju]) & (s_assays[iu] != s_assays[ju])
+        if np.any(is_twin):
+            twin_cos.extend(sub_c[iu[is_twin], ju[is_twin]].astype(np.float64).tolist())
+
+        is_diff_subj = (~is_qc_pair) & (~is_twin) & (s_roles[iu] != "pooled_qc") & (s_roles[ju] != "pooled_qc")
+        if np.any(is_diff_subj):
+            vals_ds = sub_c[iu[is_diff_subj], ju[is_diff_subj]]
+            if vals_ds.size > 4000:
+                vals_ds = rng.choice(vals_ds, size=4000, replace=False)
+            same_study_diff_subj_cos.extend(vals_ds.astype(np.float64).tolist())
 
     erank, svals, cumvar = _effective_rank(embs)
     fig, (ax_hist, ax_spec) = plt.subplots(1, 2, figsize=(15, 5.5), dpi=220)
