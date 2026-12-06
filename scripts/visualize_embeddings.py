@@ -1064,6 +1064,7 @@ def generate_visualizations(
     same_study_diff_subj_cos: list[float] = []
     twin_cos: list[float] = []
     qc_cos: list[float] = []
+    qc_assay_means: list[float] = []
 
     # 1. Different-study pairs: vectorized random sampling (avoids 100M+ O(N^2) Python loop on 15k runs!)
     s_arr_str = np.asarray(study_ids, dtype=object)
@@ -1091,7 +1092,18 @@ def generate_visualizations(
 
         is_qc_pair = (s_roles[iu] == "pooled_qc") & (s_roles[ju] == "pooled_qc") & (s_assays[iu] == s_assays[ju])
         if np.any(is_qc_pair):
-            qc_cos.extend(sub_c[iu[is_qc_pair], ju[is_qc_pair]].astype(np.float64).tolist())
+            # Exclude mislabeled all-QC / >45%-QC assays from Figure 4 QC replicate curve
+            for aid_u in sorted(set(s_assays.tolist())):
+                a_mask = s_assays == aid_u
+                n_a = int(np.sum(a_mask))
+                q_mask = a_mask & (s_roles == "pooled_qc")
+                n_q = int(np.sum(q_mask))
+                if n_q >= 2 and (n_a < 10 or n_q <= 0.45 * n_a):
+                    q_loc = np.flatnonzero(q_mask)
+                    qi_u, qj_u = np.triu_indices(len(q_loc), k=1)
+                    q_vals = sub_c[q_loc[qi_u], q_loc[qj_u]].astype(np.float64)
+                    qc_cos.extend(q_vals.tolist())
+                    qc_assay_means.append(float(np.mean(q_vals)))
 
         is_twin = (~is_qc_pair) & (s_bios[iu] != "") & (s_bios[iu] == s_bios[ju]) & (s_assays[iu] != s_assays[ju])
         if np.any(is_twin):
@@ -1116,7 +1128,15 @@ def generate_visualizations(
             "#1f77b4",
         ),
         (twin_cos, f"Multi-Method Twins (mean={np.mean(twin_cos):.2f}, n={len(twin_cos)})" if twin_cos else "", "#2ca02c"),
-        (qc_cos, f"Pooled-QC Replicates (mean={np.mean(qc_cos):.2f}, n={len(qc_cos)})" if qc_cos else "", "#d62728"),
+        (
+            qc_cos,
+            (
+                f"Pooled-QC Replicates (mean={np.mean(qc_cos):.2f}, macro={np.mean(qc_assay_means):.2f}, n={len(qc_cos)})"
+                if qc_cos and qc_assay_means
+                else (f"Pooled-QC Replicates (mean={np.mean(qc_cos):.2f}, n={len(qc_cos)})" if qc_cos else "")
+            ),
+            "#d62728",
+        ),
     ):
         if vals and lbl:
             ax_hist.hist(vals, bins=bins, density=True, histtype="stepfilled", alpha=0.28, color=col, label=lbl)
@@ -1162,6 +1182,8 @@ def generate_visualizations(
         "mean_cos_same_study": round(float(np.mean(same_study_diff_subj_cos)), 4) if same_study_diff_subj_cos else None,
         "mean_cos_twins": round(float(np.mean(twin_cos)), 4) if twin_cos else None,
         "mean_cos_qc": round(float(np.mean(qc_cos)), 4) if qc_cos else None,
+        "macro_cos_qc": round(float(np.mean(qc_assay_means)), 4) if qc_assay_means else None,
+        "n_clean_qc_assays": len(qc_assay_means),
         "showcase_studies": showcase,
         "twin_studies": twin_show,
         "saved_figures": saved_files,

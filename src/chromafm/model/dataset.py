@@ -26,7 +26,9 @@ import pandas as pd
 import torch
 from torch.utils.data import Dataset, Sampler
 
+from chromafm.corpus.schema import InjectionRole
 from chromafm.corpus.worker import _parse_s3_uri, s3_download_file, s3_object_exists
+from chromafm.extractor.io import infer_injection_role
 from chromafm.model.tokenizer import SampleFeatureTokens, tokenize_extracted_assay
 
 _TRAIN_ARTIFACTS = ("features.parquet", "eic_patches.npz", "runs_metadata.parquet", "ms2_embeddings.parquet")
@@ -819,14 +821,26 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
                 iso_d = int(mrec.get("iso_dim", 0) or 0)
                 if iso_d > 0:
                     detected_iso_dim = iso_d
+                raw_role = str(mrec.get("role") or "biological")
+                run_id_str = str(mrec["run_id"])
+                if raw_role == "pooled_qc":
+                    # Re-check legacy cached shards so synthetic standard cocktails (e.g. QC_6mix)
+                    # or dilution/blank runs never poison L5a pooled-QC invariance or evaluation.
+                    inferred_role, _ = infer_injection_role(run_id_str)
+                    if inferred_role in (
+                        InjectionRole.REFERENCE_STANDARD,
+                        InjectionRole.DILUTION_QC,
+                        InjectionRole.BLANK,
+                    ):
+                        raw_role = inferred_role.value
                 entries.append(
                     RunIndexEntry(
-                        run_id=str(mrec["run_id"]),
+                        run_id=run_id_str,
                         study_id=sid,
                         assay_id=str(mrec["assay_id"]),
                         unit_id=str(mrec["unit_id"]),
                         biospecimen_id=mrec.get("biospecimen_id"),  # type: ignore[arg-type]
-                        role=str(mrec.get("role") or "biological"),
+                        role=raw_role,
                         phenotype_label=mrec.get("phenotype_label"),  # type: ignore[arg-type]
                         cache_path=shard_p,
                         local_idx=int(mrec["loc_i"]),
@@ -861,7 +875,9 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
                 self._lru.popitem(last=False)
         else:
             self._lru.move_to_end(entry.cache_path)
-        return _unpack_shard_item(shard_obj, entry.local_idx)
+        tok = _unpack_shard_item(shard_obj, entry.local_idx)
+        tok.role = entry.role
+        return tok
 
     @property
     def ms2_embed_dim(self) -> int:

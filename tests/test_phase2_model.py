@@ -909,6 +909,81 @@ def test_v27_twin_packing_qc_filter_and_within_study_coral() -> None:
     assert float(within_study_assay_coral_loss(h_off, sids, aids).item()) > 1.0
 
 
+def test_qc_standard_mix_sanitization_and_l3_backward(tmp_path: Path) -> None:
+    """Verify QC_6mix/SST standard cocktails are reclassified out of pooled_qc and L3 backward is clean."""
+    torch = pytest.importorskip("torch")
+
+    from chromafm.corpus.schema import InjectionRole
+    from chromafm.extractor.io import infer_injection_role
+    from chromafm.model.dataset import DiskBackedChromaFMDataset, _pack_assay_shard_v4
+    from chromafm.model.losses import cross_study_feature_contrastive_loss
+    from chromafm.model.tokenizer import SampleFeatureTokens
+
+    for name in ("QC_6mix_1", "QC_6mix_P3_P4_end", "QC_SST_01", "QC_NIST_1950", "QC_Calibrant_2"):
+        role, _ = infer_injection_role(name)
+        assert role == InjectionRole.REFERENCE_STANDARD, f"{name} misclassified as {role}"
+    for name in ("QC_Pool_P1_1", "QC_Pool_P3_end", "Pooled_QC_04", "QC_001"):
+        role, _ = infer_injection_role(name)
+        assert role == InjectionRole.POOLED_QC, f"{name} misclassified as {role}"
+
+    # Verify legacy cached v4 shard with mislabeled `QC_6mix_1` as `pooled_qc` is sanitized on load!
+    adir = tmp_path / "MSV000102336__hilic_pos"
+    adir.mkdir()
+    (adir / "features.parquet").write_bytes(b"stub")
+    shards = tmp_path / "_token_shards"
+    shards.mkdir()
+    stem = "MSV000102336__hilic_pos_m16_d35_cmpdv2_v4"
+    toks = [
+        SampleFeatureTokens(
+            run_id=rid,
+            study_id="MSV000102336",
+            assay_id="hilic_pos",
+            unit_id="MSV000102336__hilic_pos",
+            feature_ids=["F1", "F2"],
+            mz=np.array([200.1, 350.2], dtype=np.float32),
+            relative_rt=np.array([0.2, 0.7], dtype=np.float32),
+            normalized_abundance=np.array([0.1, -0.2], dtype=np.float32),
+            dqs_score=np.array([0.9, 0.9], dtype=np.float32),
+            eic_patches=np.ones((2, 32), dtype=np.float32) * 0.5,
+            isotope_features=np.zeros((2, 12), dtype=np.float32),
+            role="pooled_qc",
+        )
+        for rid in ("QC_Pool_P1_1", "QC_6mix_1")
+    ]
+    torch.save(_pack_assay_shard_v4(toks), shards / f"{stem}.pt")
+    ds = DiskBackedChromaFMDataset.from_assay_dirs(
+        [adir], max_tokens=16, min_dqs=0.35, deduplicate_compounds=True, token_cache_dir=shards
+    )
+    roles_idx = {e.run_id: e.role for e in ds.index_entries}
+    assert roles_idx["QC_Pool_P1_1"] == "pooled_qc"
+    assert roles_idx["QC_6mix_1"] == "reference_standard"
+    roles_item = {ds[i].run_id: ds[i].role for i in range(len(ds))}
+    assert roles_item["QC_6mix_1"] == "reference_standard"
+
+    # Verify L3 forward + backward with hard-negative mass windowing (zero in-place autograd issues)
+    torch.manual_seed(7)
+    feat = torch.randn(4, 8, 16, requires_grad=True)
+    mz = torch.tensor(
+        [
+            [200.100, 200.101, 300.2, 400.3, 500.4, 600.5, 700.6, 800.7],
+            [200.102, 250.100, 300.2, 400.3, 500.4, 600.5, 700.6, 800.7],
+            [200.100, 200.103, 300.2, 400.3, 500.4, 600.5, 700.6, 800.7],
+            [200.104, 250.100, 300.2, 400.3, 500.4, 600.5, 700.6, 800.7],
+        ],
+        dtype=torch.float32,
+    )
+    cids = torch.full((4, 8), -1, dtype=torch.long)
+    cids[0, 0] = 1
+    cids[2, 0] = 1
+    sids = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+    tmask = torch.ones((4, 8), dtype=torch.bool)
+    loss = cross_study_feature_contrastive_loss(feat, cids, sids, tmask, mz=mz)
+    assert torch.isfinite(loss) and float(loss.item()) > 0.0
+    loss.backward()
+    assert feat.grad is not None and torch.isfinite(feat.grad).all() and float(feat.grad.abs().sum().item()) > 0.0
+
+
+
 
 
 

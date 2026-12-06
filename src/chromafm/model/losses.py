@@ -14,6 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -129,7 +130,8 @@ def cross_study_feature_contrastive_loss(
     """L3: Cross-study MS1 feature InfoNCE + mass-windowed hard-negative isomer discrimination.
 
     Combines:
-      1. Global cross-study InfoNCE over MS2-verified chemical clusters.
+      1. Global cross-study InfoNCE over MS2-verified chemical clusters (automatically gathered
+         across all DDP GPUs so 4x DDP contrasts across 8 studies per step instead of 2).
       2. Hard mass-gated isomer InfoNCE restricting negatives to tokens within `±25 ppm`
          (or `±0.02 Da`) of the anchor's exact m/z — forcing the transformer to rely on
          RT order, EIC shape, isotopes/adducts, and pathway context rather than m/z alone.
@@ -137,30 +139,120 @@ def cross_study_feature_contrastive_loss(
     if align_cluster_ids is None:
         return feature_embeddings.sum() * 0.0
 
+    dev = feature_embeddings.device
+    d_emb = int(feature_embeddings.shape[-1])
     active = token_mask & (align_cluster_ids >= 0)
-    idx = torch.nonzero(active, as_tuple=False)  # (K, 2) -> (batch_i, tok_j)
-    if idx.shape[0] < 2:
-        return feature_embeddings.sum() * 0.0
+    idx = torch.nonzero(active, as_tuple=False)  # (K_loc, 2) -> (batch_i, tok_j)
     if idx.shape[0] > max_anchors:
-        perm = torch.randperm(idx.shape[0], device=idx.device)[:max_anchors]
+        perm = torch.randperm(idx.shape[0], device=dev)[:max_anchors]
         idx = idx[perm]
+    k_loc = int(idx.shape[0])
 
-    z = F.normalize(feature_embeddings[idx[:, 0], idx[:, 1]], p=2, dim=-1)  # (K, D)
-    cids = align_cluster_ids[idx[:, 0], idx[:, 1]]
-    sids = study_int_ids[idx[:, 0]]
+    if k_loc > 0:
+        z_loc = F.normalize(feature_embeddings[idx[:, 0], idx[:, 1]], p=2, dim=-1)
+        cids_loc = align_cluster_ids[idx[:, 0], idx[:, 1]]
+        sids_loc = study_int_ids[idx[:, 0]]
+        mz_loc = mz[idx[:, 0], idx[:, 1]].float() if mz is not None else torch.full((k_loc,), -1.0, device=dev)
+    else:
+        z_loc = feature_embeddings.new_zeros((0, d_emb))
+        cids_loc = torch.empty((0,), dtype=torch.long, device=dev)
+        sids_loc = torch.empty((0,), dtype=torch.long, device=dev)
+        mz_loc = torch.empty((0,), dtype=torch.float32, device=dev)
 
-    same_chem = cids[:, None] == cids[None, :]
-    diff_study = sids[:, None] != sids[None, :]
+    use_ddp = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+    if use_ddp:
+        # Deadlock-free symmetric collective across ALL ranks (even if a rank has k_loc == 0).
+        world_size = dist.get_world_size()
+        rank = dist.get_rank()
+        k_t = torch.tensor([k_loc], dtype=torch.long, device=dev)
+        k_all = [torch.zeros_like(k_t) for _ in range(world_size)]
+        dist.all_gather(k_all, k_t)
+        ks = [int(x.item()) for x in k_all]
+        max_k = max(ks)
+        if sum(ks) < 2 or max_k == 0:
+            return feature_embeddings.sum() * 0.0
+
+        z_pad = (
+            torch.cat([z_loc, feature_embeddings.new_zeros((max_k - k_loc, d_emb))], dim=0)
+            if k_loc < max_k
+            else z_loc
+        )
+        cid_pad = torch.full((max_k,), -1, dtype=torch.long, device=dev)
+        sid_pad = torch.full((max_k,), -1, dtype=torch.long, device=dev)
+        mz_pad = torch.full((max_k,), -1.0, dtype=torch.float32, device=dev)
+        if k_loc > 0:
+            cid_pad[:k_loc] = cids_loc
+            sid_pad[:k_loc] = sids_loc
+            mz_pad[:k_loc] = mz_loc
+
+        z_g = [torch.empty_like(z_pad) for _ in range(world_size)]
+        cid_g = [torch.empty_like(cid_pad) for _ in range(world_size)]
+        sid_g = [torch.empty_like(sid_pad) for _ in range(world_size)]
+        mz_g = [torch.empty_like(mz_pad) for _ in range(world_size)]
+        with torch.no_grad():
+            dist.all_gather(z_g, z_pad.detach())
+            dist.all_gather(cid_g, cid_pad)
+            dist.all_gather(sid_g, sid_pad)
+            dist.all_gather(mz_g, mz_pad)
+        # Preserve autograd gradients on local rank's slice (standard OpenCLIP/DDP InfoNCE pattern).
+        z_g[rank] = z_pad
+
+        z_parts, cid_parts, sid_parts, mz_parts = [], [], [], []
+        rem_z_parts, rem_cid_parts, rem_sid_parts, rem_mz_parts = [], [], [], []
+        loc_offset = 0
+        for r_i, kr in enumerate(ks):
+            if r_i == rank:
+                loc_offset = sum(ks[:r_i])
+            if kr > 0:
+                z_parts.append(z_g[r_i][:kr])
+                cid_parts.append(cid_g[r_i][:kr])
+                sid_parts.append(sid_g[r_i][:kr])
+                mz_parts.append(mz_g[r_i][:kr])
+                if r_i != rank:
+                    rem_z_parts.append(z_g[r_i][:kr])
+                    rem_cid_parts.append(cid_g[r_i][:kr])
+                    rem_sid_parts.append(sid_g[r_i][:kr])
+                    rem_mz_parts.append(mz_g[r_i][:kr])
+        z_pool = torch.cat(z_parts, dim=0)
+        cids_pool = torch.cat(cid_parts, dim=0)
+        sids_pool = torch.cat(sid_parts, dim=0)
+        if rem_z_parts:
+            z_rem = torch.cat(rem_z_parts, dim=0)
+            cid_rem = torch.cat(rem_cid_parts, dim=0)
+            sid_rem = torch.cat(rem_sid_parts, dim=0)
+            mz_rem = torch.cat(rem_mz_parts, dim=0)
+        else:
+            z_rem = feature_embeddings.new_zeros((0, d_emb))
+            cid_rem = torch.empty((0,), dtype=torch.long, device=dev)
+            sid_rem = torch.empty((0,), dtype=torch.long, device=dev)
+            mz_rem = torch.empty((0,), dtype=torch.float32, device=dev)
+    else:
+        if k_loc < 2:
+            return feature_embeddings.sum() * 0.0
+        loc_offset = 0
+        z_pool, cids_pool, sids_pool = z_loc, cids_loc, sids_loc
+        z_rem = feature_embeddings.new_zeros((0, d_emb))
+        cid_rem = torch.empty((0,), dtype=torch.long, device=dev)
+        sid_rem = torch.empty((0,), dtype=torch.long, device=dev)
+        mz_rem = torch.empty((0,), dtype=torch.float32, device=dev)
+
+    if k_loc == 0:
+        return feature_embeddings.sum() * 0.0
+
+    same_chem = cids_loc[:, None] == cids_pool[None, :]
+    diff_study = sids_loc[:, None] != sids_pool[None, :]
     pos_mask = same_chem & diff_study
     has_pos = pos_mask.any(dim=1)
     if not bool(has_pos.any()):
         return feature_embeddings.sum() * 0.0
 
     inv_temp = 1.0 / max(temperature, 1e-3)
-    sim = (z @ z.T) * inv_temp
-    eye = torch.eye(z.shape[0], dtype=torch.bool, device=z.device)
+    sim = (z_loc @ z_pool.T) * inv_temp
+    loc_rows = torch.arange(k_loc, device=dev) + loc_offset
+    col_idx = torch.arange(z_pool.shape[0], device=dev)
+    is_self = loc_rows[:, None] == col_idx[None, :]
     # Exclude self and same-study copies of the same feature from the denominator
-    denom_exclude = eye | (same_chem & (~diff_study))
+    denom_exclude = is_self | (same_chem & (~diff_study))
     sim = sim.masked_fill(denom_exclude, -1e4)
     log_prob = F.log_softmax(sim, dim=-1)
     pos_counts = pos_mask.float().sum(dim=-1).clamp(min=1.0)
@@ -170,24 +262,31 @@ def cross_study_feature_contrastive_loss(
     if mz is None:
         return l_global
 
-    # Mass-gated hard-negative isomer InfoNCE against ALL valid tokens in the batch
+    # Mass-gated hard-negative isomer InfoNCE against ALL local valid tokens + cross-GPU gathered anchors
     valid_idx = torch.nonzero(token_mask, as_tuple=False)
-    if valid_idx.shape[0] < 4:
+    n_loc_valid = int(valid_idx.shape[0])
+    if n_loc_valid + int(z_rem.shape[0]) < 4:
         return l_global
 
-    a_idx = idx[has_pos]
-    z_a = z[has_pos]
-    mz_a = mz[a_idx[:, 0], a_idx[:, 1]].float()
-    cid_a = cids[has_pos]
-    sid_a = sids[has_pos]
+    z_a = z_loc[has_pos]
+    mz_a = mz_loc[has_pos]
+    cid_a = cids_loc[has_pos]
+    sid_a = sids_loc[has_pos]
 
-    mz_all = mz[valid_idx[:, 0], valid_idx[:, 1]].float()
-    cid_all = align_cluster_ids[valid_idx[:, 0], valid_idx[:, 1]]
-    sid_all = study_int_ids[valid_idx[:, 0]]
+    mz_loc_all = mz[valid_idx[:, 0], valid_idx[:, 1]].float()
+    cid_loc_all = align_cluster_ids[valid_idx[:, 0], valid_idx[:, 1]]
+    sid_loc_all = study_int_ids[valid_idx[:, 0]]
+
+    if int(z_rem.shape[0]) > 0:
+        mz_all = torch.cat([mz_loc_all, mz_rem], dim=0)
+        cid_all = torch.cat([cid_loc_all, cid_rem], dim=0)
+        sid_all = torch.cat([sid_loc_all, sid_rem], dim=0)
+    else:
+        mz_all, cid_all, sid_all = mz_loc_all, cid_loc_all, sid_loc_all
 
     pos_all = (cid_a[:, None] == cid_all[None, :]) & (sid_a[:, None] != sid_all[None, :])
     tol_a = torch.clamp(mz_a * (hard_neg_ppm * 1e-6), min=hard_neg_min_da)
-    near_mass = torch.abs(mz_a[:, None] - mz_all[None, :]) <= tol_a[:, None]
+    near_mass = (mz_all[None, :] > 0.0) & (torch.abs(mz_a[:, None] - mz_all[None, :]) <= tol_a[:, None])
     # Hard negatives: any mass-nearby ion that is NOT the same chemical cluster (includes unaligned cid == -1 isomers!)
     hard_neg = near_mass & (cid_a[:, None] != cid_all[None, :])
     has_both = pos_all.any(dim=1) & hard_neg.any(dim=1)
@@ -199,8 +298,17 @@ def cross_study_feature_contrastive_loss(
     hn_h = hard_neg[has_both]
     denom_h = p_h | hn_h
     active_cols = denom_h.any(dim=0)
-    active_valid = valid_idx[active_cols]
-    z_cand = F.normalize(feature_embeddings[active_valid[:, 0], active_valid[:, 1]], p=2, dim=-1)
+    # active_pos is strictly increasing, so all local (< n_loc_valid) indices precede remote indices -> zero in-place ops!
+    active_pos = torch.nonzero(active_cols, as_tuple=False).squeeze(-1)
+    loc_sel = active_pos < n_loc_valid
+    rem_sel = ~loc_sel
+    cand_parts: list[torch.Tensor] = []
+    if bool(loc_sel.any()):
+        loc_v = valid_idx[active_pos[loc_sel]]
+        cand_parts.append(F.normalize(feature_embeddings[loc_v[:, 0], loc_v[:, 1]], p=2, dim=-1))
+    if bool(rem_sel.any()):
+        cand_parts.append(z_rem[active_pos[rem_sel] - n_loc_valid])
+    z_cand = torch.cat(cand_parts, dim=0)
     p_h = p_h[:, active_cols]
     denom_h = denom_h[:, active_cols]
 

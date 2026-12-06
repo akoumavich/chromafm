@@ -34,7 +34,8 @@ _DILUTION_PCT_RE = re.compile(
     re.IGNORECASE,
 )
 _REF_STD_RE = re.compile(
-    r"(?:^|[_\-\s.])(?:srm[_\-\s]?1950|nist[_\-\s]?1950|nist|std|standard|calmix|mix[_\-]?\d*)(?:$|[_\-\s.])",
+    r"(?:^|[_\-\s.])(?:srm[_\-\s]?1950|nist[_\-\s]?1950|nist|std[_\-]?\d*|standard|istd|calmix|calibrant|sst|tune"
+    r"|(?:\d+[_\-]?)?mix[_\-]?\d*|(?:std|ref|check)[_\-]?mix\d*)(?:$|[_\-\s.])",
     re.IGNORECASE,
 )
 _BLANK_RE = re.compile(
