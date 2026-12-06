@@ -671,3 +671,69 @@ def test_study_aware_batch_sampler_pairs_same_assay_pooled_qcs() -> None:
         assert n_qcs >= 2
 
 
+def test_v4_assay_bank_shard_roundtrip_and_compression(tmp_path: Path) -> None:
+    """Verify v4 deduplicated assay-bank shards match tokens accurately and compress MS2 assays >=5x vs v3."""
+    torch = pytest.importorskip("torch")
+    import pandas as pd
+
+    from chromafm.model.dataset import DiskBackedChromaFMDataset, _pack_token_compact
+    from chromafm.model.tokenizer import tokenize_extracted_assay
+
+    adir = tmp_path / "ST_V4__rp_pos"
+    adir.mkdir()
+    n_runs, n_feats, ms2_dim = 30, 80, 512
+    rng = np.random.default_rng(77)
+
+    rows: dict[str, object] = {
+        "feature_id": [f"F{i:03d}" for i in range(n_feats)],
+        "mz": np.linspace(120.0, 850.0, n_feats).astype(np.float32),
+        "rt_sec": np.linspace(20.0, 500.0, n_feats).astype(np.float32),
+        "dqs": np.full(n_feats, 0.9, dtype=np.float32),
+        "group_id": [f"G{i:03d}" for i in range(n_feats)],
+        "adduct": ["[M+H]+"] * n_feats,
+    }
+    for j in range(n_runs):
+        rows[f"datafile:R{j:02d}:area"] = rng.uniform(1e3, 1e5, size=n_feats).astype(np.float32)
+    pd.DataFrame(rows).to_parquet(adir / "features.parquet", index=False)
+
+    # 60 features with 512-d DreaMS MS2 embeddings (shared across all 30 runs)
+    ms2_rows = [
+        {"feature_id": f"F{i:03d}", "embedding": rng.standard_normal(ms2_dim).astype(np.float32).tolist()}
+        for i in range(60)
+    ]
+    pd.DataFrame(ms2_rows).to_parquet(adir / "ms2_embeddings.parquet", index=False)
+    eic = rng.uniform(0.0, 1000.0, size=(n_feats, n_runs, 32)).astype(np.float32)
+    np.savez(adir / "eic_patches.npz", eic_patches=eic)
+
+    # Compare v3 per-run size vs v4 deduplicated assay-bank size
+    toks = tokenize_extracted_assay(adir, max_tokens=80, min_dqs=0.35)
+    v3_path = tmp_path / "legacy_v3.pt"
+    torch.save([_pack_token_compact(t) for t in toks], v3_path)
+
+    cache_dir = tmp_path / "shards"
+    ds = DiskBackedChromaFMDataset.from_assay_dirs([adir], max_tokens=80, min_dqs=0.35, token_cache_dir=cache_dir)
+    assert len(ds) == n_runs
+    assert ds.ms2_embed_dim == ms2_dim
+    assert ds.iso_feature_dim == 12
+
+    v4_files = list(cache_dir.glob("*_v4.pt"))
+    assert len(v4_files) == 1
+    assert v4_files[0].stat().st_size * 5 < v3_path.stat().st_size
+
+    # Round-trip accuracy check on run 0 and run 15
+    for r_i in (0, 15):
+        ref = toks[r_i]
+        got = ds[r_i]
+        assert got.run_id == ref.run_id
+        assert got.feature_ids == ref.feature_ids
+        assert np.allclose(got.mz, ref.mz, atol=1e-5)
+        assert np.allclose(got.normalized_abundance, ref.normalized_abundance, atol=1e-2)
+        assert got.eic_patches is not None and ref.eic_patches is not None
+        assert np.allclose(got.eic_patches, ref.eic_patches, atol=0.01)
+        assert got.ms2_sparse_idx is not None and got.ms2_sparse_vals is not None
+        assert got.ms2_sparse_idx.shape[0] == 60
+        assert ref.paired_ms2_embeddings is not None
+        assert np.allclose(got.ms2_sparse_vals.astype(np.float32), ref.paired_ms2_embeddings[got.ms2_sparse_idx], atol=1e-2)
+
+
+

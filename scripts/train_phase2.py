@@ -340,7 +340,11 @@ def main() -> None:
     except (AttributeError, ValueError, OSError):
         pass
     per_rank_ram = total_ram_gb / float(max(1, world_size))
-    max_cached = 180 if per_rank_ram >= 64.0 else max(24, int(100 // max(1, nw)))
+    # v4 assay-bank shards average ~4-8 MB each (~10x smaller than v3), so 150-300 shards/worker uses <2 GB RAM!
+    if per_rank_ram >= 32.0:
+        max_cached = max(120, min(400, int(640 // max(1, nw))))
+    else:
+        max_cached = max(48, int(200 // max(1, nw)))
 
     if is_main:
         eff_bs = args.studies_per_batch * args.samples_per_study * world_size * grad_accum

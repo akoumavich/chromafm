@@ -211,6 +211,208 @@ class RunIndexEntry:
     local_idx: int = 0
 
 
+def _pack_assay_shard_v4(toks: list[SampleFeatureTokens]) -> dict[str, object]:
+    """Pack an entire assay's runs into a deduplicated v4 shard (~10x smaller than per-run storage).
+
+    Deduplicates assay-level feature metadata (`feature_ids`, `mz`, `kmd`, `dqs_score`, `isotope_features`)
+    and 1024-d `DreaMS` MS2 embeddings into a single shared assay bank, while quantizing normalized
+    [0, 1] EIC patches to uint8 (2x smaller than float16, <0.2% error).
+    """
+    if not toks:
+        return {"format": "chromafm_shard_v4", "ms2_dim": 0, "iso_dim": 0, "runs": []}
+
+    fid_to_idx: dict[str, int] = {}
+    bank_fids: list[str] = []
+    bank_mz: list[float] = []
+    bank_kmd: list[float] = []
+    bank_dqs: list[float] = []
+    bank_iso: list[np.ndarray] = []
+    ms2_vecs: list[np.ndarray] = []
+    feat_to_ms2_list: list[int] = []
+    ms2_dim = 0
+    iso_dim = 0
+
+    for tok in toks:
+        if tok.isotope_features is not None and tok.isotope_features.ndim == 2:
+            iso_dim = int(tok.isotope_features.shape[1])
+            break
+    for tok in toks:
+        if tok.paired_ms2_embeddings is not None and tok.paired_ms2_embeddings.ndim == 2:
+            ms2_dim = int(tok.paired_ms2_embeddings.shape[1])
+            break
+
+    runs_out: list[dict[str, object]] = []
+    for tok in toks:
+        m = int(tok.mz.shape[0])
+        fids = tok.feature_ids if tok.feature_ids is not None else [f"F{j}" for j in range(m)]
+        feat_idx = np.empty(m, dtype=np.int32)
+        for j in range(m):
+            fid = str(fids[j])
+            b_idx = fid_to_idx.get(fid)
+            if b_idx is None:
+                b_idx = len(bank_fids)
+                fid_to_idx[fid] = b_idx
+                bank_fids.append(fid)
+                bank_mz.append(float(tok.mz[j]))
+                bank_kmd.append(float(tok.kmd[j]) if tok.kmd is not None else 0.0)
+                bank_dqs.append(float(tok.dqs_score[j]))
+                if iso_dim > 0:
+                    if tok.isotope_features is not None:
+                        bank_iso.append(tok.isotope_features[j].astype(np.float16, copy=False))
+                    else:
+                        bank_iso.append(np.zeros(iso_dim, dtype=np.float16))
+                ms2_row = -1
+                if (
+                    ms2_dim > 0
+                    and tok.paired_ms2_embeddings is not None
+                    and tok.paired_ms2_mask is not None
+                    and bool(tok.paired_ms2_mask[j])
+                ):
+                    ms2_row = len(ms2_vecs)
+                    ms2_vecs.append(tok.paired_ms2_embeddings[j].astype(np.float16, copy=False))
+                feat_to_ms2_list.append(ms2_row)
+            feat_idx[j] = b_idx
+
+        eic_u8: np.ndarray | None = None
+        if tok.eic_patches is not None:
+            eic_u8 = np.rint(np.clip(tok.eic_patches, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+        runs_out.append(
+            {
+                "run_id": tok.run_id,
+                "study_id": tok.study_id,
+                "assay_id": tok.assay_id,
+                "unit_id": tok.unit_id,
+                "feat_idx": feat_idx,
+                "relative_rt": tok.relative_rt.astype(np.float16),
+                "normalized_abundance": tok.normalized_abundance.astype(np.float16),
+                "eic_patches_u8": eic_u8,
+                "modality_ids": tok.modality_ids,
+                "biospecimen_id": tok.biospecimen_id,
+                "role": tok.role,
+                "phenotype_label": tok.phenotype_label,
+            }
+        )
+
+    ms2_bank = np.stack(ms2_vecs, axis=0).astype(np.float16) if ms2_vecs else None
+    iso_bank = np.stack(bank_iso, axis=0).astype(np.float16) if bank_iso else None
+    return {
+        "format": "chromafm_shard_v4",
+        "ms2_dim": ms2_dim,
+        "iso_dim": iso_dim,
+        "feature_ids": bank_fids,
+        "mz": np.asarray(bank_mz, dtype=np.float32),
+        "kmd": np.asarray(bank_kmd, dtype=np.float16),
+        "dqs_score": np.asarray(bank_dqs, dtype=np.float16),
+        "isotope_features": iso_bank,
+        "ms2_bank": ms2_bank,
+        "feat_to_ms2": np.asarray(feat_to_ms2_list, dtype=np.int32),
+        "runs": runs_out,
+    }
+
+
+def _unpack_shard_item(shard_obj: object, local_idx: int) -> SampleFeatureTokens:
+    """Unpack one run from either a v4 deduplicated assay-bank shard or a legacy v3 list shard."""
+    if isinstance(shard_obj, list):
+        return _unpack_token_compact(shard_obj[local_idx])
+
+    assert isinstance(shard_obj, dict)
+    rec = shard_obj["runs"][local_idx]  # type: ignore[index]
+    fidx = np.asarray(rec["feat_idx"], dtype=np.int32)
+    bank_fids: list[str] = shard_obj["feature_ids"]  # type: ignore[assignment]
+    sel_fids = [bank_fids[int(i)] for i in fidx.tolist()]
+
+    mz = np.asarray(shard_obj["mz"], dtype=np.float32)[fidx]
+    kmd = np.asarray(shard_obj["kmd"], dtype=np.float32)[fidx]
+    dqs = np.asarray(shard_obj["dqs_score"], dtype=np.float32)[fidx]
+    iso_bank = shard_obj.get("isotope_features")
+    iso = np.asarray(iso_bank[fidx], dtype=np.float32) if iso_bank is not None else None
+
+    eic_u8 = rec.get("eic_patches_u8")
+    eic = (np.asarray(eic_u8, dtype=np.float32) / 255.0) if eic_u8 is not None else None
+
+    ms2_idx: np.ndarray | None = None
+    ms2_vals: np.ndarray | None = None
+    ms2_bank = shard_obj.get("ms2_bank")
+    if ms2_bank is not None:
+        feat_to_ms2 = np.asarray(shard_obj["feat_to_ms2"], dtype=np.int32)
+        rows = feat_to_ms2[fidx]
+        nz = np.flatnonzero(rows >= 0)
+        if nz.size > 0:
+            ms2_idx = nz.astype(np.int32)
+            ms2_vals = np.asarray(ms2_bank[rows[nz]], dtype=np.float16)
+
+    return SampleFeatureTokens(
+        run_id=str(rec["run_id"]),
+        study_id=str(rec["study_id"]),
+        assay_id=str(rec["assay_id"]),
+        unit_id=str(rec["unit_id"]),
+        feature_ids=sel_fids,
+        mz=mz,
+        kmd=kmd,
+        relative_rt=np.asarray(rec["relative_rt"], dtype=np.float32),
+        normalized_abundance=np.asarray(rec["normalized_abundance"], dtype=np.float32),
+        dqs_score=dqs,
+        eic_patches=eic,
+        isotope_features=iso,
+        paired_ms2_embeddings=None,
+        paired_ms2_mask=None,
+        ms2_sparse_idx=ms2_idx,
+        ms2_sparse_vals=ms2_vals,
+        modality_ids=rec.get("modality_ids"),  # type: ignore[arg-type]
+        biospecimen_id=rec.get("biospecimen_id"),  # type: ignore[arg-type]
+        role=str(rec.get("role") or "biological"),
+        phenotype_label=rec.get("phenotype_label"),  # type: ignore[arg-type]
+    )
+
+
+def _extract_meta_records_from_shard(shard_obj: object) -> list[dict[str, object]]:
+    """Build lightweight `.meta.json` index rows from either a v4 or legacy v3 shard."""
+    meta_records: list[dict[str, object]] = []
+    if isinstance(shard_obj, dict) and shard_obj.get("format") == "chromafm_shard_v4":
+        ms2_d = int(shard_obj.get("ms2_dim", 0) or 0)
+        iso_d = int(shard_obj.get("iso_dim", 0) or 0)
+        for loc_i, rec in enumerate(shard_obj.get("runs", [])):  # type: ignore[arg-type]
+            meta_records.append(
+                {
+                    "loc_i": loc_i,
+                    "run_id": str(rec["run_id"]),
+                    "study_id": str(rec["study_id"]),
+                    "assay_id": str(rec["assay_id"]),
+                    "unit_id": str(rec["unit_id"]),
+                    "biospecimen_id": rec.get("biospecimen_id"),
+                    "role": str(rec.get("role") or "biological"),
+                    "phenotype_label": rec.get("phenotype_label"),
+                    "ms2_dim": ms2_d,
+                    "iso_dim": iso_d,
+                }
+            )
+        return meta_records
+
+    for loc_i, rec in enumerate(shard_obj):  # type: ignore[arg-type]
+        iso_arr = rec.get("isotope_features")
+        iso_d = (
+            int(iso_arr.shape[1])
+            if (iso_arr is not None and hasattr(iso_arr, "shape") and len(iso_arr.shape) == 2)
+            else 0
+        )
+        meta_records.append(
+            {
+                "loc_i": loc_i,
+                "run_id": str(rec["run_id"]),
+                "study_id": str(rec["study_id"]),
+                "assay_id": str(rec["assay_id"]),
+                "unit_id": str(rec["unit_id"]),
+                "biospecimen_id": rec.get("biospecimen_id"),
+                "role": str(rec.get("role") or "biological"),
+                "phenotype_label": rec.get("phenotype_label"),
+                "ms2_dim": int(rec.get("ms2_dim", 0) or 0),
+                "iso_dim": iso_d,
+            }
+        )
+    return meta_records
+
+
 def _pack_token_compact(tok: SampleFeatureTokens) -> dict[str, object]:
     """Pack SampleFeatureTokens into a compact float16 + sparse-MS2 dict (~200 KB/run)."""
     ms2_idx: np.ndarray | None = None
@@ -411,30 +613,15 @@ def _build_token_shard_worker(
             min_dqs=min_dqs,
             deduplicate_compounds=deduplicate_compounds,
         )
-        packed = [_pack_token_compact(t) for t in toks]
-        torch.save(packed, shard_p)
-        meta_records = []
-        for loc_i, rec in enumerate(packed):
-            iso_arr = rec.get("isotope_features")
-            iso_d = (
-                int(iso_arr.shape[1])
-                if (iso_arr is not None and hasattr(iso_arr, "shape") and len(iso_arr.shape) == 2)
-                else 0
-            )
-            meta_records.append(
-                {
-                    "loc_i": loc_i,
-                    "run_id": str(rec["run_id"]),
-                    "study_id": str(rec["study_id"]),
-                    "assay_id": str(rec["assay_id"]),
-                    "unit_id": str(rec["unit_id"]),
-                    "biospecimen_id": rec.get("biospecimen_id"),
-                    "role": str(rec.get("role") or "biological"),
-                    "phenotype_label": rec.get("phenotype_label"),
-                    "ms2_dim": int(rec.get("ms2_dim", 0) or 0),
-                    "iso_dim": iso_d,
-                }
-            )
+        shard_v4 = _pack_assay_shard_v4(toks)
+        tmp_shard = shard_p.with_name(f"{shard_p.name}.tmp.{os.getpid()}")
+        try:
+            torch.save(shard_v4, tmp_shard)
+            os.replace(tmp_shard, shard_p)
+        except BaseException:
+            tmp_shard.unlink(missing_ok=True)
+            raise
+        meta_records = _extract_meta_records_from_shard(shard_v4)
         meta_p.write_text(json.dumps({"s3_sig": s3_sig, "records": meta_records}), encoding="utf-8")
 
         # Clean up any legacy raw files left inside cache_dir/<unit_id> to keep disk footprint tiny!
@@ -466,7 +653,7 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
         self._ms2_dim = ms2_dim
         self._iso_dim = iso_dim
         self._max_cached = max(4, max_cached_assays)
-        self._lru: OrderedDict[Path, list[dict[str, object]]] = OrderedDict()
+        self._lru: OrderedDict[Path, object] = OrderedDict()
         self._build_vocab()
 
     @classmethod
@@ -498,7 +685,7 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
         build_jobs: list[tuple[str, str, str, int, float, bool, str]] = []
         shard_pairs: list[tuple[Path, Path, Path, str]] = []
         for adir in selected_dirs:
-            stem = f"{adir.name}_m{max_tokens}_d{int(round(min_dqs * 100))}_{mode_tag}_v3"
+            stem = f"{adir.name}_m{max_tokens}_d{int(round(min_dqs * 100))}_{mode_tag}_v4"
             shard_p = troot / f"{stem}.pt"
             meta_p = troot / f"{stem}.meta.json"
             s3_sig = _manifest_sig(adir)
@@ -526,7 +713,7 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
             shard_pairs.append((adir, shard_p, meta_p, s3_sig))
 
         if build_jobs:
-            n_proc = min(6, len(build_jobs), max(1, (os.cpu_count() or 2) // 2))
+            n_proc = min(12, len(build_jobs), max(1, (os.cpu_count() or 2) // 2))
             if n_proc >= 2 and len(build_jobs) >= 4:
                 print(
                     f"  [dataset] streaming & tokenizing {len(build_jobs)} new/updated assays "
@@ -549,28 +736,7 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
                 meta_records = raw_m["records"] if isinstance(raw_m, dict) and "records" in raw_m else raw_m
             if meta_records is None:
                 packed = torch.load(shard_p, map_location="cpu", weights_only=False)
-                meta_records = []
-                for loc_i, rec in enumerate(packed):
-                    iso_arr = rec.get("isotope_features")
-                    iso_d = (
-                        int(iso_arr.shape[1])
-                        if (iso_arr is not None and hasattr(iso_arr, "shape") and len(iso_arr.shape) == 2)
-                        else 0
-                    )
-                    meta_records.append(
-                        {
-                            "loc_i": loc_i,
-                            "run_id": str(rec["run_id"]),
-                            "study_id": str(rec["study_id"]),
-                            "assay_id": str(rec["assay_id"]),
-                            "unit_id": str(rec["unit_id"]),
-                            "biospecimen_id": rec.get("biospecimen_id"),
-                            "role": str(rec.get("role") or "biological"),
-                            "phenotype_label": rec.get("phenotype_label"),
-                            "ms2_dim": int(rec.get("ms2_dim", 0) or 0),
-                            "iso_dim": iso_d,
-                        }
-                    )
+                meta_records = _extract_meta_records_from_shard(packed)
                 meta_p.write_text(json.dumps({"s3_sig": s3_sig, "records": meta_records}), encoding="utf-8")
                 del packed
 
@@ -617,15 +783,15 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
     def __getitem__(self, idx: int) -> SampleFeatureTokens:
         entry = self.index_entries[idx]
         assert entry.cache_path is not None
-        packed_list = self._lru.get(entry.cache_path)
-        if packed_list is None:
-            packed_list = torch.load(entry.cache_path, map_location="cpu", weights_only=False)
-            self._lru[entry.cache_path] = packed_list
+        shard_obj = self._lru.get(entry.cache_path)
+        if shard_obj is None:
+            shard_obj = torch.load(entry.cache_path, map_location="cpu", weights_only=False)
+            self._lru[entry.cache_path] = shard_obj
             if len(self._lru) > self._max_cached:
                 self._lru.popitem(last=False)
         else:
             self._lru.move_to_end(entry.cache_path)
-        return _unpack_token_compact(packed_list[entry.local_idx])
+        return _unpack_shard_item(shard_obj, entry.local_idx)
 
     @property
     def ms2_embed_dim(self) -> int:
