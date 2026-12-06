@@ -305,7 +305,8 @@ def within_study_phenotype_loss(
     log_prob = F.log_softmax(sim_within, dim=-1)
 
     pos_counts = pos_mask.float().sum(dim=-1).clamp(min=1.0)
-    per_anchor = -(log_prob * pos_mask.float()).sum(dim=-1) / pos_counts
+    # Subtract the constant theoretical floor log(|P(i)|) so perfect class separation maps to 0.0 (identical gradients).
+    per_anchor = (-(log_prob * pos_mask.float()).sum(dim=-1) / pos_counts - torch.log(pos_counts)).clamp(min=0.0)
     return per_anchor[valid_anchor].mean()
 
 

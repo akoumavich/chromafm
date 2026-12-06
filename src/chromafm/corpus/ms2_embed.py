@@ -511,14 +511,19 @@ def run_corpus_ms2_pipeline(
     min_mod_cosine: float = 0.60,
     verify_mod_cosine: bool = True,
     work_dir: Path | str = "/tmp/chromafm_ms2_embed",
+    num_shards: int = 1,
+    shard_idx: int = 0,
+    embed_only: bool = False,
 ) -> dict[str, object]:
-    """End-to-end S3/local MS2 embedding + cross-study alignment pair generator."""
+    """End-to-end S3/local MS2 embedding + cross-study alignment pair generator (supports multi-GPU sharding)."""
     is_s3 = corpus_location.startswith("s3://")
     base = corpus_location.rstrip("/")
     wroot = Path(work_dir)
     wroot.mkdir(parents=True, exist_ok=True)
 
     units = _discover_paired_ms2_units(corpus_location)
+    if num_shards > 1:
+        units = [u for i, u in enumerate(units) if (i % num_shards) == shard_idx]
     if not units:
         return {"n_units": 0, "n_embedded_spectra": 0, "n_alignment_pairs": 0, "backend": backend}
 
@@ -553,15 +558,17 @@ def run_corpus_ms2_pipeline(
         emb_local = (unit_work / "ms2_embeddings.parquet") if is_s3 else (local_ms2.parent / "ms2_embeddings.parquet")
 
         edf: pd.DataFrame | None = None
-        if skip_existing and is_s3 and s3_object_exists(emb_s3_uri):
-            s3_download_file(emb_s3_uri, emb_local)
+        if skip_existing and is_s3 and (emb_local.exists() or s3_object_exists(emb_s3_uri)):
+            if not emb_local.exists():
+                s3_download_file(emb_s3_uri, emb_local)
             cand_edf = pd.read_parquet(emb_local)
             if not cand_edf.empty:
                 mname = str(cand_edf["embed_model"].iloc[0])
                 if backend != "dreams" or mname == "dreams":
                     edf = cand_edf
                     used_model = mname
-                    print(f"[{idx}/{len(units)}] {unit_id}: reused {len(edf)} cached embeddings ({used_model})", flush=True)
+                    if not embed_only:
+                        print(f"[{idx}/{len(units)}] {unit_id}: reused {len(edf)} cached embeddings ({used_model})", flush=True)
         elif skip_existing and not is_s3 and emb_local.exists():
             cand_edf = pd.read_parquet(emb_local)
             if not cand_edf.empty:
@@ -601,7 +608,7 @@ def run_corpus_ms2_pipeline(
             print(f"[{idx}/{len(units)}] {unit_id}: embedded {len(edf)} MS2 spectra ({used_model})", flush=True)
 
         all_embs.append(edf)
-        if verify_mod_cosine:
+        if not embed_only and verify_mod_cosine:
             kept_fids = set(edf["feature_id"].astype(str))
             sub_ms2 = ms2_df[ms2_df["feature_id"].astype(str).isin(kept_fids)]
             for row in sub_ms2.itertuples(index=False):
@@ -616,6 +623,16 @@ def run_corpus_ms2_pipeline(
 
     if not all_embs:
         return {"n_units": len(units), "n_embedded_spectra": 0, "n_alignment_pairs": 0, "backend": used_model}
+
+    if embed_only:
+        n_tot = sum(len(df_e) for df_e in all_embs)
+        return {
+            "n_units": len(units),
+            "n_units_with_ms2": len(all_embs),
+            "n_embedded_spectra": n_tot,
+            "shard": f"{shard_idx}/{num_shards}",
+            "backend": used_model,
+        }
 
     combined = pd.concat(all_embs, ignore_index=True)
     pairs_df = build_cross_study_alignment_pairs(

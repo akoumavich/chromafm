@@ -33,10 +33,17 @@ def main() -> None:
     parser.add_argument("--min-mod-cosine", type=float, default=0.60)
     parser.add_argument("--no-mod-cosine-verify", action="store_true", help="Skip Modified Cosine physical verification.")
     parser.add_argument("--overwrite", action="store_true", help="Re-embed units that already have ms2_embeddings.parquet.")
+    parser.add_argument("--num-shards", type=int, default=1, help="Split units across N parallel GPU workers.")
+    parser.add_argument("--shard-idx", type=int, default=0, help="Shard index [0..num-shards-1] for this worker.")
+    parser.add_argument("--embed-only", action="store_true", help="Embed & upload per-unit ms2_embeddings.parquet only (skip global pair join).")
     parser.add_argument("--work-dir", default="/tmp/chromafm_ms2_embed")
     args = parser.parse_args()
 
-    print(f"Corpus: {args.corpus} | requested backend={args.backend} | dreams_installed={dreams_available()}", flush=True)
+    print(
+        f"Corpus: {args.corpus} | backend={args.backend} | shard={args.shard_idx}/{args.num_shards} | "
+        f"embed_only={args.embed_only} | dreams_installed={dreams_available()}",
+        flush=True,
+    )
     summary = run_corpus_ms2_pipeline(
         args.corpus,
         backend=args.backend,
@@ -48,6 +55,9 @@ def main() -> None:
         min_mod_cosine=args.min_mod_cosine,
         verify_mod_cosine=not args.no_mod_cosine_verify,
         work_dir=args.work_dir,
+        num_shards=args.num_shards,
+        shard_idx=args.shard_idx,
+        embed_only=args.embed_only,
     )
     print(json.dumps(summary, indent=2), flush=True)
 
