@@ -628,6 +628,8 @@ def main() -> None:
                         mz=batch_dev["mz"],
                         h_view_a=h_view_a,
                         h_view_b=h_view_b,
+                        polarity_id=batch_dev["polarity_id"],
+                        chrom_id=batch_dev["chrom_id"],
                     )
 
                 (loss / accum_div).backward()
@@ -641,17 +643,39 @@ def main() -> None:
             for k, v in m_dict.items():
                 ep_metrics.setdefault(k, []).append(v)
 
-        # Average scalar training metrics across all DDP ranks for clean logging.
+        # Average scalar training metrics across all DDP ranks using ACTIVE-BATCH means for sparse losses
+        # so zero-count batches never dilute reported qc/pheno/twin/align/view/adv loss values.
+        sparse_keys = {
+            "loss_ms2",
+            "loss_align",
+            "loss_twin",
+            "loss_qc",
+            "loss_adv",
+            "loss_adv_pol",
+            "loss_adv_chrom",
+            "loss_pheno",
+            "loss_view",
+        }
         metric_keys = sorted(ep_metrics.keys())
-        local_means = torch.tensor(
-            [float(np.mean(ep_metrics[k])) for k in metric_keys],
-            dtype=torch.float32,
-            device=device,
-        )
+        local_sums: list[float] = []
+        local_cnts: list[float] = []
+        for k in metric_keys:
+            vals = ep_metrics[k]
+            if k in sparse_keys:
+                act = [v for v in vals if v > 1e-8]
+                local_sums.append(float(sum(act)))
+                local_cnts.append(float(len(act)))
+            else:
+                local_sums.append(float(sum(vals)))
+                local_cnts.append(float(len(vals)))
+        sum_t = torch.tensor(local_sums, dtype=torch.float64, device=device)
+        cnt_t = torch.tensor(local_cnts, dtype=torch.float64, device=device)
         if is_ddp:
-            dist.all_reduce(local_means, op=dist.ReduceOp.AVG)
+            dist.all_reduce(sum_t, op=dist.ReduceOp.SUM)
+            dist.all_reduce(cnt_t, op=dist.ReduceOp.SUM)
+        mean_t = torch.where(cnt_t > 0, sum_t / cnt_t.clamp(min=1.0), torch.zeros_like(sum_t))
         row: dict[str, float] = {"epoch": float(epoch), "epoch_sec": round(time.perf_counter() - t0, 2)}
-        for k, val in zip(metric_keys, local_means.cpu().tolist(), strict=True):
+        for k, val in zip(metric_keys, mean_t.cpu().tolist(), strict=True):
             row[k] = round(float(val), 4)
 
         do_eval = (epoch == 1) or (epoch == args.epochs) or (epoch % max(1, args.eval_every) == 0)
@@ -667,8 +691,8 @@ def main() -> None:
                 f"[Epoch {epoch:03d}/{args.epochs:03d}] {row['epoch_sec']:.1f}s | "
                 f"tot={row['loss_total']:.3f} abund={row['loss_abund']:.3f} ms2={row['loss_ms2']:.3f} "
                 f"align={row['loss_align']:.3f} twin={row['loss_twin']:.3f} view={row['loss_view']:.3f} "
-                f"reg={row['loss_reg']:.3f} qc={row['loss_qc']:.3f} pheno={row['loss_pheno']:.3f} | "
-                f"val={val_m}",
+                f"reg={row['loss_reg']:.3f} qc={row['loss_qc']:.3f} pheno={row['loss_pheno']:.3f} "
+                f"pol_adv={row.get('loss_adv_pol', 0.0):.3f} | val={val_m}",
                 flush=True,
             )
 

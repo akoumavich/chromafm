@@ -561,3 +561,113 @@ def test_variance_stratified_token_selection_retains_low_abundance_biomarker(tmp
     assert "F038" in (toks_var[0].feature_ids or [])
     assert "F039" in (toks_var[0].feature_ids or [])
 
+
+def test_polarity_and_chrom_adversary_erasure_and_l7_phenotype_deconfliction() -> None:
+    """Verify v2.4 polarity/chrom GRL erasure heads and L7 excluding same-phenotype peers."""
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+
+    from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
+    from chromafm.model.losses import (
+        ChromaFMMultiTaskLoss,
+        adversarial_method_erasure_loss,
+        disjoint_view_contrastive_loss,
+    )
+
+    torch.manual_seed(17)
+    cfg = ChromaFMConfig.preset("tiny", ms2_embed_dim=32, n_studies_adv=16, iso_dim=12)
+    model = ChromaFMModel(cfg)
+
+    b, m = 8, 12
+    pol_id = torch.tensor([1, 1, 1, 1, 2, 2, 2, 2], dtype=torch.long)  # POS vs NEG
+    chrom_id = torch.tensor([1, 1, 2, 2, 1, 1, 2, 2], dtype=torch.long)  # RP vs HILIC
+    out = model(
+        mz=torch.linspace(150.0, 500.0, m).unsqueeze(0).expand(b, -1),
+        kmd=torch.zeros(b, m),
+        relative_rt=torch.linspace(0.05, 0.95, m).unsqueeze(0).expand(b, -1),
+        abundance=torch.randn(b, m),
+        dqs=torch.full((b, m), 0.9),
+        eic_patches=torch.ones(b, m, 32) / 32.0,
+        iso_features=torch.zeros(b, m, 12),
+        token_mask=torch.ones(b, m, dtype=torch.bool),
+        analyzer_id=torch.ones(b, dtype=torch.long),
+        polarity_id=pol_id,
+        chrom_id=chrom_id,
+        grl_lambda=0.2,
+    )
+    assert out.polarity_logits is not None and out.chrom_logits is not None
+    l_pol = adversarial_method_erasure_loss(out.polarity_logits, pol_id)
+    l_chr = adversarial_method_erasure_loss(out.chrom_logits, chrom_id)
+    assert float(l_pol.item()) > 0.0 and float(l_chr.item()) > 0.0
+    # Single-class or unknown (0) must cleanly return 0.0
+    assert float(adversarial_method_erasure_loss(out.polarity_logits, torch.zeros(b, dtype=torch.long)).item()) == 0.0
+    assert float(adversarial_method_erasure_loss(out.polarity_logits, torch.ones(b, dtype=torch.long)).item()) == 0.0
+
+    # L7 deconfliction: two identical-class clusters (0 and 1) should have near-zero L7 loss when phenotype_int_ids
+    # is passed, whereas passing None penalizes same-class peers heavily!
+    c0 = F.normalize(torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(4, -1), p=2, dim=-1)
+    c1 = F.normalize(torch.tensor([[0.0, 1.0, 0.0, 0.0]]).expand(4, -1), p=2, dim=-1)
+    h = torch.cat([c0, c1], dim=0)
+    sids = torch.zeros(8, dtype=torch.long)
+    aids = torch.zeros(8, dtype=torch.long)
+    bids = torch.full((8,), -1, dtype=torch.long)
+    is_qc = torch.zeros(8, dtype=torch.bool)
+    phenos = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.long)
+
+    l7_conflict = disjoint_view_contrastive_loss(h, h, sids, aids, bids, is_qc, phenotype_int_ids=None)
+    l7_clean = disjoint_view_contrastive_loss(h, h, sids, aids, bids, is_qc, phenotype_int_ids=phenos)
+    assert float(l7_conflict.item()) > 1.0
+    assert float(l7_clean.item()) < 0.01
+
+    # Full multi-task loss with polarity_id + chrom_id flows cleanly and backpropagates
+    crit = ChromaFMMultiTaskLoss()
+    total, m_dict = crit(
+        out,
+        target_abundance=torch.randn(b, m),
+        abundance_mask=torch.ones(b, m, dtype=torch.bool),
+        token_mask=torch.ones(b, m, dtype=torch.bool),
+        study_int_ids=torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.long),
+        assay_int_ids=torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.long),
+        biospecimen_int_ids=bids,
+        is_pooled_qc=is_qc,
+        phenotype_int_ids=phenos,
+        polarity_id=pol_id,
+        chrom_id=chrom_id,
+    )
+    assert "loss_adv_pol" in m_dict and m_dict["loss_adv_pol"] > 0.0
+    assert "loss_adv_chrom" in m_dict and m_dict["loss_adv_chrom"] > 0.0
+    total.backward()
+    assert model.polarity_adversary[0].weight.grad is not None
+    assert model.chrom_adversary[0].weight.grad is not None
+
+
+def test_study_aware_batch_sampler_pairs_same_assay_pooled_qcs() -> None:
+    """Verify StudyAwareBatchSampler explicitly pairs >=2 same-assay Pooled-QC replicates when present."""
+    from chromafm.model.dataset import ChromaFMDataset, StudyAwareBatchSampler
+    from chromafm.model.tokenizer import SampleFeatureTokens
+
+    samples: list[SampleFeatureTokens] = []
+    # Study A: 20 biological runs + 3 pooled_qc runs in assay a0
+    for i in range(23):
+        role = "pooled_qc" if i >= 20 else "biological"
+        samples.append(
+            SampleFeatureTokens(
+                run_id=f"S_{i}",
+                study_id="ST_QC",
+                assay_id="a0",
+                unit_id="ST_QC__a0",
+                mz=np.array([200.1, 300.2], dtype=np.float32),
+                relative_rt=np.array([0.2, 0.8], dtype=np.float32),
+                normalized_abundance=np.array([0.1, -0.1], dtype=np.float32),
+                dqs_score=np.array([0.9, 0.9], dtype=np.float32),
+                role=role,
+            )
+        )
+    ds = ChromaFMDataset(samples)
+    sampler = StudyAwareBatchSampler(ds, studies_per_batch=1, samples_per_study=8, batches_per_epoch=10, seed=7)
+    for batch_idxs in sampler:
+        assert len(batch_idxs) == 8
+        n_qcs = sum(1 for idx in batch_idxs if ds.index_entries[idx].role == "pooled_qc")
+        assert n_qcs >= 2
+
+

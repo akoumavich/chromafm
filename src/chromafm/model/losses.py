@@ -29,10 +29,10 @@ class LossWeights:
     cross_study_feature: float = 1.0
     twin_clip: float = 1.0
     qc_invariance: float = 1.0
-    study_adversary: float = 0.10
-    within_study_phenotype: float = 0.50
+    study_adversary: float = 0.15
+    within_study_phenotype: float = 1.0
     disjoint_view: float = 0.35
-    anticollapse: float = 0.55
+    anticollapse: float = 0.40
     temperature: float = 0.10
 
 
@@ -220,13 +220,13 @@ def multi_method_twin_clip_loss(
         lp_w = F.log_softmax(sim_w, dim=-1)
         p_w = pos_mask[use_within].float()
         l_clip = (-(lp_w * p_w).sum(dim=-1) / p_w.sum(dim=-1).clamp(min=1.0)).mean()
-        return l_clip + 0.05 * l_align_cos
+        return l_clip + 0.12 * l_align_cos
 
     sim = sim.masked_fill(eye, -1e4)
     log_prob = F.log_softmax(sim, dim=-1)
     pos_counts = pos_mask.float().sum(dim=-1).clamp(min=1.0)
     per_anchor = -(log_prob * pos_mask.float()).sum(dim=-1) / pos_counts
-    return per_anchor[has_pos].mean() + 0.05 * l_align_cos
+    return per_anchor[has_pos].mean() + 0.12 * l_align_cos
 
 
 def pooled_qc_invariance_loss(
@@ -267,6 +267,24 @@ def adversarial_study_erasure_loss(
     if torch.unique(study_int_ids[valid]).numel() < 2:
         return study_logits.sum() * 0.0
     return F.cross_entropy(study_logits[valid], study_int_ids[valid])
+
+
+def adversarial_method_erasure_loss(
+    method_logits: torch.Tensor | None,
+    method_ids: torch.Tensor | None,
+) -> torch.Tensor:
+    """L5b-method: Cross-entropy on GRL-reversed polarity/chromatography logits to erase POS/NEG & RP/HILIC splits."""
+    if method_logits is None:
+        return torch.tensor(0.0, device=method_ids.device if method_ids is not None else "cpu")
+    if method_ids is None:
+        return method_logits.sum() * 0.0
+    # Index 0 is "unknown" in POLARITY_VOCAB / CHROMATOGRAPHY_VOCAB — erase only known analytical modes.
+    valid = (method_ids > 0) & (method_ids < method_logits.shape[-1])
+    if int(valid.sum().item()) < 2:
+        return method_logits.sum() * 0.0
+    if torch.unique(method_ids[valid]).numel() < 2:
+        return method_logits.sum() * 0.0
+    return F.cross_entropy(method_logits[valid], method_ids[valid])
 
 
 def within_study_phenotype_loss(
@@ -318,13 +336,16 @@ def disjoint_view_contrastive_loss(
     biospecimen_int_ids: torch.Tensor,
     is_pooled_qc: torch.Tensor,
     *,
+    phenotype_int_ids: torch.Tensor | None = None,
     temperature: float = 0.10,
 ) -> torch.Tensor:
     """L7: Self-supervised within-study InfoNCE across two completely disjoint compound halves of each run.
 
     Simulates multi-method twin retrieval on 100% of studies with zero labels needed: matches
     Subject i's first 510 compounds to Subject i's OTHER 510 disjoint compounds strictly against
-    other biological subjects in the EXACT SAME (study_id, assay_id).
+    other biological subjects in the EXACT SAME (study_id, assay_id). When phenotype labels are
+    present with >=2 classes in the same unit, same-phenotype peers are excluded from negatives
+    so L7 never conflicts with within-study biological clustering (L6).
     """
     b = h_view_a.shape[0]
     if b < 2:
@@ -338,6 +359,13 @@ def disjoint_view_contrastive_loss(
 
     # Anchor must be non-QC; negatives are strictly different subjects in the SAME (study, assay)
     neg_mask = same_unit & (~eye) & (~same_bio) & not_qc[:, None] & not_qc[None, :]
+    if phenotype_int_ids is not None:
+        valid_p = phenotype_int_ids >= 0
+        same_pheno = (phenotype_int_ids[:, None] == phenotype_int_ids[None, :]) & valid_p[:, None] & valid_p[None, :]
+        diff_pheno = (phenotype_int_ids[:, None] != phenotype_int_ids[None, :]) & valid_p[:, None] & valid_p[None, :]
+        # Only mask out same-phenotype peers when the anchor has >=1 different-phenotype negative in this unit.
+        has_diff_pheno = (neg_mask & diff_pheno).any(dim=1)
+        neg_mask = neg_mask & (~(same_pheno & has_diff_pheno[:, None]))
     valid_anchor = not_qc & neg_mask.any(dim=1)
     if not bool(valid_anchor.any()):
         return h_view_a.sum() * 0.0
@@ -426,6 +454,8 @@ class ChromaFMMultiTaskLoss(nn.Module):
         mz: torch.Tensor | None = None,
         h_view_a: torch.Tensor | None = None,
         h_view_b: torch.Tensor | None = None,
+        polarity_id: torch.Tensor | None = None,
+        chrom_id: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         l_abund = masked_abundance_loss(out.pred_abundance, target_abundance, abundance_mask, token_mask)
         l_ms2 = ms2_distillation_loss(
@@ -453,7 +483,18 @@ class ChromaFMMultiTaskLoss(nn.Module):
             temperature=self.w.temperature,
         )
         l_qc = pooled_qc_invariance_loss(out.sample_embedding, study_int_ids, is_pooled_qc, assay_int_ids)
-        l_adv = adversarial_study_erasure_loss(out.study_logits, study_int_ids)
+        l_adv_study = adversarial_study_erasure_loss(out.study_logits, study_int_ids)
+        l_adv_pol = (
+            adversarial_method_erasure_loss(out.polarity_logits, polarity_id)
+            if out.polarity_logits is not None
+            else out.study_logits.sum() * 0.0
+        )
+        l_adv_chrom = (
+            adversarial_method_erasure_loss(out.chrom_logits, chrom_id)
+            if out.chrom_logits is not None
+            else out.study_logits.sum() * 0.0
+        )
+        l_adv = l_adv_study + 0.75 * l_adv_pol + 0.50 * l_adv_chrom
         l_pheno = within_study_phenotype_loss(
             out.sample_embedding,
             study_int_ids,
@@ -469,6 +510,7 @@ class ChromaFMMultiTaskLoss(nn.Module):
                 assay_int_ids,
                 biospecimen_int_ids,
                 is_pooled_qc,
+                phenotype_int_ids=phenotype_int_ids,
                 temperature=self.w.temperature,
             )
             # Combine main + disjoint views (3B samples!) for rock-solid covariance estimation
@@ -498,7 +540,9 @@ class ChromaFMMultiTaskLoss(nn.Module):
             + self.w.anticollapse * l_reg
         )
         vals = (
-            torch.stack([total, l_abund, l_ms2, l_align, l_twin, l_qc, l_adv, l_pheno, l_view, l_reg])
+            torch.stack(
+                [total, l_abund, l_ms2, l_align, l_twin, l_qc, l_adv, l_adv_pol, l_adv_chrom, l_pheno, l_view, l_reg]
+            )
             .detach()
             .float()
             .tolist()
@@ -511,8 +555,10 @@ class ChromaFMMultiTaskLoss(nn.Module):
             "loss_twin": float(vals[4]),
             "loss_qc": float(vals[5]),
             "loss_adv": float(vals[6]),
-            "loss_pheno": float(vals[7]),
-            "loss_view": float(vals[8]),
-            "loss_reg": float(vals[9]),
+            "loss_adv_pol": float(vals[7]),
+            "loss_adv_chrom": float(vals[8]),
+            "loss_pheno": float(vals[9]),
+            "loss_view": float(vals[10]),
+            "loss_reg": float(vals[11]),
         }
         return total, metrics

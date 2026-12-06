@@ -470,7 +470,7 @@ def evaluate_checkpoint(
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
 
     model = ChromaFMModel(cfg).to(device)
-    model.load_state_dict(ckpt["model_state_dict"])
+    model.load_state_dict(ckpt["model_state_dict"], strict=False)
     model.eval()
 
     splits = ckpt.get("splits", {})
@@ -502,6 +502,7 @@ def evaluate_checkpoint(
     )
 
     sample_embs: list[np.ndarray] = []
+    sample_pols: list[int] = []
     # Accumulate consensus MS1 contextual feature embeddings per (unit_id, feature_id)
     unit_feat_sum: dict[str, dict[str, np.ndarray]] = defaultdict(dict)
     unit_feat_cnt: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
@@ -512,6 +513,7 @@ def evaluate_checkpoint(
         for batch in loader:
             b = batch["mz"].shape[0]
             all_valid = bool(batch["token_mask"].all().item())
+            sample_pols.extend(int(x) for x in batch["polarity_id"].tolist())
             bdev = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                 out = model(
@@ -587,6 +589,20 @@ def evaluate_checkpoint(
     twin_mrr = 0.0
     twin_rand_r1 = 0.0
     twin_n = 0
+
+    xpol_r1 = 0
+    xpol_r5 = 0
+    xpol_mrr = 0.0
+    xpol_rand_r1 = 0.0
+    xpol_n = 0
+
+    spol_r1 = 0
+    spol_n = 0
+
+    twin_study_stats: dict[str, dict[str, float]] = defaultdict(
+        lambda: {"r1": 0.0, "rand_r1": 0.0, "n": 0.0, "xpol_r1": 0.0, "xpol_n": 0.0}
+    )
+
     for i in range(len(embs)):
         if not bios[i]:
             continue
@@ -598,16 +614,64 @@ def evaluate_checkpoint(
         cand = [j for j in range(len(embs)) if studies[j] == studies[i] and assays[j] != assays[i]]
         if len(cand) < 2:
             continue
-        order = np.argsort(embs[cand] @ embs[i])[::-1]
+        sims_all = embs[cand] @ embs[i]
+        order = np.argsort(sims_all)[::-1]
         ranked = [cand[int(k)] for k in order]
         best_rank = min(ranked.index(p) + 1 for p in partners if p in ranked)
+        rand_p = min(1.0, len(partners) / float(len(cand)))
         twin_n += 1
-        twin_rand_r1 += min(1.0, len(partners) / float(len(cand)))
+        twin_rand_r1 += rand_p
+        st = twin_study_stats[studies[i]]
+        st["n"] += 1.0
+        st["rand_r1"] += rand_p
         if best_rank == 1:
             twin_r1 += 1
+            st["r1"] += 1.0
         if best_rank <= 5:
             twin_r5 += 1
         twin_mrr += 1.0 / float(best_rank)
+
+        # Cross-polarity (POS <-> NEG) vs Same-polarity multi-assay breakdown
+        if sample_pols[i] > 0:
+            xpol_partners = {p for p in partners if sample_pols[p] > 0 and sample_pols[p] != sample_pols[i]}
+            xpol_cand = [j for j in cand if sample_pols[j] > 0 and sample_pols[j] != sample_pols[i]]
+            if xpol_partners and len(xpol_cand) >= 2:
+                x_ord = np.argsort(embs[xpol_cand] @ embs[i])[::-1]
+                x_ranked = [xpol_cand[int(k)] for k in x_ord]
+                x_rank = min(x_ranked.index(p) + 1 for p in xpol_partners if p in x_ranked)
+                xpol_n += 1
+                xpol_rand_r1 += min(1.0, len(xpol_partners) / float(len(xpol_cand)))
+                st["xpol_n"] += 1.0
+                if x_rank == 1:
+                    xpol_r1 += 1
+                    st["xpol_r1"] += 1.0
+                if x_rank <= 5:
+                    xpol_r5 += 1
+                xpol_mrr += 1.0 / float(x_rank)
+
+            spol_partners = {p for p in partners if sample_pols[p] == sample_pols[i]}
+            spol_cand = [j for j in cand if sample_pols[j] == sample_pols[i]]
+            if spol_partners and len(spol_cand) >= 2:
+                s_ord = np.argsort(embs[spol_cand] @ embs[i])[::-1]
+                s_ranked = [spol_cand[int(k)] for k in s_ord]
+                s_rank = min(s_ranked.index(p) + 1 for p in spol_partners if p in s_ranked)
+                spol_n += 1
+                if s_rank == 1:
+                    spol_r1 += 1
+
+    twin_by_study: dict[str, dict[str, float | int | None]] = {}
+    for sid, st in sorted(twin_study_stats.items(), key=lambda kv: kv[1]["n"], reverse=True)[:10]:
+        n_s = int(st["n"])
+        if n_s < 10:
+            continue
+        nx_s = int(st["xpol_n"])
+        twin_by_study[sid] = {
+            "n": n_s,
+            "r1": round(st["r1"] / float(n_s), 4),
+            "random_r1": round(st["rand_r1"] / float(n_s), 4),
+            "cross_polarity_r1": round(st["xpol_r1"] / float(nx_s), 4) if nx_s > 0 else None,
+            "cross_polarity_n": nx_s,
+        }
 
     # Goal 3: Zero-shot MS1-only Cross-Study Feature Alignment vs hidden MS2 pairs
     align_results: dict[str, dict[str, float]] = {}
@@ -759,6 +823,14 @@ def evaluate_checkpoint(
             "multi_method_twin_r5": round(twin_r5 / float(twin_n), 4) if twin_n > 0 else None,
             "multi_method_twin_mrr": round(twin_mrr / float(twin_n), 4) if twin_n > 0 else None,
             "multi_method_twin_n": twin_n,
+            "cross_polarity_twin_r1": round(xpol_r1 / float(xpol_n), 4) if xpol_n > 0 else None,
+            "cross_polarity_twin_random_r1": round(xpol_rand_r1 / float(xpol_n), 4) if xpol_n > 0 else None,
+            "cross_polarity_twin_r5": round(xpol_r5 / float(xpol_n), 4) if xpol_n > 0 else None,
+            "cross_polarity_twin_mrr": round(xpol_mrr / float(xpol_n), 4) if xpol_n > 0 else None,
+            "cross_polarity_twin_n": xpol_n,
+            "same_polarity_twin_r1": round(spol_r1 / float(spol_n), 4) if spol_n > 0 else None,
+            "same_polarity_twin_n": spol_n,
+            "twin_by_study": twin_by_study,
             "study_cosine_silhouette": _study_silhouette_cosine(embs, studies),
             "h_bio_effective_rank": erank,
         },

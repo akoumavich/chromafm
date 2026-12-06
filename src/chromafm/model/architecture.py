@@ -73,6 +73,8 @@ class ChromaFMOutput:
     pred_abundance: torch.Tensor  # (B, M), masked abundance reconstruction
     pred_ms2: torch.Tensor  # (B, M, D_ms2), L2-normalized MS2 distillation prediction
     study_logits: torch.Tensor  # (B, n_studies_adv), adversarial study logits via GRL
+    polarity_logits: torch.Tensor | None = None  # (B, n_pol), adversarial polarity logits via GRL
+    chrom_logits: torch.Tensor | None = None  # (B, n_chrom), adversarial chromatography logits via GRL
 
 
 class _GradientReversalFn(torch.autograd.Function):
@@ -353,6 +355,18 @@ class ChromaFMModel(nn.Module):
             nn.Dropout(cfg.dropout),
             nn.Linear(d, cfg.n_studies_adv),
         )
+        self.polarity_adversary = nn.Sequential(
+            nn.Linear(d, d // 2),
+            nn.SiLU(),
+            nn.Dropout(cfg.dropout),
+            nn.Linear(d // 2, len(POLARITY_VOCAB) + 2),
+        )
+        self.chrom_adversary = nn.Sequential(
+            nn.Linear(d, d // 2),
+            nn.SiLU(),
+            nn.Dropout(cfg.dropout),
+            nn.Linear(d // 2, len(CHROMATOGRAPHY_VOCAB) + 2),
+        )
 
     def encode_backbone(
         self,
@@ -505,7 +519,10 @@ class ChromaFMModel(nn.Module):
                 pred_ms2 = F.normalize(self.ms2_distill_head(z_feat[ms2_batch_idx, ms2_tok_idx]), p=2, dim=-1)
         else:
             pred_ms2 = F.normalize(self.ms2_distill_head(z_feat), p=2, dim=-1)
-        study_logits = self.study_adversary(grad_reverse(h_bio, lambd=grl_lambda))
+        h_rev = grad_reverse(h_bio, lambd=grl_lambda)
+        study_logits = self.study_adversary(h_rev)
+        polarity_logits = self.polarity_adversary(h_rev)
+        chrom_logits = self.chrom_adversary(h_rev)
 
         return ChromaFMOutput(
             feature_embeddings=z_feat,
@@ -513,4 +530,6 @@ class ChromaFMModel(nn.Module):
             pred_abundance=pred_abund,
             pred_ms2=pred_ms2,
             study_logits=study_logits,
+            polarity_logits=polarity_logits,
+            chrom_logits=chrom_logits,
         )

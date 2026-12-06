@@ -661,11 +661,16 @@ class StudyAwareBatchSampler(Sampler[list[int]]):
         self._epoch = 0
 
         self.by_study: dict[str, list[int]] = defaultdict(list)
+        self.by_study_assay: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
         self.twins_by_study: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
+        self.qcs_by_study_assay: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
         for idx, s in enumerate(dataset.index_entries):
             self.by_study[s.study_id].append(idx)
+            self.by_study_assay[s.study_id][s.assay_id].append(idx)
             if s.biospecimen_id:
                 self.twins_by_study[s.study_id][s.biospecimen_id].append(idx)
+            if s.role == "pooled_qc":
+                self.qcs_by_study_assay[s.study_id][s.assay_id].append(idx)
         # Keep only true multi-assay twin groups per study
         for sid in list(self.twins_by_study):
             self.twins_by_study[sid] = {
@@ -673,6 +678,13 @@ class StudyAwareBatchSampler(Sampler[list[int]]):
                 for bid, idxs in self.twins_by_study[sid].items()
                 if len({dataset.index_entries[i].assay_id for i in idxs}) >= 2
             }
+        # Keep only (study, assay) pools with >=2 Pooled QC replicates so L5a activates reliably!
+        for sid in list(self.qcs_by_study_assay):
+            self.qcs_by_study_assay[sid] = {
+                aid: idxs for aid, idxs in self.qcs_by_study_assay[sid].items() if len(idxs) >= 2
+            }
+            if not self.qcs_by_study_assay[sid]:
+                del self.qcs_by_study_assay[sid]
 
         self.study_keys = sorted(self.by_study.keys())
         batch_sz = max(1, min(self.studies_per_batch, len(self.study_keys)) * self.samples_per_study)
@@ -696,7 +708,7 @@ class StudyAwareBatchSampler(Sampler[list[int]]):
             for sid in chosen_studies:
                 pool = self.by_study[sid]
                 picked: list[int] = []
-                # Prefer including 1-2 TRUE cross-assay multi-method twin pairs when available in this study
+                # 1. Include 1-2 TRUE cross-assay multi-method twin pairs when available in this study
                 twin_groups = list(self.twins_by_study.get(sid, {}).values())
                 if twin_groups and self.samples_per_study >= 4:
                     rng.shuffle(twin_groups)
@@ -710,9 +722,29 @@ class StudyAwareBatchSampler(Sampler[list[int]]):
                             picked.append(rng.choice(by_a[a2]))
                         if len(picked) >= self.samples_per_study // 2:
                             break
+                # 2. Explicitly include 2 same-assay Pooled QC replicates when available so L5a fires reliably
+                qc_assays = self.qcs_by_study_assay.get(sid)
+                if qc_assays and (self.samples_per_study - len(picked)) >= 2:
+                    qc_aid = rng.choice(list(qc_assays.keys()))
+                    qc_avail = [i for i in qc_assays[qc_aid] if i not in picked]
+                    if len(qc_avail) >= 2:
+                        picked.extend(rng.sample(qc_avail, k=2))
+                # 3. Fill remaining slots; on multi-assay studies focus 50% on a single assay to boost L6/L7 density
                 rem = self.samples_per_study - len(picked)
                 if rem > 0:
-                    avail = [i for i in pool if i not in picked]
+                    picked_set = set(picked)
+                    avail: list[int] | None = None
+                    assays_map = self.by_study_assay.get(sid, {})
+                    if len(assays_map) >= 2 and rem >= 3 and rng.random() < 0.5:
+                        dense_assays = [
+                            [i for i in idxs if i not in picked_set]
+                            for idxs in assays_map.values()
+                        ]
+                        dense_assays = [a_pool for a_pool in dense_assays if len(a_pool) >= rem]
+                        if dense_assays:
+                            avail = rng.choice(dense_assays)
+                    if avail is None:
+                        avail = [i for i in pool if i not in picked_set]
                     if len(avail) >= rem:
                         picked.extend(rng.sample(avail, k=rem))
                     elif avail:
