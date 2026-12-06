@@ -774,5 +774,35 @@ def test_same_study_duplicate_assay_deduplication_preserves_distinct_polarity(tm
     assert len(ds) == 6
 
 
+def test_collate_unmasked_mix_produces_both_masked_and_unmasked_samples() -> None:
+    """Verify default unmasked_prob=0.5 trains both masked (L1) and exact unmasked (inference-mode) runs."""
+    torch = pytest.importorskip("torch")
+    from chromafm.model.dataset import ChromaFMDataset, make_collate_fn
+    from chromafm.model.tokenizer import SampleFeatureTokens
+
+    torch.manual_seed(42)
+    samples = [
+        SampleFeatureTokens(
+            run_id=f"R{i}",
+            study_id="ST_MIX",
+            assay_id="a0",
+            unit_id="ST_MIX__a0",
+            mz=np.linspace(150.0, 450.0, 20, dtype=np.float32),
+            relative_rt=np.linspace(0.1, 0.9, 20, dtype=np.float32),
+            normalized_abundance=np.zeros(20, dtype=np.float32),
+            dqs_score=np.ones(20, dtype=np.float32),
+        )
+        for i in range(24)
+    ]
+    ds = ChromaFMDataset(samples)
+    collate = make_collate_fn(ds, mask_ratio=0.15, unmasked_prob=0.5, training=True)
+    batch = collate(samples)
+    per_sample_masked = batch["abundance_mask"].any(dim=1)
+    n_masked = int(per_sample_masked.sum().item())
+    n_unmasked = int((~per_sample_masked).sum().item())
+    assert n_masked >= 4 and n_unmasked >= 4
+
+
+
 
 

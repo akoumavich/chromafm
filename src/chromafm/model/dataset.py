@@ -965,6 +965,7 @@ def make_collate_fn(
     dataset: ChromaFMDataset,
     *,
     mask_ratio: float = 0.15,
+    unmasked_prob: float = 0.5,
     ms2_embed_dim: int = 1024,
     alignment_cluster_map: dict[tuple[str, str], int] | None = None,
     training: bool = True,
@@ -1028,10 +1029,14 @@ def make_collate_fn(
             token_mask[i, :m] = True
 
             if training and mask_ratio > 0.0 and m > 0:
-                rand = torch.rand(m) < mask_ratio
-                if not bool(rand.any()):
-                    rand[torch.randint(0, m, (1,)).item()] = True
-                abund_mask[i, :m] = rand
+                # Leave `unmasked_prob` (default 50%) of training runs completely unmasked so L4/L5a/L5b/L6
+                # train directly on exact inference-mode inputs (eliminates masked vs unmasked shift!).
+                force_mask = (i == b - 1) and (not bool(abund_mask.any()))
+                if force_mask or unmasked_prob <= 0.0 or float(torch.rand(1).item()) >= unmasked_prob:
+                    rand = torch.rand(m) < mask_ratio
+                    if not bool(rand.any()):
+                        rand[torch.randint(0, m, (1,)).item()] = True
+                    abund_mask[i, :m] = rand
 
             if s.ms2_sparse_idx is not None and s.ms2_sparse_vals is not None and s.ms2_sparse_idx.size > 0:
                 if int(s.ms2_sparse_vals.shape[1]) == ms2_embed_dim:

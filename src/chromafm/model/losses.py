@@ -494,7 +494,7 @@ class ChromaFMMultiTaskLoss(nn.Module):
             if out.chrom_logits is not None
             else out.study_logits.sum() * 0.0
         )
-        l_adv = l_adv_study + 0.75 * l_adv_pol + 0.50 * l_adv_chrom
+        l_adv = l_adv_study + 1.50 * l_adv_pol + 1.00 * l_adv_chrom
         l_pheno = within_study_phenotype_loss(
             out.sample_embedding,
             study_int_ids,

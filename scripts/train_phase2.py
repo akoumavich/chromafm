@@ -103,11 +103,16 @@ def evaluate_heldout_studies(
         return {}
 
     model.eval()
+    # Pass 1: 15%-masked forward strictly for L1 masked abundance R^2 / MAE monitoring.
+    # Pass 2: 0%-masked (exact inference mode, abundance_mask=None) for val_qc_cosine, val_twin_r1, and val_erank
+    # so validation metrics match eval_phase2.py & visualize_embeddings.py with zero distribution shift!
     loader = DataLoader(
         dataset,
-        batch_size=max(batch_size, 32),
+        batch_size=max(batch_size, 64),
         shuffle=False,
-        collate_fn=make_collate_fn(dataset, mask_ratio=0.15, ms2_embed_dim=ms2_embed_dim, training=True),
+        collate_fn=make_collate_fn(
+            dataset, mask_ratio=0.15, unmasked_prob=0.0, ms2_embed_dim=ms2_embed_dim, training=True
+        ),
         pin_memory=device.type == "cuda",
     )
 
@@ -125,7 +130,7 @@ def evaluate_heldout_studies(
         all_valid = bool(batch["token_mask"].all().item())
         batch_dev = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-            out = model(
+            out_masked = model(
                 mz=batch_dev["mz"],
                 kmd=batch_dev["kmd"],
                 relative_rt=batch_dev["relative_rt"],
@@ -142,11 +147,28 @@ def evaluate_heldout_studies(
                 all_valid=all_valid,
                 compute_ms2=False,
             )
+            out_unmasked = model(
+                mz=batch_dev["mz"],
+                kmd=batch_dev["kmd"],
+                relative_rt=batch_dev["relative_rt"],
+                abundance=batch_dev["abundance"],
+                dqs=batch_dev["dqs"],
+                eic_patches=batch_dev["eic_patches"],
+                iso_features=batch_dev["iso_features"],
+                token_mask=batch_dev["token_mask"],
+                analyzer_id=batch_dev["analyzer_id"],
+                polarity_id=batch_dev["polarity_id"],
+                chrom_id=batch_dev["chrom_id"],
+                abundance_mask=None,
+                grl_lambda=0.0,
+                all_valid=all_valid,
+                compute_ms2=False,
+            )
         active = (batch_dev["abundance_mask"] & batch_dev["token_mask"]).cpu().numpy()
         if np.any(active):
-            preds_all.append(out.pred_abundance.float().cpu().numpy()[active])
+            preds_all.append(out_masked.pred_abundance.float().cpu().numpy()[active])
             targs_all.append(batch["abundance"].numpy()[active])
-        embs_all.append(out.sample_embedding.float().cpu().numpy())
+        embs_all.append(out_unmasked.sample_embedding.float().cpu().numpy())
         for offset in range(b):
             s = dataset.index_entries[idx_cursor + offset]
             meta_studies.append(s.study_id)
