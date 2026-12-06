@@ -28,9 +28,9 @@ class LossWeights:
     ms2_distillation: float = 1.0
     cross_study_feature: float = 1.0
     twin_clip: float = 1.5
-    qc_invariance: float = 2.5
+    qc_invariance: float = 1.8
     study_adversary: float = 0.12
-    method_coral: float = 1.50
+    method_coral: float = 0.75
     within_study_phenotype: float = 1.0
     disjoint_view: float = 0.60
     anticollapse: float = 0.65
@@ -523,7 +523,7 @@ def sample_embedding_anticollapse_loss(
     else:
         unif_loss = h.sum() * 0.0
 
-    return 2.0 * mean_loss + 0.5 * unif_loss + 0.05 * cov_loss
+    return 2.0 * mean_loss + 0.8 * unif_loss + 0.12 * cov_loss
 
 
 class ChromaFMMultiTaskLoss(nn.Module):
@@ -595,11 +595,8 @@ class ChromaFMMultiTaskLoss(nn.Module):
             else out.study_logits.sum() * 0.0
         )
         l_adv = l_adv_study + 0.75 * l_adv_pol + 0.50 * l_adv_chrom
-        l_coral = (
-            method_coral_alignment_loss(out.sample_embedding, polarity_id)
-            + 0.50 * method_coral_alignment_loss(out.sample_embedding, chrom_id)
-            + 1.00 * within_study_assay_coral_loss(out.sample_embedding, study_int_ids, assay_int_ids)
-        )
+        # Strictly WITHIN-study cross-assay centroid alignment (never aligns unmatched POS vs NEG studies!)
+        l_coral = within_study_assay_coral_loss(out.sample_embedding, study_int_ids, assay_int_ids)
         l_pheno = within_study_phenotype_loss(
             out.sample_embedding,
             study_int_ids,

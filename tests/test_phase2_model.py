@@ -876,20 +876,24 @@ def test_v27_twin_packing_qc_filter_and_within_study_coral() -> None:
         samples.append(_tok(f"BG{i}", "ST_BG", "a0"))
 
     ds = ChromaFMDataset(samples)
-    sampler = StudyAwareBatchSampler(ds, studies_per_batch=3, samples_per_study=8, batches_per_epoch=8, seed=11)
+    sampler = StudyAwareBatchSampler(ds, studies_per_batch=3, samples_per_study=8, batches_per_epoch=20, seed=11)
     assert "ST_GOOD_QC" in sampler.qc_study_keys
     assert "ST_BAD_QC" not in sampler.qc_study_keys
     assert "ST_TWIN" in sampler.twin_study_keys
 
+    twin_batches = 0
     for batch in sampler:
         assert len(batch) == 24
         twin_entries = [ds.index_entries[i] for i in batch if ds.index_entries[i].study_id == "ST_TWIN"]
-        assert len(twin_entries) == 8
-        # All 8 slots in ST_TWIN must form 4 matched (POS, NEG) biospecimen pairs!
-        by_bio = {}
-        for e in twin_entries:
-            by_bio.setdefault(e.biospecimen_id, set()).add(e.assay_id)
-        assert len(by_bio) == 4 and all(len(v) == 2 for v in by_bio.values())
+        if twin_entries:
+            twin_batches += 1
+            assert len(twin_entries) == 8
+            # All 8 slots in ST_TWIN must form 4 matched (POS, NEG) biospecimen pairs!
+            by_bio = {}
+            for e in twin_entries:
+                by_bio.setdefault(e.biospecimen_id, set()).add(e.assay_id)
+            assert len(by_bio) == 4 and all(len(v) == 2 for v in by_bio.values())
+    assert twin_batches >= 5
 
     # Within-study assay CORAL check
     u = F.normalize(torch.randn(4, 16), p=2, dim=-1)

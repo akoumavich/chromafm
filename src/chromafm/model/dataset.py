@@ -970,11 +970,11 @@ class StudyAwareBatchSampler(Sampler[list[int]]):
 
         for _ in range(self._n_batches):
             chosen_studies: list[str] = []
-            # Guarantee 1 multi-method twin study and 1 genuine Pooled-QC study in every mini-batch
-            # so L4 (cross-polarity twins) and L5a (QC invariance) fire on 100% of gradient steps!
-            if k_studies >= 2 and self.twin_study_keys:
+            # Sample 1 dense twin study (50% of batches) and 1 clean QC study (60% of batches) so
+            # L4/L5a fire reliably without memorizing the ~50 twin studies or starving L3/L6 diversity!
+            if k_studies >= 2 and self.twin_study_keys and rng.random() < 0.50:
                 chosen_studies.append(rng.choice(self.twin_study_keys))
-            if k_studies >= 3 and self.qc_study_keys:
+            if k_studies >= 3 and self.qc_study_keys and rng.random() < 0.60:
                 qc_cands = [s for s in self.qc_study_keys if s not in chosen_studies]
                 if qc_cands:
                     chosen_studies.append(rng.choice(qc_cands))
