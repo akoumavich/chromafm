@@ -372,6 +372,12 @@ def _extract_meta_records_from_shard(shard_obj: object) -> list[dict[str, object
     if isinstance(shard_obj, dict) and shard_obj.get("format") == "chromafm_shard_v4":
         ms2_d = int(shard_obj.get("ms2_dim", 0) or 0)
         iso_d = int(shard_obj.get("iso_dim", 0) or 0)
+        mz_arr = shard_obj.get("mz")
+        mz_sig = (
+            f"{len(mz_arr)}:" + ",".join(f"{float(v):.4f}" for v in np.asarray(mz_arr)[:8])
+            if mz_arr is not None
+            else ""
+        )
         for loc_i, rec in enumerate(shard_obj.get("runs", [])):  # type: ignore[arg-type]
             meta_records.append(
                 {
@@ -385,6 +391,7 @@ def _extract_meta_records_from_shard(shard_obj: object) -> list[dict[str, object
                     "phenotype_label": rec.get("phenotype_label"),
                     "ms2_dim": ms2_d,
                     "iso_dim": iso_d,
+                    "mz_sig": mz_sig,
                 }
             )
         return meta_records
@@ -395,6 +402,12 @@ def _extract_meta_records_from_shard(shard_obj: object) -> list[dict[str, object
             int(iso_arr.shape[1])
             if (iso_arr is not None and hasattr(iso_arr, "shape") and len(iso_arr.shape) == 2)
             else 0
+        )
+        mz_r = rec.get("mz")
+        mz_sig = (
+            f"{len(mz_r)}:" + ",".join(f"{float(v):.4f}" for v in np.asarray(mz_r)[:8])
+            if mz_r is not None
+            else ""
         )
         meta_records.append(
             {
@@ -408,6 +421,7 @@ def _extract_meta_records_from_shard(shard_obj: object) -> list[dict[str, object
                 "phenotype_label": rec.get("phenotype_label"),
                 "ms2_dim": int(rec.get("ms2_dim", 0) or 0),
                 "iso_dim": iso_d,
+                "mz_sig": mz_sig,
             }
         )
     return meta_records
@@ -727,7 +741,9 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
                 for job in build_jobs:
                     _build_token_shard_worker(job)
 
-        for idx_a, (_adir, shard_p, meta_p, s3_sig) in enumerate(shard_pairs, start=1):
+        seen_assay_content: set[tuple[str, tuple[str, ...], str]] = set()
+        n_dup_assays_skipped = 0
+        for idx_a, (adir, shard_p, meta_p, s3_sig) in enumerate(shard_pairs, start=1):
             if not shard_p.exists():
                 continue
             meta_records: list[dict[str, object]] | None = None
@@ -739,6 +755,26 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
                 meta_records = _extract_meta_records_from_shard(packed)
                 meta_p.write_text(json.dumps({"s3_sig": s3_sig, "records": meta_records}), encoding="utf-8")
                 del packed
+
+            # Deduplicate identical extractions under different assay IDs of the same study
+            # (e.g. MW ST002109__AN003450 & AN003451 extracting the exact same Rawfiles.zip).
+            # Uses BOTH sorted run_id tuple AND exact m/z / features.parquet fingerprint so genuine
+            # POS vs NEG assays with coincidentally matching basenames are NEVER dropped!
+            if meta_records:
+                study_0 = str(meta_records[0]["study_id"])
+                run_tuple = tuple(sorted(str(mrec["run_id"]) for mrec in meta_records))
+                feat_sig = str(meta_records[0].get("mz_sig") or "")
+                if not feat_sig:
+                    # Fallback for pre-existing meta.json without mz_sig: use features.parquet byte size
+                    feat_sig = s3_sig.split(":", 1)[0] if s3_sig else ""
+                    if not feat_sig and (adir / "features.parquet").exists():
+                        feat_sig = f"f{(adir / 'features.parquet').stat().st_size}"
+                if feat_sig and len(run_tuple) >= 2:
+                    dup_key = (study_0, run_tuple, feat_sig)
+                    if dup_key in seen_assay_content:
+                        n_dup_assays_skipped += 1
+                        continue
+                    seen_assay_content.add(dup_key)
 
             for mrec in meta_records:
                 sid = str(mrec["study_id"])
@@ -765,8 +801,9 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
                 )
             if idx_a % 30 == 0 or idx_a == len(shard_pairs):
                 gc.collect()
+                dup_note = f", dedup_skipped={n_dup_assays_skipped}" if n_dup_assays_skipped else ""
                 print(
-                    f"  [dataset] indexed {idx_a}/{len(shard_pairs)} assays ({len(entries)} runs, mode={mode_tag})",
+                    f"  [dataset] indexed {idx_a}/{len(shard_pairs)} assays ({len(entries)} runs, mode={mode_tag}{dup_note})",
                     flush=True,
                 )
 

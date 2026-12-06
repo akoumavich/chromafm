@@ -744,6 +744,8 @@ def generate_visualizations(
             r_pca, (rv1, rv2) = _pca_2d(raw_mat)
             c_umap = _umap_2d(s_emb, metric="cosine", seed=seed)
             r_umap = _umap_2d(raw_mat, metric="euclidean", seed=seed)
+            c_tsne = _tsne_2d(s_emb, metric="cosine", seed=seed) if c_umap is None else None
+            r_tsne = _tsne_2d(raw_mat, metric="euclidean", seed=seed) if r_umap is None else None
 
             study_payloads.append(
                 {
@@ -765,15 +767,18 @@ def generate_visualizations(
                     "r_pca_var": (rv1, rv2),
                     "c_umap": c_umap,
                     "r_umap": r_umap,
+                    "c_tsne": c_tsne,
+                    "r_tsne": r_tsne,
                 }
             )
 
         def _render_within_study_grid(mode: str, fname: str) -> None:
-            valid_rows = [
-                p
-                for p in study_payloads
-                if mode == "PCA" or (p["c_umap"] is not None and p["r_umap"] is not None)
-            ]
+            if mode == "PCA":
+                valid_rows = study_payloads
+            elif mode == "UMAP":
+                valid_rows = [p for p in study_payloads if p["c_umap"] is not None and p["r_umap"] is not None]
+            else:
+                valid_rows = [p for p in study_payloads if p["c_tsne"] is not None and p["r_tsne"] is not None]
             if not valid_rows:
                 return
             fig2, axes2 = plt.subplots(len(valid_rows), 4, figsize=(23.5, 4.9 * len(valid_rows)), dpi=220)
@@ -800,11 +805,16 @@ def generate_visualizations(
                     cv1, cv2 = p["c_pca_var"]  # type: ignore[misc]
                     r_tag = f"PCA ({rv1:.0f}%+{rv2:.0f}%)"
                     c_tag = f"PCA ({cv1:.0f}%+{cv2:.0f}%)"
-                else:
+                elif mode == "UMAP":
                     r_xy = p["r_umap"]  # type: ignore[assignment]
                     c_xy = p["c_umap"]  # type: ignore[assignment]
                     r_tag = "UMAP (euclidean)"
                     c_tag = "UMAP (cosine)"
+                else:
+                    r_xy = p["r_tsne"]  # type: ignore[assignment]
+                    c_xy = p["c_tsne"]  # type: ignore[assignment]
+                    r_tag = "t-SNE (euclidean)"
+                    c_tag = "t-SNE (cosine)"
 
                 # Col 1: Raw MS1 colored by Batch / Run-Order
                 ax0 = axes2[r_i, 0]
@@ -903,7 +913,10 @@ def generate_visualizations(
             saved_files.append(str(out_f))
 
         _render_within_study_grid("PCA", "02a_within_study_pca.png")
-        _render_within_study_grid("UMAP", "02b_within_study_umap.png")
+        if any(p["c_umap"] is not None for p in study_payloads):
+            _render_within_study_grid("UMAP", "02b_within_study_umap.png")
+        else:
+            _render_within_study_grid("t-SNE", "02b_within_study_tsne.png")
 
     # ------------------------------------------------------------------
     # Figure 3: Multi-Method Twin Alignment Zoom-in

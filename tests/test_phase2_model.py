@@ -736,4 +736,43 @@ def test_v4_assay_bank_shard_roundtrip_and_compression(tmp_path: Path) -> None:
         assert np.allclose(got.ms2_sparse_vals.astype(np.float32), ref.paired_ms2_embeddings[got.ms2_sparse_idx], atol=1e-2)
 
 
+def test_same_study_duplicate_assay_deduplication_preserves_distinct_polarity(tmp_path: Path) -> None:
+    """Drop identical same-study duplicate extractions (e.g. MW AN copies) while keeping genuine POS vs NEG assays."""
+    import pandas as pd
+
+    from chromafm.model.dataset import DiskBackedChromaFMDataset
+
+    def _write_assay(adir: Path, mz_shift: float) -> None:
+        adir.mkdir(parents=True)
+        df = pd.DataFrame(
+            {
+                "feature_id": [f"F{i}" for i in range(6)],
+                "mz": np.linspace(150.0, 400.0, 6) + mz_shift,
+                "rt_sec": np.linspace(30.0, 300.0, 6),
+                "dqs": np.full(6, 0.9),
+                "group_id": [f"G{i}" for i in range(6)],
+                "adduct": ["[M+H]+"] * 6,
+                "datafile:S1:area": np.full(6, 1000.0),
+                "datafile:S2:area": np.full(6, 2000.0),
+                "datafile:S3:area": np.full(6, 1500.0),
+            }
+        )
+        df.to_parquet(adir / "features.parquet", index=False)
+
+    an1 = tmp_path / "ST9999__AN001"
+    an2_dup = tmp_path / "ST9999__AN002"
+    an3_neg = tmp_path / "ST9999__AN003_NEG"
+    _write_assay(an1, 0.0)
+    _write_assay(an2_dup, 0.0)  # exact duplicate of AN001 -> must be dropped!
+    _write_assay(an3_neg, 12.3456)  # different m/z with same run basenames -> must be kept!
+
+    ds = DiskBackedChromaFMDataset.from_assay_dirs(
+        [an1, an2_dup, an3_neg], max_tokens=16, min_dqs=0.35, token_cache_dir=tmp_path / "shards"
+    )
+    assays_loaded = sorted({e.assay_id for e in ds.index_entries})
+    assert assays_loaded == ["AN001", "AN003_NEG"]
+    assert len(ds) == 6
+
+
+
 
