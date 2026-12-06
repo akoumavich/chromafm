@@ -803,6 +803,41 @@ def test_collate_unmasked_mix_produces_both_masked_and_unmasked_samples() -> Non
     assert n_masked >= 4 and n_unmasked >= 4
 
 
+def test_huber_pearson_l1_and_method_coral_alignment() -> None:
+    """Verify v2.6 Huber+Pearson L1 penalizes anti-correlation & Deep CORAL penalizes POS/NEG offsets."""
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+
+    from chromafm.model.losses import masked_abundance_loss, method_coral_alignment_loss
+
+    torch.manual_seed(23)
+    target = torch.linspace(-2.0, 2.0, 24).unsqueeze(0).expand(4, -1).clone()
+    tmask = torch.ones_like(target, dtype=torch.bool)
+    amask = torch.ones_like(target, dtype=torch.bool)
+
+    # Same L1 error magnitude, but positive correlation (+0.5*target) vs inverted (-0.5*target)
+    pred_pos = 0.5 * target
+    pred_neg = -0.5 * target
+    l_pos = masked_abundance_loss(pred_pos, target, amask, tmask, corr_weight=0.25)
+    l_neg = masked_abundance_loss(pred_neg, target, amask, tmask, corr_weight=0.25)
+    assert float(l_neg.item()) > float(l_pos.item()) + 0.45
+
+    # Deep CORAL: identical POS & NEG distributions -> ~0.0; shifted POS vs NEG -> large penalty
+    u = F.normalize(torch.randn(6, 16), p=2, dim=-1)
+    pol_ids = torch.tensor([1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2], dtype=torch.long)
+    h_aligned = torch.cat([u, u], dim=0)
+    h_shifted = F.normalize(
+        torch.cat([torch.cat([u, torch.ones(6, 1)], dim=-1), torch.cat([u, -torch.ones(6, 1)], dim=-1)], dim=0),
+        p=2,
+        dim=-1,
+    )
+    c_aligned = method_coral_alignment_loss(h_aligned, pol_ids)
+    c_shifted = method_coral_alignment_loss(h_shifted, pol_ids)
+    assert float(c_aligned.item()) < 1e-5
+    assert float(c_shifted.item()) > 1.0
+
+
+
 
 
 

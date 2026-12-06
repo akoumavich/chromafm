@@ -679,6 +679,7 @@ def main() -> None:
             "loss_adv",
             "loss_adv_pol",
             "loss_adv_chrom",
+            "loss_coral",
             "loss_pheno",
             "loss_view",
         }
@@ -718,7 +719,7 @@ def main() -> None:
                 f"tot={row['loss_total']:.3f} abund={row['loss_abund']:.3f} ms2={row['loss_ms2']:.3f} "
                 f"align={row['loss_align']:.3f} twin={row['loss_twin']:.3f} view={row['loss_view']:.3f} "
                 f"reg={row['loss_reg']:.3f} qc={row['loss_qc']:.3f} pheno={row['loss_pheno']:.3f} "
-                f"pol_adv={row.get('loss_adv_pol', 0.0):.3f} | val={val_m}",
+                f"coral={row.get('loss_coral', 0.0):.3f} | val={val_m}",
                 flush=True,
             )
 

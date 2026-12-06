@@ -27,12 +27,13 @@ class LossWeights:
     masked_abundance: float = 1.0
     ms2_distillation: float = 1.0
     cross_study_feature: float = 1.0
-    twin_clip: float = 1.0
+    twin_clip: float = 1.5
     qc_invariance: float = 1.0
-    study_adversary: float = 0.15
+    study_adversary: float = 0.12
+    method_coral: float = 0.50
     within_study_phenotype: float = 1.0
-    disjoint_view: float = 0.35
-    anticollapse: float = 0.40
+    disjoint_view: float = 0.60
+    anticollapse: float = 0.65
     temperature: float = 0.10
 
 
@@ -41,12 +42,47 @@ def masked_abundance_loss(
     target_abundance: torch.Tensor,
     abundance_mask: torch.Tensor,
     token_mask: torch.Tensor,
+    *,
+    corr_weight: float = 0.25,
 ) -> torch.Tensor:
-    """L1: Smooth L1 (Huber) reconstruction on masked valid MS1 feature abundances."""
+    """L1: Smooth L1 (Huber) + per-sample Pearson correlation loss on masked valid MS1 abundances.
+
+    Combining Huber with per-sample Pearson correlation (inspired by MS1-MPM) prevents conservative
+    shrinkage toward zero while preserving exact calibrated magnitude and relative pathway ordering.
+    """
     active = abundance_mask & token_mask
     if not bool(active.any()):
         return pred_abundance.sum() * 0.0
-    return F.smooth_l1_loss(pred_abundance[active], target_abundance[active], beta=0.5)
+    huber = F.smooth_l1_loss(pred_abundance[active], target_abundance[active], beta=0.5)
+    if corr_weight <= 0.0:
+        return huber
+
+    m_f = active.float()
+    cnt = m_f.sum(dim=1)
+    valid_rows = cnt >= 8.0
+    if not bool(valid_rows.any()):
+        return huber
+
+    p = pred_abundance[valid_rows].float()
+    t = target_abundance[valid_rows].float()
+    w = m_f[valid_rows]
+    c = cnt[valid_rows].unsqueeze(-1)
+
+    p_mean = (p * w).sum(dim=1, keepdim=True) / c
+    t_mean = (t * w).sum(dim=1, keepdim=True) / c
+    dp = (p - p_mean) * w
+    dt = (t - t_mean) * w
+
+    var_p = (dp * dp).sum(dim=1)
+    var_t = (dt * dt).sum(dim=1)
+    has_var = (var_t > 1e-4) & (var_p > 1e-8)
+    if not bool(has_var.any()):
+        return huber
+
+    cov = (dp * dt).sum(dim=1)
+    r = (cov[has_var] / torch.sqrt(var_p[has_var] * var_t[has_var] + 1e-8)).clamp(-1.0, 1.0)
+    corr_loss = (1.0 - r).mean().to(dtype=huber.dtype)
+    return huber + corr_weight * corr_loss
 
 
 def ms2_distillation_loss(
@@ -287,6 +323,40 @@ def adversarial_method_erasure_loss(
     return F.cross_entropy(method_logits[valid], method_ids[valid])
 
 
+def method_coral_alignment_loss(
+    sample_embeddings: torch.Tensor,
+    method_ids: torch.Tensor | None,
+) -> torch.Tensor:
+    """L5c: Deep CORAL 1st+2nd moment alignment (mean + per-dim std) across analytical modes on h_bio.
+
+    Directly closes POS<->NEG and RP<->HILIC mean/variance offsets without GRL's bimodal rank collapse.
+    """
+    if method_ids is None:
+        return sample_embeddings.sum() * 0.0
+    h = sample_embeddings.float()
+    uniq = [int(c) for c in torch.unique(method_ids).tolist() if int(c) > 0]
+    groups: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for cid in uniq:
+        m = method_ids == cid
+        if int(m.sum().item()) >= 2:
+            sub = h[m]
+            mu = sub.mean(dim=0)
+            sd = torch.sqrt(sub.var(dim=0, unbiased=False) + 1e-5)
+            groups.append((mu, sd))
+    if len(groups) < 2:
+        return sample_embeddings.sum() * 0.0
+
+    loss = h.sum() * 0.0
+    n_pairs = 0
+    for i in range(len(groups)):
+        for j in range(i + 1, len(groups)):
+            mu_i, sd_i = groups[i]
+            mu_j, sd_j = groups[j]
+            loss = loss + (mu_i - mu_j).pow(2).sum() + 0.5 * (sd_i - sd_j).pow(2).sum()
+            n_pairs += 1
+    return (loss / float(max(n_pairs, 1))).to(dtype=sample_embeddings.dtype)
+
+
 def within_study_phenotype_loss(
     sample_embedding: torch.Tensor,
     study_int_ids: torch.Tensor,
@@ -494,7 +564,10 @@ class ChromaFMMultiTaskLoss(nn.Module):
             if out.chrom_logits is not None
             else out.study_logits.sum() * 0.0
         )
-        l_adv = l_adv_study + 1.50 * l_adv_pol + 1.00 * l_adv_chrom
+        l_adv = l_adv_study + 0.75 * l_adv_pol + 0.50 * l_adv_chrom
+        l_coral = method_coral_alignment_loss(out.sample_embedding, polarity_id) + 0.50 * method_coral_alignment_loss(
+            out.sample_embedding, chrom_id
+        )
         l_pheno = within_study_phenotype_loss(
             out.sample_embedding,
             study_int_ids,
@@ -535,13 +608,14 @@ class ChromaFMMultiTaskLoss(nn.Module):
             + self.w.twin_clip * l_twin
             + self.w.qc_invariance * l_qc
             + self.w.study_adversary * l_adv
+            + self.w.method_coral * l_coral
             + self.w.within_study_phenotype * l_pheno
             + self.w.disjoint_view * l_view
             + self.w.anticollapse * l_reg
         )
         vals = (
             torch.stack(
-                [total, l_abund, l_ms2, l_align, l_twin, l_qc, l_adv, l_adv_pol, l_adv_chrom, l_pheno, l_view, l_reg]
+                [total, l_abund, l_ms2, l_align, l_twin, l_qc, l_adv, l_adv_pol, l_adv_chrom, l_coral, l_pheno, l_view, l_reg]
             )
             .detach()
             .float()
@@ -557,8 +631,9 @@ class ChromaFMMultiTaskLoss(nn.Module):
             "loss_adv": float(vals[6]),
             "loss_adv_pol": float(vals[7]),
             "loss_adv_chrom": float(vals[8]),
-            "loss_pheno": float(vals[9]),
-            "loss_view": float(vals[10]),
-            "loss_reg": float(vals[11]),
+            "loss_coral": float(vals[9]),
+            "loss_pheno": float(vals[10]),
+            "loss_view": float(vals[11]),
+            "loss_reg": float(vals[12]),
         }
         return total, metrics
