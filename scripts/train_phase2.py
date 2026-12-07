@@ -480,8 +480,6 @@ def main() -> None:
         )
     rem = (args.max_tokens + 2) % 8
     padded_m = args.max_tokens if rem == 0 else args.max_tokens + (8 - rem)
-    half_m = _disjoint_half_len(padded_m)
-    bucket_m_sizes: tuple[int, ...] = (half_m, padded_m) if padded_m >= 510 else (padded_m,)
 
     if args.compile and device.type == "cuda":
         if "CPATH" not in os.environ:
@@ -502,11 +500,9 @@ def main() -> None:
             return torch.compile(_call, dynamic=False)
 
         use_l7 = (not args.no_disjoint_views) and args.l7_every > 0
-        compile_lens = set(bucket_m_sizes)
-        if use_l7:
-            for bm in bucket_m_sizes:
-                if bm >= 16:
-                    compile_lens.add(_disjoint_half_len(bm))
+        compile_lens = {padded_m}
+        if use_l7 and padded_m >= 16:
+            compile_lens.add(_disjoint_half_len(padded_m))
         raw_model._compiled_backbones = {m_len: _compile_static_bb(raw_model) for m_len in sorted(compile_lens)}  # type: ignore[attr-defined]
 
     model: torch.nn.Module = (
@@ -526,13 +522,14 @@ def main() -> None:
     optimizer = torch.optim.AdamW(model.parameters(), **adam_kwargs)
 
     # Distinct per-rank seed offset ensures all DDP GPUs draw independent study batches every step.
+    # Keep full_token_threshold=0 so short & full studies mix freely in every batch (prevents length-axis shortcuts!).
     sampler = StudyAwareBatchSampler(
         train_ds,
         studies_per_batch=args.studies_per_batch,
         samples_per_study=args.samples_per_study,
         batches_per_epoch=args.batches_per_epoch if args.batches_per_epoch > 0 else None,
         seed=args.seed + rank * 10007,
-        full_token_threshold=args.max_tokens,
+        full_token_threshold=0,
     )
     train_loader = DataLoader(
         train_ds,
@@ -543,7 +540,7 @@ def main() -> None:
             ms2_embed_dim=ms2_dim,
             alignment_cluster_map=align_cluster_map,
             training=True,
-            bucket_m_sizes=bucket_m_sizes if args.compile else None,
+            fixed_max_m=args.max_tokens if args.compile else None,
         ),
         num_workers=nw,
         pin_memory=device.type == "cuda",

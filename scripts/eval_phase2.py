@@ -13,7 +13,7 @@ import copy
 import json
 import os
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -425,6 +425,171 @@ def _within_study_phenotype_benchmark(
     return out
 
 
+def _infer_pol_tag(pol_id: int, assay_id: str) -> str:
+    if pol_id == 1:
+        return "pos"
+    if pol_id == 2:
+        return "neg"
+    low = assay_id.lower()
+    has_p = ("pos" in low) and ("neg" not in low)
+    has_n = ("neg" in low) and ("pos" not in low)
+    if has_p:
+        return "pos"
+    if has_n:
+        return "neg"
+    return "unk"
+
+
+def _eval_cross_polarity_zero_shot_transfer(
+    embs: np.ndarray,
+    ds: DiskBackedChromaFMDataset,
+    sample_pols: list[int],
+    *,
+    seed: int = 42,
+) -> tuple[dict[str, dict[str, float]], dict[str, float]]:
+    """Evaluate strict subject-disjoint Cross-Polarity Zero-Shot Phenotype Transfer (NEG->POS & POS->NEG).
+
+    Trains a frozen L2 linear classifier strictly on one ionization polarity (e.g. NEG) of training
+    subjects and predicts ZERO-SHOT on the opposite polarity (POS) of unseen held-out subjects.
+    Impossible for raw MS1 feature tables (completely disjoint m/z columns).
+    """
+    try:
+        from sklearn.linear_model import LogisticRegression  # type: ignore[import-not-found]
+        from sklearn.model_selection import StratifiedKFold  # type: ignore[import-not-found]
+    except ImportError:
+        return {}, {}
+
+    by_study_assay: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
+    for i, e in enumerate(ds.index_entries):
+        if e.role == "biological" and e.phenotype_label:
+            by_study_assay[e.study_id][e.assay_id].append(i)
+
+    def _dir_transfer(
+        tr_idxs: list[int],
+        te_idxs: list[int],
+        class_to_id: dict[str, int],
+        n_classes: int,
+    ) -> tuple[float, float] | None:
+        tr_subj = [ds.index_entries[i].biospecimen_id or ds.index_entries[i].run_id for i in tr_idxs]
+        te_subj = [ds.index_entries[i].biospecimen_id or ds.index_entries[i].run_id for i in te_idxs]
+        overlap = set(tr_subj) & set(te_subj)
+
+        # Case 1: Completely disjoint subjects -> single zero-shot train(A) -> test(B)
+        if not overlap:
+            x_tr = embs[tr_idxs]
+            y_tr = np.array([class_to_id[str(ds.index_entries[i].phenotype_label)] for i in tr_idxs], dtype=np.int64)
+            x_te = embs[te_idxs]
+            y_te = np.array([class_to_id[str(ds.index_entries[i].phenotype_label)] for i in te_idxs], dtype=np.int64)
+            if len(np.unique(y_tr)) < n_classes or len(np.unique(y_te)) < n_classes:
+                return None
+            clf = LogisticRegression(max_iter=500, C=1.0)
+            clf.fit(x_tr, y_tr)
+            probs = clf.predict_proba(x_te)
+            acc, auc = _score_predictions(y_te, probs, n_classes)
+            return round(acc, 4), round(auc, 4)
+
+        # Case 2: Shared subjects -> strict subject-disjoint stratified K-fold CV across polarities!
+        subj_label: dict[str, int] = {}
+        for i, s in zip(tr_idxs, tr_subj, strict=True):
+            subj_label[s] = class_to_id[str(ds.index_entries[i].phenotype_label)]
+        for i, s in zip(te_idxs, te_subj, strict=True):
+            subj_label.setdefault(s, class_to_id[str(ds.index_entries[i].phenotype_label)])
+        all_subjs = sorted(subj_label.keys())
+        y_subjs = np.array([subj_label[s] for s in all_subjs], dtype=np.int64)
+        counts = np.bincount(y_subjs, minlength=n_classes)
+        n_folds = min(5, int(counts.min()))
+        if n_folds < 2:
+            return None
+        skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed)
+        accs: list[float] = []
+        aucs: list[float] = []
+        for f_tr, f_te in skf.split(all_subjs, y_subjs):
+            tr_set = {all_subjs[k] for k in f_tr}
+            te_set = {all_subjs[k] for k in f_te}
+            loc_tr = [i for i, s in zip(tr_idxs, tr_subj, strict=True) if s in tr_set]
+            loc_te = [i for i, s in zip(te_idxs, te_subj, strict=True) if s in te_set]
+            if not loc_tr or not loc_te:
+                continue
+            y_tr = np.array([class_to_id[str(ds.index_entries[i].phenotype_label)] for i in loc_tr], dtype=np.int64)
+            y_te = np.array([class_to_id[str(ds.index_entries[i].phenotype_label)] for i in loc_te], dtype=np.int64)
+            if len(np.unique(y_tr)) < n_classes or len(np.unique(y_te)) < n_classes:
+                continue
+            clf = LogisticRegression(max_iter=500, C=1.0)
+            clf.fit(embs[loc_tr], y_tr)
+            probs = clf.predict_proba(embs[loc_te])
+            acc, auc = _score_predictions(y_te, probs, n_classes)
+            accs.append(acc)
+            aucs.append(auc)
+        if not aucs:
+            return None
+        return round(float(np.mean(accs)), 4), round(float(np.mean(aucs)), 4)
+
+    pair_results: dict[str, dict[str, float]] = {}
+    all_aucs: list[float] = []
+    all_accs: list[float] = []
+
+    for sid, assay_map in sorted(by_study_assay.items()):
+        if len(assay_map) < 2:
+            continue
+        # Pick largest POS assay and largest NEG assay per study (avoids combinatoric clutter on 7-assay studies)
+        pos_assays = [
+            (len(idxs), aid, idxs)
+            for aid, idxs in assay_map.items()
+            if _infer_pol_tag(sample_pols[idxs[0]], aid) == "pos"
+        ]
+        neg_assays = [
+            (len(idxs), aid, idxs)
+            for aid, idxs in assay_map.items()
+            if _infer_pol_tag(sample_pols[idxs[0]], aid) == "neg"
+        ]
+        if not pos_assays or not neg_assays:
+            continue
+        pos_assays.sort(reverse=True)
+        neg_assays.sort(reverse=True)
+        _, pos_aid, pos_idxs = pos_assays[0]
+        _, neg_aid, neg_idxs = neg_assays[0]
+
+        pos_cnt = Counter(str(ds.index_entries[i].phenotype_label) for i in pos_idxs)
+        neg_cnt = Counter(str(ds.index_entries[i].phenotype_label) for i in neg_idxs)
+        shared_cls = sorted(c for c in (set(pos_cnt) & set(neg_cnt)) if pos_cnt[c] >= 3 and neg_cnt[c] >= 3)
+        if len(shared_cls) < 2:
+            continue
+        c2i = {c: k for k, c in enumerate(shared_cls)}
+        p_keep = [i for i in pos_idxs if str(ds.index_entries[i].phenotype_label) in c2i]
+        n_keep = [i for i in neg_idxs if str(ds.index_entries[i].phenotype_label) in c2i]
+        n_cls = len(shared_cls)
+
+        n2p = _dir_transfer(n_keep, p_keep, c2i, n_cls)
+        p2n = _dir_transfer(p_keep, n_keep, c2i, n_cls)
+        if n2p is None and p2n is None:
+            continue
+        aucs_pair = [x[1] for x in (n2p, p2n) if x is not None]
+        accs_pair = [x[0] for x in (n2p, p2n) if x is not None]
+        mean_auc = round(float(np.mean(aucs_pair)), 4)
+        mean_acc = round(float(np.mean(accs_pair)), 4)
+        pair_results[f"{sid}__{neg_aid[:24]}<->{pos_aid[:24]}"] = {
+            "n_classes": float(n_cls),
+            "n_neg": float(len(n_keep)),
+            "n_pos": float(len(p_keep)),
+            "neg_to_pos_auroc": n2p[1] if n2p is not None else None,
+            "pos_to_neg_auroc": p2n[1] if p2n is not None else None,
+            "mean_xpol_auroc": mean_auc,
+            "mean_xpol_acc": mean_acc,
+        }
+        all_aucs.append(mean_auc)
+        all_accs.append(mean_acc)
+
+    summary: dict[str, float] = {}
+    if all_aucs:
+        summary = {
+            "n_studies": float(len(all_aucs)),
+            "mean_xpol_auroc": round(float(np.mean(all_aucs)), 4),
+            "median_xpol_auroc": round(float(np.median(all_aucs)), 4),
+            "mean_xpol_acc": round(float(np.mean(all_accs)), 4),
+        }
+    return pair_results, summary
+
+
 def _study_silhouette_cosine(embs: np.ndarray, study_ids: list[str]) -> float | None:
     """Compute exact cosine silhouette score in O(N*C*D) via cluster centroids (~50,000x faster than O(N^2*C))."""
     uniq = sorted(set(study_ids))
@@ -607,7 +772,12 @@ def evaluate_checkpoint(
         )
         if res_p is not None:
             pheno_probes[uid] = res_p
-    print(f"[eval 2/4] Done Goal 1 ({len(pheno_probes)} valid units) in {time.perf_counter() - t_stage:.1f}s", flush=True)
+    xpol_transfer, xpol_transfer_summary = _eval_cross_polarity_zero_shot_transfer(embs, ds, sample_pols)
+    print(
+        f"[eval 2/4] Done Goal 1 ({len(pheno_probes)} valid units, "
+        f"{len(xpol_transfer)} cross-polarity zero-shot studies) in {time.perf_counter() - t_stage:.1f}s",
+        flush=True,
+    )
 
     # Goal 2: Batch-invariant sample embeddings (within-assay QC cosine, Multi-Method Twin R@1/R@5/MRR, Study Silhouette)
     t_stage = time.perf_counter()
@@ -920,6 +1090,8 @@ def evaluate_checkpoint(
         "n_runs": len(ds),
         "studies": sorted(set(studies)),
         "goal1_within_study_phenotype_probes": pheno_probes,
+        "goal1_cross_polarity_summary": xpol_transfer_summary,
+        "goal1_cross_polarity_zero_shot": xpol_transfer,
         "goal2_batch_invariance": {
             "pooled_qc_cosine": round(float(np.mean(qc_cos)), 4) if qc_cos else None,
             "pooled_qc_median_cosine": round(float(np.median(qc_cos)), 4) if qc_cos else None,
