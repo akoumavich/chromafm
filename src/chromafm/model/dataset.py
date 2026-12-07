@@ -211,6 +211,7 @@ class RunIndexEntry:
     phenotype_label: str | None
     cache_path: Path | None = None
     local_idx: int = 0
+    n_tokens: int = 0
 
 
 def _pack_assay_shard_v4(toks: list[SampleFeatureTokens]) -> dict[str, object]:
@@ -506,6 +507,7 @@ class ChromaFMDataset(Dataset[SampleFeatureTokens]):
                 role=s.role,
                 phenotype_label=s.phenotype_label,
                 local_idx=i,
+                n_tokens=int(s.mz.shape[0]),
             )
             for i, s in enumerate(self.samples)
         ]
@@ -833,6 +835,12 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
                         InjectionRole.BLANK,
                     ):
                         raw_role = inferred_role.value
+                mz_sig_str = str(mrec.get("mz_sig") or "")
+                n_tok_est = max_tokens
+                if ":" in mz_sig_str:
+                    head_tok = mz_sig_str.split(":", 1)[0]
+                    if head_tok.isdigit():
+                        n_tok_est = min(int(head_tok), max_tokens)
                 entries.append(
                     RunIndexEntry(
                         run_id=run_id_str,
@@ -844,6 +852,7 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
                         phenotype_label=mrec.get("phenotype_label"),  # type: ignore[arg-type]
                         cache_path=shard_p,
                         local_idx=int(mrec["loc_i"]),
+                        n_tokens=n_tok_est,
                     )
                 )
             if idx_a % 30 == 0 or idx_a == len(shard_pairs):
@@ -905,12 +914,14 @@ class StudyAwareBatchSampler(Sampler[list[int]]):
         samples_per_study: int = 8,
         batches_per_epoch: int | None = None,
         seed: int = 42,
+        full_token_threshold: int = 0,
     ) -> None:
         self.dataset = dataset
         self.studies_per_batch = max(1, studies_per_batch)
         self.samples_per_study = max(2, samples_per_study)
         self.seed = seed
         self._epoch = 0
+        self.full_token_threshold = max(0, int(full_token_threshold))
 
         self.by_study: dict[str, list[int]] = defaultdict(list)
         self.by_study_assay: dict[str, dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
@@ -972,6 +983,47 @@ class StudyAwareBatchSampler(Sampler[list[int]]):
         batch_sz = max(1, min(self.studies_per_batch, len(self.study_keys)) * self.samples_per_study)
         self._n_batches = batches_per_epoch or max(1, len(dataset) // batch_sz)
 
+        # Length-bucketed study pools so full-length studies batch together (unlocking 100% hardware
+        # FlashAttention-2 with attn_mask=None) and short studies batch into fast half-length buckets!
+        self._buckets: list[tuple[list[str], list[str], list[str]]] = []
+        self._bucket_weights: list[float] = []
+        if self.full_token_threshold > 0 and len(self.study_keys) >= max(8, self.studies_per_batch * 2):
+            half_thr = max(16, self.full_token_threshold // 2)
+            b_full: list[str] = []
+            b_mid: list[str] = []
+            b_short: list[str] = []
+            for sid in self.study_keys:
+                toks_s = [dataset.index_entries[i].n_tokens for i in self.by_study[sid]]
+                min_t = min(toks_s) if toks_s else self.full_token_threshold
+                max_t = max(toks_s) if toks_s else self.full_token_threshold
+                if min_t >= self.full_token_threshold:
+                    b_full.append(sid)
+                elif max_t <= half_thr:
+                    b_short.append(sid)
+                else:
+                    b_mid.append(sid)
+            twin_set = set(self.twin_study_keys)
+            qc_set = set(self.qc_study_keys)
+            for grp in (b_full, b_mid, b_short):
+                if len(grp) >= self.studies_per_batch:
+                    self._buckets.append(
+                        (
+                            grp,
+                            [s for s in grp if s in twin_set],
+                            [s for s in grp if s in qc_set],
+                        )
+                    )
+                    self._bucket_weights.append(float(len(grp)))
+            # Keep every study reachable: if a small bucket couldn't form a batch, merge it into mid/full.
+            covered = {s for grp, _, _ in self._buckets for s in grp}
+            uncovered = [s for s in self.study_keys if s not in covered]
+            if uncovered and self._buckets:
+                g0, t0, q0 = self._buckets[0]
+                g0.extend(uncovered)
+                t0.extend(s for s in uncovered if s in twin_set)
+                q0.extend(s for s in uncovered if s in qc_set)
+                self._bucket_weights[0] = float(len(g0))
+
     def set_epoch(self, epoch: int) -> None:
         self._epoch = epoch
 
@@ -985,18 +1037,24 @@ class StudyAwareBatchSampler(Sampler[list[int]]):
         k_studies = min(self.studies_per_batch, len(self.study_keys))
 
         for _ in range(self._n_batches):
+            if self._buckets:
+                b_idx = rng.choices(range(len(self._buckets)), weights=self._bucket_weights, k=1)[0]
+                pool_studies, pool_twins, pool_qcs = self._buckets[b_idx]
+            else:
+                pool_studies, pool_twins, pool_qcs = self.study_keys, self.twin_study_keys, self.qc_study_keys
+
             chosen_studies: list[str] = []
             # Sample 1 dense twin study (50% of batches) and 1 clean QC study (60% of batches) so
             # L4/L5a fire reliably without memorizing the ~50 twin studies or starving L3/L6 diversity!
-            if k_studies >= 2 and self.twin_study_keys and rng.random() < 0.50:
-                chosen_studies.append(rng.choice(self.twin_study_keys))
-            if k_studies >= 3 and self.qc_study_keys and rng.random() < 0.60:
-                qc_cands = [s for s in self.qc_study_keys if s not in chosen_studies]
+            if k_studies >= 2 and pool_twins and rng.random() < 0.50:
+                chosen_studies.append(rng.choice(pool_twins))
+            if k_studies >= 3 and pool_qcs and rng.random() < 0.60:
+                qc_cands = [s for s in pool_qcs if s not in chosen_studies]
                 if qc_cands:
                     chosen_studies.append(rng.choice(qc_cands))
             rem_s = k_studies - len(chosen_studies)
             if rem_s > 0:
-                other_s = [s for s in self.study_keys if s not in chosen_studies]
+                other_s = [s for s in pool_studies if s not in chosen_studies]
                 if len(other_s) >= rem_s:
                     chosen_studies.extend(rng.sample(other_s, k=rem_s))
                 else:
@@ -1079,15 +1137,24 @@ def make_collate_fn(
     alignment_cluster_map: dict[tuple[str, str], int] | None = None,
     training: bool = True,
     fixed_max_m: int | None = None,
+    bucket_m_sizes: tuple[int, ...] | None = None,
 ):
     """Build a fast PyTorch DataLoader collate_fn with sparse MS2 transfer and 8-aligned seq_len."""
     # Cache per-(unit_id, run_id) alignment cluster ID arrays so string dict lookups happen ONCE.
     align_cache: dict[tuple[str, str], torch.Tensor] = {}
+    sorted_buckets = tuple(sorted(bucket_m_sizes)) if bucket_m_sizes else ()
 
     def _collate(batch: list[SampleFeatureTokens]) -> dict[str, torch.Tensor]:
         b = len(batch)
         raw_max_m = max(max(int(s.mz.shape[0]) for s in batch), 1)
-        if fixed_max_m is not None:
+        if sorted_buckets:
+            picked_m = sorted_buckets[-1]
+            for bm in sorted_buckets:
+                if raw_max_m <= bm:
+                    picked_m = bm
+                    break
+            raw_max_m = max(raw_max_m, picked_m)
+        elif fixed_max_m is not None:
             raw_max_m = max(raw_max_m, int(fixed_max_m))
         # Pad max_m so (max_m + 2) is a multiple of 8 for optimal CUDA Flash/Memory-Efficient SDPA alignment.
         rem = (raw_max_m + 2) % 8

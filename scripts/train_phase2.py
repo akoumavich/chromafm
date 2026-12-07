@@ -362,9 +362,11 @@ def main() -> None:
     except (AttributeError, ValueError, OSError):
         pass
     per_rank_ram = total_ram_gb / float(max(1, world_size))
-    # v4 assay-bank shards average ~4-8 MB each (~10x smaller than v3), so 150-300 shards/worker uses <2 GB RAM!
-    if per_rank_ram >= 32.0:
-        max_cached = max(120, min(400, int(640 // max(1, nw))))
+    # v4 assay-bank shards average ~3-5 MB each, so caching 800-1500 shards/worker on >=64 GB RAM eliminates EFS reads!
+    if per_rank_ram >= 64.0:
+        max_cached = max(300, min(2400, int(3200 // max(1, nw))))
+    elif per_rank_ram >= 32.0:
+        max_cached = max(120, min(600, int(900 // max(1, nw))))
     else:
         max_cached = max(48, int(200 // max(1, nw)))
 
@@ -476,6 +478,11 @@ def main() -> None:
             f"ms2_dim={ms2_dim} | iso_dim={iso_dim} | pool_queries={cfg.n_pool_queries}",
             flush=True,
         )
+    rem = (args.max_tokens + 2) % 8
+    padded_m = args.max_tokens if rem == 0 else args.max_tokens + (8 - rem)
+    half_m = _disjoint_half_len(padded_m)
+    bucket_m_sizes: tuple[int, ...] = (half_m, padded_m) if padded_m >= 510 else (padded_m,)
+
     if args.compile and device.type == "cuda":
         if "CPATH" not in os.environ:
             for cand_inc in (
@@ -494,13 +501,13 @@ def main() -> None:
 
             return torch.compile(_call, dynamic=False)
 
-        rem = (args.max_tokens + 2) % 8
-        padded_m = args.max_tokens if rem == 0 else args.max_tokens + (8 - rem)
-        compiled_map = {padded_m: _compile_static_bb(raw_model)}
         use_l7 = (not args.no_disjoint_views) and args.l7_every > 0
-        if use_l7 and padded_m >= 16:
-            compiled_map[_disjoint_half_len(padded_m)] = _compile_static_bb(raw_model)
-        raw_model._compiled_backbones = compiled_map  # type: ignore[attr-defined]
+        compile_lens = set(bucket_m_sizes)
+        if use_l7:
+            for bm in bucket_m_sizes:
+                if bm >= 16:
+                    compile_lens.add(_disjoint_half_len(bm))
+        raw_model._compiled_backbones = {m_len: _compile_static_bb(raw_model) for m_len in sorted(compile_lens)}  # type: ignore[attr-defined]
 
     model: torch.nn.Module = (
         DDP(
@@ -525,6 +532,7 @@ def main() -> None:
         samples_per_study=args.samples_per_study,
         batches_per_epoch=args.batches_per_epoch if args.batches_per_epoch > 0 else None,
         seed=args.seed + rank * 10007,
+        full_token_threshold=args.max_tokens,
     )
     train_loader = DataLoader(
         train_ds,
@@ -535,7 +543,7 @@ def main() -> None:
             ms2_embed_dim=ms2_dim,
             alignment_cluster_map=align_cluster_map,
             training=True,
-            fixed_max_m=args.max_tokens if args.compile else None,
+            bucket_m_sizes=bucket_m_sizes if args.compile else None,
         ),
         num_workers=nw,
         pin_memory=device.type == "cuda",

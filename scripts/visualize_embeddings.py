@@ -501,6 +501,7 @@ def generate_visualizations(
     cfg_dict = dict(ckpt["config"])
     cfg_dict.setdefault("use_signed_abundance_pooling", False)
     cfg_dict.setdefault("n_pool_queries", 1)
+    cfg_dict.setdefault("eic_encoder", "conv1d")
     cfg = ChromaFMConfig(**cfg_dict)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()

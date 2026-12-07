@@ -1024,7 +1024,8 @@ def process_catalog_shard(
         flush=True,
     )
 
-    ledger_path = wroot / f"shard_{shard_index:03d}_ledger.jsonl"
+    filter_tag = f"{re.sub(r'[^A-Za-z0-9]+', '_', unit_filter).strip('_')}_" if unit_filter else ""
+    ledger_path = wroot / f"shard_{filter_tag}{shard_index:03d}_ledger.jsonl"
     results: list[dict[str, object]] = []
     succeeded_new = 0
 

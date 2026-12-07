@@ -34,6 +34,7 @@ class ChromaFMConfig:
     n_rt_freqs: int = 16
     use_signed_abundance_pooling: bool = True
     n_pool_queries: int = 8
+    eic_encoder: str = "mlp"
 
     @classmethod
     def preset(
@@ -144,32 +145,51 @@ class MultiScaleFourierMassEncoder(nn.Module):
 
 
 class EICShapeEncoder(nn.Module):
-    """Lightweight 1D CNN encoding the 32-point non-Gaussian local EIC elution patch + DQS."""
+    """Fast encoder for the 32-point non-Gaussian local EIC elution patch + DQS.
 
-    def __init__(self, out_dim: int) -> None:
+    Because each 32-point EIC patch is already shift-aligned to its peak window `[t_start, t_end]`,
+    a compact 2-layer MLP (`mode='mlp'`) captures fronting/tailing/shoulder asymmetry with ~14x fewer
+    FLOPs and ~10x less activation memory than running 3 Conv1d layers over `(B*M)` waveforms.
+    `mode='conv1d'` is retained for loading legacy v2.x checkpoints.
+    """
+
+    def __init__(self, out_dim: int, mode: str = "mlp") -> None:
         super().__init__()
-        self.conv = nn.Sequential(
-            nn.Conv1d(1, 24, kernel_size=5, padding=2),
-            nn.SiLU(),
-            nn.Conv1d(24, 48, kernel_size=5, stride=2, padding=2),
-            nn.SiLU(),
-            nn.Conv1d(48, 64, kernel_size=3, stride=2, padding=1),
-            nn.SiLU(),
-            nn.AdaptiveAvgPool1d(2),
-        )
-        self.proj = nn.Sequential(
-            nn.Linear(64 * 2 + 1, out_dim),
-            nn.SiLU(),
-            nn.Linear(out_dim, out_dim),
-        )
+        self.mode = mode
+        if mode == "conv1d":
+            self.conv: nn.Module | None = nn.Sequential(
+                nn.Conv1d(1, 24, kernel_size=5, padding=2),
+                nn.SiLU(),
+                nn.Conv1d(24, 48, kernel_size=5, stride=2, padding=2),
+                nn.SiLU(),
+                nn.Conv1d(48, 64, kernel_size=3, stride=2, padding=1),
+                nn.SiLU(),
+                nn.AdaptiveAvgPool1d(2),
+            )
+            self.proj = nn.Sequential(
+                nn.Linear(64 * 2 + 1, out_dim),
+                nn.SiLU(),
+                nn.Linear(out_dim, out_dim),
+            )
+        else:
+            self.conv = None
+            hidden = max(128, out_dim * 2)
+            self.proj = nn.Sequential(
+                nn.Linear(32 + 1, hidden),
+                RMSNorm(hidden),
+                nn.SiLU(),
+                nn.Linear(hidden, out_dim),
+            )
 
     def forward(self, eic_patches: torch.Tensor, dqs: torch.Tensor) -> torch.Tensor:
         # eic_patches: (B, M, 32), dqs: (B, M)
-        b, m, length = eic_patches.shape
-        x = eic_patches.reshape(b * m, 1, length)
-        h = self.conv(x).reshape(b, m, -1)
-        h = torch.cat([h, dqs.unsqueeze(-1)], dim=-1)
-        return self.proj(h)
+        if self.conv is not None:
+            b, m, length = eic_patches.shape
+            x = eic_patches.reshape(b * m, 1, length)
+            h = self.conv(x).reshape(b, m, -1)
+            h = torch.cat([h, dqs.unsqueeze(-1)], dim=-1)
+            return self.proj(h)
+        return self.proj(torch.cat([eic_patches, dqs.unsqueeze(-1)], dim=-1))
 
 
 class ContinuousPhysicsTokenizer(nn.Module):
@@ -182,7 +202,7 @@ class ContinuousPhysicsTokenizer(nn.Module):
         rt_freqs = torch.exp(torch.linspace(math.log(1.0), math.log(32.0), cfg.n_rt_freqs))
         self.register_buffer("rt_freqs", rt_freqs, persistent=True)
         self.rt_proj = nn.Sequential(nn.Linear(2 * cfg.n_rt_freqs + 1, d // 4), nn.SiLU(), nn.Linear(d // 4, d // 4))
-        self.shape_enc = EICShapeEncoder(d // 4)
+        self.shape_enc = EICShapeEncoder(d // 4, mode=cfg.eic_encoder)
         self.iso_proj = nn.Sequential(nn.Linear(cfg.iso_dim, d // 4), nn.SiLU(), nn.Linear(d // 4, d // 4))
         self.abund_proj = nn.Sequential(nn.Linear(2, d // 4), nn.SiLU(), nn.Linear(d // 4, d // 4))
         self.mask_abund_token = nn.Parameter(torch.zeros(1, 1, d // 4))
@@ -289,14 +309,15 @@ class SetTransformerBlock(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        # Passing attn_mask=None when all tokens are valid unlocks hardware FlashAttention-2 on CUDA!
+        # Passing attn_mask=None & dropout_p=0.0 unlocks the fastest hardware FlashAttention-2 kernel!
+        # Regularization is preserved via resid_drop and SwiGLU FFN dropout (LLaMA-3 / nanochat standard).
         attn_mask = None if all_valid else key_valid_mask[:, None, None, :]
         out = F.scaled_dot_product_attention(
             q,
             k,
             v,
             attn_mask=attn_mask,
-            dropout_p=self.dropout if self.training else 0.0,
+            dropout_p=0.0,
         )
         out = out.transpose(1, 2).reshape(b, seq_len, d)
         x = x + self.resid_drop(self.out_proj(out))

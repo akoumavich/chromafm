@@ -983,6 +983,72 @@ def test_qc_standard_mix_sanitization_and_l3_backward(tmp_path: Path) -> None:
     assert feat.grad is not None and torch.isfinite(feat.grad).all() and float(feat.grad.abs().sum().item()) > 0.0
 
 
+def test_fast_mlp_eic_encoder_and_length_bucketed_sampling() -> None:
+    """Verify fast MLP EICShapeEncoder, legacy conv1d compatibility, and length-bucketed FlashAttention batches."""
+    torch = pytest.importorskip("torch")
+
+    from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
+    from chromafm.model.dataset import ChromaFMDataset, StudyAwareBatchSampler, make_collate_fn
+    from chromafm.model.tokenizer import SampleFeatureTokens
+
+    for mode in ("mlp", "conv1d"):
+        cfg = ChromaFMConfig.preset("tiny", ms2_embed_dim=16, n_studies_adv=8, iso_dim=12)
+        cfg.eic_encoder = mode
+        m = ChromaFMModel(cfg)
+        out = m(
+            mz=torch.linspace(150.0, 500.0, 14).unsqueeze(0).repeat(2, 1),
+            kmd=torch.zeros(2, 14),
+            relative_rt=torch.linspace(0.1, 0.9, 14).unsqueeze(0).repeat(2, 1),
+            abundance=torch.randn(2, 14),
+            dqs=torch.full((2, 14), 0.9),
+            eic_patches=torch.rand(2, 14, 32),
+            iso_features=torch.zeros(2, 14, 12),
+            token_mask=torch.ones((2, 14), dtype=torch.bool),
+            analyzer_id=torch.zeros(2, dtype=torch.long),
+            polarity_id=torch.zeros(2, dtype=torch.long),
+            chrom_id=torch.zeros(2, dtype=torch.long),
+            all_valid=True,
+            compute_ms2=False,
+        )
+        assert out.sample_embedding.shape == (2, cfg.d_model)
+        assert torch.isfinite(out.sample_embedding).all()
+        out.sample_embedding.sum().backward()
+
+    # Build 6 full-length studies (14 tokens) and 4 short studies (6 tokens) -> buckets (6, 14)
+    samples: list[SampleFeatureTokens] = []
+    for s_i in range(10):
+        n_t = 14 if s_i < 6 else 6
+        for r_i in range(4):
+            samples.append(
+                SampleFeatureTokens(
+                    run_id=f"R{r_i}",
+                    study_id=f"ST{s_i}",
+                    assay_id="a0",
+                    unit_id=f"ST{s_i}__a0",
+                    mz=np.linspace(150.0, 400.0, n_t, dtype=np.float32),
+                    relative_rt=np.linspace(0.1, 0.9, n_t, dtype=np.float32),
+                    normalized_abundance=np.zeros(n_t, dtype=np.float32),
+                    dqs_score=np.ones(n_t, dtype=np.float32),
+                )
+            )
+    ds = ChromaFMDataset(samples)
+    sampler = StudyAwareBatchSampler(
+        ds, studies_per_batch=2, samples_per_study=4, batches_per_epoch=30, seed=7, full_token_threshold=14
+    )
+    collate = make_collate_fn(ds, mask_ratio=0.0, training=False, bucket_m_sizes=(6, 14))
+    seen_shapes: set[int] = set()
+    all_valid_cnt = 0
+    for idxs in sampler:
+        b = collate([ds[i] for i in idxs])
+        seen_shapes.add(int(b["mz"].shape[1]))
+        if bool(b["token_mask"].all().item()):
+            all_valid_cnt += 1
+    assert seen_shapes <= {6, 14}
+    assert 6 in seen_shapes and 14 in seen_shapes
+    assert all_valid_cnt == 30
+
+
+
 
 
 
