@@ -444,7 +444,15 @@ class ChromaFMModel(nn.Module):
         """Pool contextualized feature tokens into L2-normalized sample embedding h_bio (supports K>=1 pathway queries)."""
         dqs_bias = torch.log(torch.clamp(dqs, min=0.05)).unsqueeze(-1)  # (B, M, 1)
         gate_logits = self.pool_gate(z_feat) + dqs_bias  # (B, M, K)
-        gate_logits = gate_logits.masked_fill(~token_mask.unsqueeze(-1), -1e4)
+        eff_mask = token_mask
+        if self.training and self.cfg.dropout > 0.0 and token_mask.shape[1] >= 16:
+            # Randomly drop 15% of valid tokens during sample pooling (zero extra FLOPs!):
+            # prevents attention/pooling collapse onto 5-10 dominant peaks while keeping FlashAttention-2 dropout=0.0!
+            keep = torch.rand(token_mask.shape, device=token_mask.device) >= 0.15
+            cand = token_mask & keep
+            has_any = cand.any(dim=1, keepdim=True)
+            eff_mask = torch.where(has_any, cand, token_mask)
+        gate_logits = gate_logits.masked_fill(~eff_mask.unsqueeze(-1), -1e4)
         attn_w = F.softmax(gate_logits, dim=1)  # (B, M, K)
 
         if self.n_pool_queries == 1:

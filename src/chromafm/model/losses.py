@@ -34,7 +34,7 @@ class LossWeights:
     method_coral: float = 0.75
     within_study_phenotype: float = 1.0
     disjoint_view: float = 0.60
-    anticollapse: float = 0.90
+    anticollapse: float = 0.65
     temperature: float = 0.10
 
 
@@ -627,18 +627,11 @@ def sample_embedding_anticollapse_loss(
     if bool(distinct_pairs.any()):
         cos = (h @ h.T).clamp(-1.0, 1.0)
         sq_dist = 2.0 - 2.0 * cos
-        unif_global = torch.log(torch.exp(-2.0 * sq_dist[distinct_pairs]).mean().clamp(min=1e-8)) + 4.0
-        within_distinct = distinct_pairs & same_study
-        if bool(within_distinct.any()):
-            # Keep exact 50/50 global-vs-within-study balance invariant to studies_per_batch (2, 4, 8...)
-            unif_within = torch.log(torch.exp(-2.0 * sq_dist[within_distinct]).mean().clamp(min=1e-8)) + 4.0
-            unif_loss = 0.5 * unif_global + 0.5 * unif_within
-        else:
-            unif_loss = unif_global
+        unif_loss = torch.log(torch.exp(-2.0 * sq_dist[distinct_pairs]).mean().clamp(min=1e-8)) + 4.0
     else:
         unif_loss = h.sum() * 0.0
 
-    return 2.0 * mean_loss + 0.8 * unif_loss + 0.24 * cov_loss
+    return 2.0 * mean_loss + 0.8 * unif_loss + 0.16 * cov_loss
 
 
 class ChromaFMMultiTaskLoss(nn.Module):

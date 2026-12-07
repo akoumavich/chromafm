@@ -300,7 +300,18 @@ def main() -> None:
     parser.add_argument("--output-dir", default="/tmp/chromafm_phase2_run", help="Local checkpoint & log directory.")
     parser.add_argument("--s3-checkpoint-prefix", default=None, help=f"Optional S3 prefix (e.g. {DEFAULT_S3_CKPT}/run1).")
     parser.add_argument("--preset", default="small", choices=["tiny", "small", "base", "large"])
-    parser.add_argument("--max-tokens", type=int, default=1024, help="Max compound/feature tokens per sample.")
+    parser.add_argument("--max-tokens", type=int, default=1024, help="Max compound/feature tokens stored in shards.")
+    parser.add_argument(
+        "--train-max-tokens",
+        type=int,
+        default=0,
+        help="Optional fast progressive-resolution token cap during training (e.g. 510) reusing cached max-tokens shards (0=same as --max-tokens).",
+    )
+    parser.add_argument(
+        "--init-from",
+        default=None,
+        help="Optional local or s3:// checkpoint path to initialize model weights (e.g. for 510->1022 progressive polish).",
+    )
     parser.add_argument("--min-dqs", type=float, default=0.35, help="Minimum DQS filter to drop Orbitrap/TOF grass.")
     parser.add_argument("--no-dedup-compounds", action="store_true", help="Disable compound-level group_id deduplication (keep raw ions).")
     parser.add_argument("--epochs", type=int, default=20)
@@ -471,6 +482,22 @@ def main() -> None:
     )
     cfg.n_pool_queries = max(1, int(args.n_pool_queries))
     raw_model = ChromaFMModel(cfg).to(device)
+    if args.init_from:
+        init_src = Path(args.cache_dir) / "_init_from.pt" if str(args.init_from).startswith("s3://") else Path(args.init_from)
+        if str(args.init_from).startswith("s3://") and is_main:
+            from chromafm.corpus.worker import s3_download_file
+
+            init_src.parent.mkdir(parents=True, exist_ok=True)
+            s3_download_file(str(args.init_from), init_src)
+        if is_ddp:
+            dist.barrier()
+        init_ckpt = torch.load(init_src, map_location="cpu", weights_only=False)
+        missing, unexpected = raw_model.load_state_dict(init_ckpt["model_state_dict"], strict=False)
+        if is_main:
+            print(
+                f"Initialized weights from {args.init_from} (missing={len(missing)}, unexpected={len(unexpected)})",
+                flush=True,
+            )
     n_params = sum(p.numel() for p in raw_model.parameters() if p.requires_grad)
     if is_main:
         print(
@@ -478,8 +505,9 @@ def main() -> None:
             f"ms2_dim={ms2_dim} | iso_dim={iso_dim} | pool_queries={cfg.n_pool_queries}",
             flush=True,
         )
-    rem = (args.max_tokens + 2) % 8
-    padded_m = args.max_tokens if rem == 0 else args.max_tokens + (8 - rem)
+    train_m = int(args.train_max_tokens) if int(args.train_max_tokens) > 0 else int(args.max_tokens)
+    rem = (train_m + 2) % 8
+    padded_m = train_m if rem == 0 else train_m + (8 - rem)
 
     if args.compile and device.type == "cuda":
         if "CPATH" not in os.environ:
@@ -540,7 +568,8 @@ def main() -> None:
             ms2_embed_dim=ms2_dim,
             alignment_cluster_map=align_cluster_map,
             training=True,
-            fixed_max_m=args.max_tokens if args.compile else None,
+            fixed_max_m=train_m if args.compile else None,
+            truncate_m=train_m if train_m < args.max_tokens else None,
         ),
         num_workers=nw,
         pin_memory=device.type == "cuda",

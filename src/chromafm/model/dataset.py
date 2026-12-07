@@ -1138,15 +1138,20 @@ def make_collate_fn(
     training: bool = True,
     fixed_max_m: int | None = None,
     bucket_m_sizes: tuple[int, ...] | None = None,
+    truncate_m: int | None = None,
 ):
     """Build a fast PyTorch DataLoader collate_fn with sparse MS2 transfer and 8-aligned seq_len."""
     # Cache per-(unit_id, run_id) alignment cluster ID arrays so string dict lookups happen ONCE.
     align_cache: dict[tuple[str, str], torch.Tensor] = {}
     sorted_buckets = tuple(sorted(bucket_m_sizes)) if bucket_m_sizes else ()
+    trunc_cap = int(truncate_m) if (truncate_m is not None and truncate_m > 0) else None
 
     def _collate(batch: list[SampleFeatureTokens]) -> dict[str, torch.Tensor]:
         b = len(batch)
-        raw_max_m = max(max(int(s.mz.shape[0]) for s in batch), 1)
+        raw_max_m = max(
+            max((min(int(s.mz.shape[0]), trunc_cap) if trunc_cap is not None else int(s.mz.shape[0])) for s in batch),
+            1,
+        )
         if sorted_buckets:
             picked_m = sorted_buckets[-1]
             for bm in sorted_buckets:
@@ -1191,17 +1196,18 @@ def make_collate_fn(
         is_qc = torch.zeros(b, dtype=torch.bool)
 
         for i, s in enumerate(batch):
-            m = int(s.mz.shape[0])
-            mz[i, :m] = torch.from_numpy(s.mz.astype(np.float32, copy=False))
+            m_full = int(s.mz.shape[0])
+            m = min(m_full, trunc_cap) if trunc_cap is not None else m_full
+            mz[i, :m] = torch.from_numpy(s.mz[:m].astype(np.float32, copy=False))
             if s.kmd is not None:
-                kmd[i, :m] = torch.from_numpy(s.kmd.astype(np.float32, copy=False))
-            rel_rt[i, :m] = torch.from_numpy(s.relative_rt.astype(np.float32, copy=False))
-            abund[i, :m] = torch.from_numpy(s.normalized_abundance.astype(np.float32, copy=False))
-            dqs[i, :m] = torch.from_numpy(s.dqs_score.astype(np.float32, copy=False))
-            if s.eic_patches is not None and s.eic_patches.shape == (m, 32):
-                eic[i, :m] = torch.from_numpy(s.eic_patches.astype(np.float32, copy=False))
-            if s.isotope_features is not None and s.isotope_features.shape == (m, iso_dim):
-                iso[i, :m] = torch.from_numpy(s.isotope_features.astype(np.float32, copy=False))
+                kmd[i, :m] = torch.from_numpy(s.kmd[:m].astype(np.float32, copy=False))
+            rel_rt[i, :m] = torch.from_numpy(s.relative_rt[:m].astype(np.float32, copy=False))
+            abund[i, :m] = torch.from_numpy(s.normalized_abundance[:m].astype(np.float32, copy=False))
+            dqs[i, :m] = torch.from_numpy(s.dqs_score[:m].astype(np.float32, copy=False))
+            if s.eic_patches is not None and s.eic_patches.ndim == 2 and s.eic_patches.shape[0] >= m and s.eic_patches.shape[1] == 32:
+                eic[i, :m] = torch.from_numpy(s.eic_patches[:m].astype(np.float32, copy=False))
+            if s.isotope_features is not None and s.isotope_features.ndim == 2 and s.isotope_features.shape[0] >= m and s.isotope_features.shape[1] == iso_dim:
+                iso[i, :m] = torch.from_numpy(s.isotope_features[:m].astype(np.float32, copy=False))
             token_mask[i, :m] = True
 
             if training and mask_ratio > 0.0 and m > 0:
@@ -1217,9 +1223,15 @@ def make_collate_fn(
             if s.ms2_sparse_idx is not None and s.ms2_sparse_vals is not None and s.ms2_sparse_idx.size > 0:
                 if int(s.ms2_sparse_vals.shape[1]) == ms2_embed_dim:
                     t_idx = torch.from_numpy(s.ms2_sparse_idx.astype(np.int64, copy=False))
-                    ms2_b_parts.append(torch.full((t_idx.numel(),), i, dtype=torch.long))
-                    ms2_t_parts.append(t_idx)
-                    ms2_v_parts.append(torch.from_numpy(s.ms2_sparse_vals.astype(np.float16, copy=False)))
+                    vals_t = torch.from_numpy(s.ms2_sparse_vals.astype(np.float16, copy=False))
+                    if m < m_full:
+                        keep_ms2 = t_idx < m
+                        t_idx = t_idx[keep_ms2]
+                        vals_t = vals_t[keep_ms2]
+                    if t_idx.numel() > 0:
+                        ms2_b_parts.append(torch.full((t_idx.numel(),), i, dtype=torch.long))
+                        ms2_t_parts.append(t_idx)
+                        ms2_v_parts.append(vals_t)
             elif s.paired_ms2_embeddings is not None and s.paired_ms2_mask is not None:
                 if int(s.paired_ms2_embeddings.shape[1]) == ms2_embed_dim:
                     nz = np.flatnonzero(s.paired_ms2_mask[:m])
