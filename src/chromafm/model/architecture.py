@@ -35,6 +35,7 @@ class ChromaFMConfig:
     use_signed_abundance_pooling: bool = True
     n_pool_queries: int = 8
     eic_encoder: str = "mlp"
+    dino_prototypes: int = 512
 
     @classmethod
     def preset(
@@ -76,6 +77,7 @@ class ChromaFMOutput:
     study_logits: torch.Tensor  # (B, n_studies_adv), adversarial study logits via GRL
     polarity_logits: torch.Tensor | None = None  # (B, n_pol), adversarial polarity logits via GRL
     chrom_logits: torch.Tensor | None = None  # (B, n_chrom), adversarial chromatography logits via GRL
+    dino_logits: torch.Tensor | None = None  # (B, K_proto), cosine prototype logits for dIon/DINO pretraining
 
 
 class _GradientReversalFn(torch.autograd.Function):
@@ -325,6 +327,25 @@ class SetTransformerBlock(nn.Module):
         return x
 
 
+class DINOHead(nn.Module):
+    """DINOv2/dIon unit-norm cosine prototype projection head (pretraining only; zero inference cost)."""
+
+    def __init__(self, in_dim: int, out_dim: int = 512, hidden_dim: int | None = None, bottleneck_dim: int = 128) -> None:
+        super().__init__()
+        hid = hidden_dim or max(256, in_dim * 2)
+        self.mlp = nn.Sequential(
+            nn.Linear(in_dim, hid),
+            nn.GELU(),
+            nn.Linear(hid, bottleneck_dim),
+        )
+        self.prototypes = nn.Linear(bottleneck_dim, out_dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        z = F.normalize(self.mlp(x.float()), p=2, dim=-1)
+        w = F.normalize(self.prototypes.weight.float(), p=2, dim=-1)
+        return F.linear(z, w)
+
+
 class ChromaFMModel(nn.Module):
     """Unified Dual-Level Continuous-Token Set Transformer for LC-MS1 metabolomics."""
 
@@ -387,6 +408,9 @@ class ChromaFMModel(nn.Module):
             nn.SiLU(),
             nn.Dropout(cfg.dropout),
             nn.Linear(d // 2, len(CHROMATOGRAPHY_VOCAB) + 2),
+        )
+        self.dino_head: DINOHead | None = (
+            DINOHead(d, out_dim=int(cfg.dino_prototypes)) if int(cfg.dino_prototypes) > 0 else None
         )
 
     def encode_backbone(
@@ -552,6 +576,7 @@ class ChromaFMModel(nn.Module):
         study_logits = self.study_adversary(h_rev)
         polarity_logits = self.polarity_adversary(h_rev)
         chrom_logits = self.chrom_adversary(h_rev)
+        dino_logits = self.dino_head(h_bio) if self.dino_head is not None else None
 
         return ChromaFMOutput(
             feature_embeddings=z_feat,
@@ -561,4 +586,5 @@ class ChromaFMModel(nn.Module):
             study_logits=study_logits,
             polarity_logits=polarity_logits,
             chrom_logits=chrom_logits,
+            dino_logits=dino_logits,
         )

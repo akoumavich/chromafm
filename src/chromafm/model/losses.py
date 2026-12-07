@@ -33,7 +33,7 @@ class LossWeights:
     study_adversary: float = 0.12
     method_coral: float = 0.75
     within_study_phenotype: float = 1.0
-    disjoint_view: float = 0.60
+    disjoint_view: float = 0.80
     anticollapse: float = 0.65
     temperature: float = 0.10
 
@@ -634,12 +634,105 @@ def sample_embedding_anticollapse_loss(
     return 2.0 * mean_loss + 0.8 * unif_loss + 0.16 * cov_loss
 
 
+@torch.no_grad()
+def _sinkhorn_knopp_teacher_probs(
+    teacher_logits: torch.Tensor,
+    *,
+    center: torch.Tensor | None = None,
+    teacher_temp: float = 0.05,
+    n_iters: int = 3,
+) -> torch.Tensor:
+    """DINOv2 Sinkhorn-Knopp + EMA centering producing collapse-free teacher target probabilities `(B, K)`."""
+    t = teacher_logits.float()
+    if center is not None:
+        t = t - center.to(device=t.device, dtype=t.dtype)
+    t = t / max(teacher_temp, 1e-3)
+    t = t - t.max(dim=-1, keepdim=True).values
+    q = torch.exp(t).clamp(min=1e-12)  # (B, K)
+
+    use_ddp = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+    k_dim = float(q.shape[1])
+    b_global = float(q.shape[0] * (dist.get_world_size() if use_ddp else 1))
+
+    # Normalize total mass to 1 across global batch before alternating Sinkhorn projections
+    tot = q.sum()
+    if use_ddp:
+        dist.all_reduce(tot)
+    q = q / tot.clamp(min=1e-12)
+
+    for _ in range(max(1, int(n_iters))):
+        # 1. Column normalization: equal prototype marginal load (1 / K) across all samples
+        col_sum = q.sum(dim=0, keepdim=True)
+        if use_ddp:
+            dist.all_reduce(col_sum)
+        q = q / (col_sum.clamp(min=1e-12) * k_dim)
+        # 2. Row normalization: each sample sums to 1 / B_global
+        row_sum = q.sum(dim=1, keepdim=True)
+        q = q / (row_sum.clamp(min=1e-12) * b_global)
+
+    # Rescale each row to a valid probability distribution summing to 1.0
+    return q / q.sum(dim=1, keepdim=True).clamp(min=1e-12)
+
+
+def dino_self_distillation_loss(
+    student_logits_views: list[torch.Tensor],
+    teacher_logits: torch.Tensor,
+    *,
+    student_h_views: list[torch.Tensor] | None = None,
+    teacher_h: torch.Tensor | None = None,
+    center: torch.Tensor | None = None,
+    student_temp: float = 0.10,
+    teacher_temp: float = 0.05,
+    latent_cos_weight: float = 0.35,
+) -> torch.Tensor:
+    """L7-dIon: DINOv2 / dIon self-distillation from clean EMA teacher to partial/noisy chemical student crops.
+
+    Uses Sinkhorn-Knopp + EMA centering (zero negative pairs -> never pushes healthy peers apart!) and
+    subtracts teacher entropy H(P_t) so the prototype term is exact KL(P_t || P_s) >= 0.
+    Optionally adds a direct latent cosine anchor aligning student crop h_bio to the clean teacher h_bio.
+    """
+    if not student_logits_views:
+        return teacher_logits.sum() * 0.0
+
+    p_t = _sinkhorn_knopp_teacher_probs(teacher_logits.detach(), center=center, teacher_temp=teacher_temp)
+    h_t_ent = -(p_t * torch.log(p_t.clamp(min=1e-12))).sum(dim=-1)  # (B,)
+
+    kl_parts: list[torch.Tensor] = []
+    for s_log in student_logits_views:
+        log_p_s = F.log_softmax(s_log.float() / max(student_temp, 1e-3), dim=-1)
+        ce = -(p_t * log_p_s).sum(dim=-1)
+        kl_parts.append((ce - h_t_ent).clamp(min=0.0).mean())
+    l_kl = torch.stack(kl_parts).mean()
+
+    if student_h_views and teacher_h is not None and latent_cos_weight > 0.0:
+        ht = teacher_h.detach().float()
+        cos_parts = [(1.0 - (hs.float() * ht).sum(dim=-1)).mean() for hs in student_h_views]
+        l_cos = torch.stack(cos_parts).mean()
+        return (l_kl + latent_cos_weight * l_cos).to(dtype=student_logits_views[0].dtype)
+    return l_kl.to(dtype=student_logits_views[0].dtype)
+
+
 class ChromaFMMultiTaskLoss(nn.Module):
     """Combined Phase 2 loss module returning (total_loss, scalar_metrics)."""
 
-    def __init__(self, weights: LossWeights | None = None) -> None:
+    def __init__(self, weights: LossWeights | None = None, *, dino_center_momentum: float = 0.90) -> None:
         super().__init__()
         self.w = weights or LossWeights()
+        self.dino_center_momentum = float(dino_center_momentum)
+        self._dino_center: torch.Tensor | None = None
+
+    @torch.no_grad()
+    def _update_dino_center(self, teacher_logits: torch.Tensor) -> torch.Tensor:
+        batch_mean = teacher_logits.detach().float().mean(dim=0, keepdim=True)
+        if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+            dist.all_reduce(batch_mean)
+            batch_mean = batch_mean / float(dist.get_world_size())
+        if self._dino_center is None or self._dino_center.shape != batch_mean.shape or self._dino_center.device != batch_mean.device:
+            self._dino_center = batch_mean.clone()
+        else:
+            m = self.dino_center_momentum
+            self._dino_center.mul_(m).add_(batch_mean, alpha=1.0 - m)
+        return self._dino_center
 
     def forward(
         self,
@@ -662,6 +755,10 @@ class ChromaFMMultiTaskLoss(nn.Module):
         mz: torch.Tensor | None = None,
         h_view_a: torch.Tensor | None = None,
         h_view_b: torch.Tensor | None = None,
+        dino_student_logits_a: torch.Tensor | None = None,
+        dino_student_logits_b: torch.Tensor | None = None,
+        dino_teacher_logits: torch.Tensor | None = None,
+        dino_teacher_h: torch.Tensor | None = None,
         polarity_id: torch.Tensor | None = None,
         chrom_id: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
@@ -713,17 +810,35 @@ class ChromaFMMultiTaskLoss(nn.Module):
             temperature=self.w.temperature,
         )
         if h_view_a is not None and h_view_b is not None:
-            l_view = disjoint_view_contrastive_loss(
-                h_view_a,
-                h_view_b,
-                study_int_ids,
-                assay_int_ids,
-                biospecimen_int_ids,
-                is_pooled_qc,
-                phenotype_int_ids=phenotype_int_ids,
-                temperature=self.w.temperature,
-            )
-            # Combine main + disjoint views (3B samples!) for rock-solid covariance estimation
+            if (
+                dino_teacher_logits is not None
+                and dino_student_logits_a is not None
+                and dino_student_logits_b is not None
+            ):
+                center = self._dino_center
+                l_view = dino_self_distillation_loss(
+                    [dino_student_logits_a, dino_student_logits_b],
+                    dino_teacher_logits,
+                    student_h_views=[h_view_a, h_view_b],
+                    teacher_h=dino_teacher_h,
+                    center=center,
+                    student_temp=0.10,
+                    teacher_temp=0.05,
+                    latent_cos_weight=0.35,
+                )
+                self._update_dino_center(dino_teacher_logits)
+            else:
+                l_view = disjoint_view_contrastive_loss(
+                    h_view_a,
+                    h_view_b,
+                    study_int_ids,
+                    assay_int_ids,
+                    biospecimen_int_ids,
+                    is_pooled_qc,
+                    phenotype_int_ids=phenotype_int_ids,
+                    temperature=self.w.temperature,
+                )
+            # Combine main + crop views (3B samples!) for rock-solid covariance estimation
             h_reg = torch.cat([out.sample_embedding, h_view_a, h_view_b], dim=0)
             s_reg = torch.cat([study_int_ids, study_int_ids, study_int_ids], dim=0)
             q_reg = torch.cat([is_pooled_qc, is_pooled_qc, is_pooled_qc], dim=0)

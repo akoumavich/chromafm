@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import json
 import math
 import os
@@ -293,6 +294,109 @@ def _gather_disjoint_views(
     return view_batch, all_valid_parent
 
 
+def _dion_crop_len(m: int) -> int:
+    """Compute 8-aligned dIon chemical-crop length (~38% of m; e.g. 1022 -> 382 -> seq_len 384)."""
+    target = max(6, int(round(m * 0.375)))
+    if target <= 6:
+        return max(1, min(m, target))
+    c = ((target + 2) // 8) * 8 - 2
+    return max(6, min(m, c))
+
+
+def _gather_dion_views(
+    batch_dev: dict[str, torch.Tensor],
+    *,
+    all_valid_parent: bool,
+    abund_jitter_std: float = 0.25,
+    chimeric_swap_prob: float = 0.10,
+) -> tuple[dict[str, torch.Tensor], bool]:
+    """Build two dIon-inspired LC-MS1 chemical student crops stacked into `(2B, m_crop)`:
+
+    - View A (Modality-Withheld Partial Crop): 50% random subset + 50% contiguous RT/m/z chemical
+      band with `[MODALITY]` zeroed out (prevents modality shortcuts, inspired by dIon's
+      precursor-withheld partial spectrum).
+    - View B (Drift-Noisy & Chimeric Crop): random subset with batch-drift abundance jitter +
+      10% chimeric background-ion swaps from another run (inspired by dIon's spectrum mixture).
+    """
+    mz = batch_dev["mz"]
+    rt = batch_dev["relative_rt"]
+    tmask = batch_dev["token_mask"]
+    dev = mz.device
+    b, m = mz.shape
+    m_crop = _dion_crop_len(m)
+
+    # View A indices: even rows = random subset, odd rows = contiguous RT or m/z band
+    rand_a = torch.rand((b, m), device=dev, dtype=torch.float32) + (~tmask).float() * 2.0
+    idx_rand_a = torch.argsort(rand_a, dim=1)[:, :m_crop]
+
+    use_rt_band = (torch.rand((b, 1), device=dev) < 0.5).expand(b, m)
+    band_key = torch.where(use_rt_band, rt.float(), mz.float() / 1000.0)
+    band_key = band_key + (~tmask).float() * 1e6
+    sorted_band = torch.argsort(band_key, dim=1)
+    n_valid = tmask.long().sum(dim=1).clamp(min=1)
+    max_start = (n_valid - m_crop).clamp(min=0)
+    starts = (torch.rand(b, device=dev) * (max_start.float() + 1.0)).long().clamp(max=max(0, m - m_crop))
+    offsets = starts.unsqueeze(1) + torch.arange(m_crop, device=dev).unsqueeze(0)
+    idx_band_a = torch.gather(sorted_band, 1, offsets.clamp(max=m - 1))
+
+    odd_rows = (torch.arange(b, device=dev) % 2 == 1).unsqueeze(1)
+    idx_a = torch.where(odd_rows, idx_band_a, idx_rand_a)
+
+    # View B indices: independent random subset
+    rand_b = torch.rand((b, m), device=dev, dtype=torch.float32) + (~tmask).float() * 2.0
+    idx_b = torch.argsort(rand_b, dim=1)[:, :m_crop]
+
+    def _g2(t: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+        return torch.gather(t, 1, idx)
+
+    def _g3(t: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+        return torch.gather(t, 1, idx.unsqueeze(-1).expand(-1, -1, t.shape[-1]))
+
+    # Gather View A (clean partial subset, modality withheld -> 0)
+    mz_a, kmd_a, rt_a = _g2(mz, idx_a), _g2(batch_dev["kmd"], idx_a), _g2(rt, idx_a)
+    ab_a, dqs_a, tm_a = _g2(batch_dev["abundance"], idx_a), _g2(batch_dev["dqs"], idx_a), _g2(tmask, idx_a)
+    eic_a, iso_a = _g3(batch_dev["eic_patches"], idx_a), _g3(batch_dev["iso_features"], idx_a)
+
+    # Gather View B (drift-noisy + 10% chimeric background-ion swaps from cyclic-shifted run)
+    mz_b, kmd_b, rt_b = _g2(mz, idx_b), _g2(batch_dev["kmd"], idx_b), _g2(rt, idx_b)
+    ab_b, dqs_b, tm_b = _g2(batch_dev["abundance"], idx_b), _g2(batch_dev["dqs"], idx_b), _g2(tmask, idx_b)
+    eic_b, iso_b = _g3(batch_dev["eic_patches"], idx_b), _g3(batch_dev["iso_features"], idx_b)
+
+    if b >= 2 and chimeric_swap_prob > 0.0:
+        donor_tm = torch.roll(tm_b, shifts=1, dims=0)
+        swap = (torch.rand((b, m_crop), device=dev) < chimeric_swap_prob) & tm_b & donor_tm
+        swap3 = swap.unsqueeze(-1)
+        mz_b = torch.where(swap, torch.roll(mz_b, 1, dims=0), mz_b)
+        kmd_b = torch.where(swap, torch.roll(kmd_b, 1, dims=0), kmd_b)
+        rt_b = torch.where(swap, torch.roll(rt_b, 1, dims=0), rt_b)
+        ab_b = torch.where(swap, torch.roll(ab_b, 1, dims=0), ab_b)
+        dqs_b = torch.where(swap, torch.roll(dqs_b, 1, dims=0), dqs_b)
+        eic_b = torch.where(swap3, torch.roll(eic_b, 1, dims=0), eic_b)
+        iso_b = torch.where(swap3, torch.roll(iso_b, 1, dims=0), iso_b)
+
+    if abund_jitter_std > 0.0:
+        ab_b = ab_b + torch.randn_like(ab_b) * (abund_jitter_std * tm_b.to(dtype=ab_b.dtype))
+
+    zeros_b = torch.zeros_like(batch_dev["analyzer_id"])
+    tm_2b = torch.cat([tm_a, tm_b], dim=0)
+    v_all_valid = True if all_valid_parent else bool(tm_2b.all().item())
+    view_batch = {
+        "mz": torch.cat([mz_a, mz_b], dim=0),
+        "kmd": torch.cat([kmd_a, kmd_b], dim=0),
+        "relative_rt": torch.cat([rt_a, rt_b], dim=0),
+        "abundance": torch.cat([ab_a, ab_b], dim=0),
+        "dqs": torch.cat([dqs_a, dqs_b], dim=0),
+        "eic_patches": torch.cat([eic_a, eic_b], dim=0),
+        "iso_features": torch.cat([iso_a, iso_b], dim=0),
+        "token_mask": tm_2b,
+        # View A: modality withheld (0 = unknown); View B: original modality preserved
+        "analyzer_id": torch.cat([zeros_b, batch_dev["analyzer_id"]], dim=0),
+        "polarity_id": torch.cat([zeros_b, batch_dev["polarity_id"]], dim=0),
+        "chrom_id": torch.cat([zeros_b, batch_dev["chrom_id"]], dim=0),
+    }
+    return view_batch, v_all_valid
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Pretrain ChromaFM Phase 2 Foundation Model on L4 GPU or CPU.")
     parser.add_argument("--corpus", default=DEFAULT_S3_CORPUS, help="Local corpus dir or s3://.../corpus prefix.")
@@ -324,8 +428,14 @@ def main() -> None:
     parser.add_argument("--mask-ratio", type=float, default=0.15)
     parser.add_argument("--grl-max", type=float, default=0.15, help="Max GRL study-adversary lambda (kept gentle to preserve subject identity).")
     parser.add_argument("--n-pool-queries", type=int, default=8, help="Number of learned multi-pathway sample pooling queries.")
-    parser.add_argument("--l7-every", type=int, default=3, help="Run L7 disjoint-half view pass every N steps (0=disable; default 3 for ~23s epochs).")
-    parser.add_argument("--no-disjoint-views", action="store_true", help="Disable L7 disjoint-compound-half self-supervision.")
+    parser.add_argument(
+        "--l7-mode",
+        default="dino",
+        choices=["dino", "infonce", "off"],
+        help="Self-supervised chemical-crop L7 mode: 'dino' (dIon EMA teacher + Sinkhorn-Knopp), 'infonce', or 'off'.",
+    )
+    parser.add_argument("--l7-every", type=int, default=2, help="Run L7 chemical-crop pass every N steps (0=disable).")
+    parser.add_argument("--no-disjoint-views", action="store_true", help="Disable L7 chemical-crop self-supervision (alias for --l7-mode off).")
     parser.add_argument("--eval-every", type=int, default=2, help="Run held-out validation every N epochs (always runs on epoch 1 & last).")
     parser.add_argument("--num-workers", type=int, default=2, help="DataLoader worker processes (with persistent LRU cache).")
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile kernel fusion on CUDA.")
@@ -480,7 +590,9 @@ def main() -> None:
         n_studies_adv=max(64, len(train_ds.study_to_int) + 16),
         iso_dim=iso_dim,
     )
+    l7_mode = "off" if (args.no_disjoint_views or args.l7_every <= 0) else str(args.l7_mode)
     cfg.n_pool_queries = max(1, int(args.n_pool_queries))
+    cfg.dino_prototypes = 512 if l7_mode == "dino" else 0
     raw_model = ChromaFMModel(cfg).to(device)
     if args.init_from:
         init_src = Path(args.cache_dir) / "_init_from.pt" if str(args.init_from).startswith("s3://") else Path(args.init_from)
@@ -498,11 +610,23 @@ def main() -> None:
                 f"Initialized weights from {args.init_from} (missing={len(missing)}, unexpected={len(unexpected)})",
                 flush=True,
             )
+
+    teacher_model: ChromaFMModel | None = None
+    teacher_params: list[torch.Tensor] = []
+    student_params: list[torch.Tensor] = []
+    if l7_mode == "dino":
+        teacher_model = copy.deepcopy(raw_model).to(device)
+        teacher_model.eval()
+        for p in teacher_model.parameters():
+            p.requires_grad_(False)
+        teacher_params = list(teacher_model.parameters())
+        student_params = list(raw_model.parameters())
+
     n_params = sum(p.numel() for p in raw_model.parameters() if p.requires_grad)
     if is_main:
         print(
             f"ChromaFMModel ({args.preset}): {n_params / 1e6:.2f}M trainable parameters | "
-            f"ms2_dim={ms2_dim} | iso_dim={iso_dim} | pool_queries={cfg.n_pool_queries}",
+            f"ms2_dim={ms2_dim} | iso_dim={iso_dim} | pool_queries={cfg.n_pool_queries} | l7_mode={l7_mode}",
             flush=True,
         )
     train_m = int(args.train_max_tokens) if int(args.train_max_tokens) > 0 else int(args.max_tokens)
@@ -527,9 +651,10 @@ def main() -> None:
 
             return torch.compile(_call, dynamic=False)
 
-        use_l7 = (not args.no_disjoint_views) and args.l7_every > 0
         compile_lens = {padded_m}
-        if use_l7 and padded_m >= 16:
+        if l7_mode == "dino" and padded_m >= 16:
+            compile_lens.add(_dion_crop_len(padded_m))
+        elif l7_mode == "infonce" and padded_m >= 16:
             compile_lens.add(_disjoint_half_len(padded_m))
         raw_model._compiled_backbones = {m_len: _compile_static_bb(raw_model) for m_len in sorted(compile_lens)}  # type: ignore[attr-defined]
 
@@ -642,15 +767,43 @@ def main() -> None:
                     )
                     h_view_a: torch.Tensor | None = None
                     h_view_b: torch.Tensor | None = None
+                    dino_s_a: torch.Tensor | None = None
+                    dino_s_b: torch.Tensor | None = None
+                    dino_t_log: torch.Tensor | None = None
+                    dino_t_h: torch.Tensor | None = None
                     run_l7_step = (
-                        (not args.no_disjoint_views)
+                        l7_mode != "off"
                         and args.l7_every > 0
                         and (micro_step % args.l7_every == 0)
                         and batch_dev["mz"].shape[1] >= 16
                     )
                     if run_l7_step:
-                        v_dev, v_all_valid = _gather_disjoint_views(batch_dev, all_valid_parent=all_valid)
-                        # Call raw_model for the 2nd view in the same backward so DDP's reducer hook
+                        if l7_mode == "dino" and teacher_model is not None:
+                            # Clean full-run EMA teacher (no_grad, eval mode -> zero pool dropout, unmasked)
+                            with torch.no_grad():
+                                t_out = teacher_model(
+                                    mz=batch_dev["mz"],
+                                    kmd=batch_dev["kmd"],
+                                    relative_rt=batch_dev["relative_rt"],
+                                    abundance=batch_dev["abundance"],
+                                    dqs=batch_dev["dqs"],
+                                    eic_patches=batch_dev["eic_patches"],
+                                    iso_features=batch_dev["iso_features"],
+                                    token_mask=batch_dev["token_mask"],
+                                    analyzer_id=batch_dev["analyzer_id"],
+                                    polarity_id=batch_dev["polarity_id"],
+                                    chrom_id=batch_dev["chrom_id"],
+                                    abundance_mask=None,
+                                    grl_lambda=0.0,
+                                    all_valid=all_valid,
+                                    compute_ms2=False,
+                                )
+                                dino_t_log = t_out.dino_logits
+                                dino_t_h = t_out.sample_embedding
+                            v_dev, v_all_valid = _gather_dion_views(batch_dev, all_valid_parent=all_valid)
+                        else:
+                            v_dev, v_all_valid = _gather_disjoint_views(batch_dev, all_valid_parent=all_valid)
+                        # Call raw_model for the student crop views in the same backward so DDP's reducer hook
                         # triggers exactly once per micro-step while AllReducing the exact combined grad!
                         v_out = raw_model(
                             mz=v_dev["mz"],
@@ -670,6 +823,8 @@ def main() -> None:
                             compute_ms2=False,
                         )
                         h_view_a, h_view_b = v_out.sample_embedding.chunk(2, dim=0)
+                        if l7_mode == "dino" and v_out.dino_logits is not None:
+                            dino_s_a, dino_s_b = v_out.dino_logits.chunk(2, dim=0)
 
                     loss, m_dict = criterion(
                         out,
@@ -688,6 +843,10 @@ def main() -> None:
                         mz=batch_dev["mz"],
                         h_view_a=h_view_a,
                         h_view_b=h_view_b,
+                        dino_student_logits_a=dino_s_a,
+                        dino_student_logits_b=dino_s_b,
+                        dino_teacher_logits=dino_t_log,
+                        dino_teacher_h=dino_t_h,
                         polarity_id=batch_dev["polarity_id"],
                         chrom_id=batch_dev["chrom_id"],
                     )
@@ -699,6 +858,11 @@ def main() -> None:
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
                 opt_step += 1
+                if teacher_model is not None and teacher_params:
+                    prog_ema = opt_step / float(max(1, total_opt_steps))
+                    ema_m = 0.992 + (0.999 - 0.992) * 0.5 * (1.0 - math.cos(math.pi * prog_ema))
+                    with torch.no_grad():
+                        torch._foreach_lerp_(teacher_params, student_params, 1.0 - ema_m)
 
             for k, v in m_dict.items():
                 ep_metrics.setdefault(k, []).append(v)

@@ -1048,6 +1048,146 @@ def test_fast_mlp_eic_encoder_and_length_bucketed_sampling() -> None:
     assert all_valid_cnt == 30
 
 
+def test_dion_dino_head_sinkhorn_and_chemical_crops() -> None:
+    """Verify v3.0-dIon DINOHead, Sinkhorn-Knopp KL self-distillation, and modality-withheld/chimeric crops."""
+    torch = pytest.importorskip("torch")
+
+    import importlib.util
+
+    from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
+    from chromafm.model.losses import ChromaFMMultiTaskLoss, dino_self_distillation_loss
+
+    tp_path = Path(__file__).resolve().parents[1] / "scripts" / "train_phase2.py"
+    spec = importlib.util.spec_from_file_location("_train_phase2_mod", tp_path)
+    assert spec is not None and spec.loader is not None
+    tp_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tp_mod)
+    _dion_crop_len = tp_mod._dion_crop_len
+    _gather_dion_views = tp_mod._gather_dion_views
+
+    assert _dion_crop_len(1022) == 382
+    assert (_dion_crop_len(1022) + 2) % 8 == 0
+
+    torch.manual_seed(13)
+    cfg = ChromaFMConfig.preset("tiny", ms2_embed_dim=16, n_studies_adv=8, iso_dim=12)
+    cfg.dino_prototypes = 64
+    student = ChromaFMModel(cfg)
+    teacher = ChromaFMModel(cfg)
+    teacher.load_state_dict(student.state_dict())
+    teacher.eval()
+
+    b, m = 4, 30
+    batch = {
+        "mz": torch.linspace(120.0, 800.0, m).unsqueeze(0).repeat(b, 1),
+        "kmd": torch.zeros(b, m),
+        "relative_rt": torch.linspace(0.05, 0.95, m).unsqueeze(0).repeat(b, 1),
+        "abundance": torch.randn(b, m),
+        "dqs": torch.full((b, m), 0.9),
+        "eic_patches": torch.rand(b, m, 32),
+        "iso_features": torch.zeros(b, m, 12),
+        "token_mask": torch.ones((b, m), dtype=torch.bool),
+        "analyzer_id": torch.ones(b, dtype=torch.long),
+        "polarity_id": torch.ones(b, dtype=torch.long),
+        "chrom_id": torch.ones(b, dtype=torch.long),
+    }
+
+    v_dev, v_all = _gather_dion_views(batch, all_valid_parent=True)
+    m_crop = _dion_crop_len(m)
+    assert v_all is True
+    assert v_dev["mz"].shape == (2 * b, m_crop)
+    # View A must have modality withheld (0); View B preserves original modality (1)
+    assert bool((v_dev["analyzer_id"][:b] == 0).all().item())
+    assert bool((v_dev["polarity_id"][:b] == 0).all().item())
+    assert bool((v_dev["chrom_id"][:b] == 0).all().item())
+    assert bool((v_dev["polarity_id"][b:] == 1).all().item())
+
+    with torch.no_grad():
+        t_out = teacher(
+            mz=batch["mz"],
+            kmd=batch["kmd"],
+            relative_rt=batch["relative_rt"],
+            abundance=batch["abundance"],
+            dqs=batch["dqs"],
+            eic_patches=batch["eic_patches"],
+            iso_features=batch["iso_features"],
+            token_mask=batch["token_mask"],
+            analyzer_id=batch["analyzer_id"],
+            polarity_id=batch["polarity_id"],
+            chrom_id=batch["chrom_id"],
+            abundance_mask=None,
+            grl_lambda=0.0,
+            compute_ms2=False,
+        )
+    assert t_out.dino_logits is not None and t_out.dino_logits.shape == (b, 64)
+    assert float(t_out.dino_logits.abs().max().item()) <= 1.0001
+
+    s_out = student(
+        mz=v_dev["mz"],
+        kmd=v_dev["kmd"],
+        relative_rt=v_dev["relative_rt"],
+        abundance=v_dev["abundance"],
+        dqs=v_dev["dqs"],
+        eic_patches=v_dev["eic_patches"],
+        iso_features=v_dev["iso_features"],
+        token_mask=v_dev["token_mask"],
+        analyzer_id=v_dev["analyzer_id"],
+        polarity_id=v_dev["polarity_id"],
+        chrom_id=v_dev["chrom_id"],
+        abundance_mask=None,
+        grl_lambda=0.0,
+        compute_ms2=False,
+    )
+    assert s_out.dino_logits is not None
+    sa, sb = s_out.dino_logits.chunk(2, dim=0)
+    ha, hb = s_out.sample_embedding.chunk(2, dim=0)
+    l_dino = dino_self_distillation_loss([sa, sb], t_out.dino_logits, student_h_views=[ha, hb], teacher_h=t_out.sample_embedding)
+    assert torch.isfinite(l_dino) and float(l_dino.item()) >= 0.0
+    l_dino.backward()
+    assert student.dino_head is not None and student.dino_head.prototypes.weight.grad is not None
+    assert torch.isfinite(student.dino_head.prototypes.weight.grad).all()
+
+    # Verify full ChromaFMMultiTaskLoss integrates dino mode cleanly
+    crit = ChromaFMMultiTaskLoss()
+    main_out = student(
+        mz=batch["mz"],
+        kmd=batch["kmd"],
+        relative_rt=batch["relative_rt"],
+        abundance=batch["abundance"],
+        dqs=batch["dqs"],
+        eic_patches=batch["eic_patches"],
+        iso_features=batch["iso_features"],
+        token_mask=batch["token_mask"],
+        analyzer_id=batch["analyzer_id"],
+        polarity_id=batch["polarity_id"],
+        chrom_id=batch["chrom_id"],
+        abundance_mask=torch.zeros((b, m), dtype=torch.bool),
+        grl_lambda=0.1,
+        compute_ms2=False,
+    )
+    tot, mdict = crit(
+        main_out,
+        target_abundance=batch["abundance"],
+        abundance_mask=torch.zeros((b, m), dtype=torch.bool),
+        token_mask=batch["token_mask"],
+        study_int_ids=torch.tensor([0, 0, 1, 1]),
+        assay_int_ids=torch.tensor([0, 0, 1, 1]),
+        biospecimen_int_ids=torch.tensor([-1, -1, -1, -1]),
+        is_pooled_qc=torch.zeros(b, dtype=torch.bool),
+        phenotype_int_ids=torch.tensor([-1, -1, -1, -1]),
+        h_view_a=ha.detach(),
+        h_view_b=hb.detach(),
+        dino_student_logits_a=sa.detach(),
+        dino_student_logits_b=sb.detach(),
+        dino_teacher_logits=t_out.dino_logits,
+        dino_teacher_h=t_out.sample_embedding,
+        polarity_id=batch["polarity_id"],
+        chrom_id=batch["chrom_id"],
+    )
+    assert torch.isfinite(tot) and mdict["loss_view"] >= 0.0
+    assert crit._dino_center is not None and crit._dino_center.shape == (1, 64)
+
+
+
 
 
 
