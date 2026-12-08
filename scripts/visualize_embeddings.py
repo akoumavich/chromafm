@@ -468,6 +468,30 @@ def _encode_dataset(
     return np.concatenate(parts, axis=0)
 
 
+def _stratified_subsample_indices(labels: list[str], max_points: int, seed: int = 42) -> np.ndarray:
+    """Select up to `max_points` indices stratified proportionally across study labels."""
+    n = len(labels)
+    if max_points <= 0 or n <= max_points:
+        return np.arange(n, dtype=np.int64)
+    rng = np.random.default_rng(seed)
+    by_lbl: dict[str, list[int]] = defaultdict(list)
+    for i, lb in enumerate(labels):
+        by_lbl[lb].append(i)
+    chosen: list[int] = []
+    frac = float(max_points) / float(n)
+    for lb in sorted(by_lbl.keys()):
+        idxs = by_lbl[lb]
+        k = max(1, min(len(idxs), int(round(len(idxs) * frac))))
+        if k >= len(idxs):
+            chosen.extend(idxs)
+        else:
+            chosen.extend(rng.choice(idxs, size=k, replace=False).tolist())
+    arr = np.array(sorted(set(chosen)), dtype=np.int64)
+    if arr.size > max_points:
+        arr = np.sort(rng.choice(arr, size=max_points, replace=False))
+    return arr
+
+
 def generate_visualizations(
     checkpoint_path: str,
     corpus_location: str,
@@ -479,8 +503,10 @@ def generate_visualizations(
     cache_dir: str = "/tmp/chromafm_train_cache",
     studies: list[str] | None = None,
     seed: int = 42,
+    load_embeddings_path: str | None = None,
+    max_tsne_points: int = 6000,
 ) -> dict[str, object]:
-    """Encode runs MS1-only and render 4 local diagnostic PNG figures."""
+    """Encode runs MS1-only (or reuse cached eval_phase2 embeddings) and render local diagnostic PNGs."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -504,12 +530,6 @@ def generate_visualizations(
     cfg_dict.setdefault("eic_encoder", "conv1d")
     cfg_dict.setdefault("dino_prototypes", 0)
     cfg = ChromaFMConfig(**cfg_dict)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-
-    model = ChromaFMModel(cfg).to(device)
-    model.load_state_dict(ckpt["model_state_dict"], strict=False)
-    model.eval()
 
     splits = ckpt.get("splits", {})
     if split == "heldout":
@@ -532,8 +552,33 @@ def generate_visualizations(
     if len(ds) < 4:
         raise RuntimeError(f"Need at least 4 runs to visualize (got {len(ds)}).")
 
-    embs = _encode_dataset(model, ds, device=device, use_bf16=use_bf16)
-    ont_map = _load_run_ontology_map(assay_dirs)
+    embs: np.ndarray | None = None
+    if load_embeddings_path and Path(load_embeddings_path).exists():
+        z = np.load(load_embeddings_path, allow_pickle=True)
+        if "embs" in z and "unit_ids" in z and "run_ids" in z:
+            z_embs = np.asarray(z["embs"], dtype=np.float32)
+            z_uids = [str(x) for x in z["unit_ids"].tolist()]
+            z_rids = [str(x) for x in z["run_ids"].tolist()]
+            ds_keys = [(e.unit_id, e.run_id) for e in ds.index_entries]
+            if len(z_uids) == len(ds_keys) and list(zip(z_uids, z_rids, strict=True)) == ds_keys:
+                embs = z_embs
+                print(f"[viz] Loaded {len(embs)} cached embeddings from {load_embeddings_path}", flush=True)
+            else:
+                z_map = {(u, r): i for i, (u, r) in enumerate(zip(z_uids, z_rids, strict=True))}
+                if all(k in z_map for k in ds_keys):
+                    embs = np.stack([z_embs[z_map[k]] for k in ds_keys], axis=0)
+                    print(f"[viz] Matched {len(embs)} cached embeddings from {load_embeddings_path}", flush=True)
+
+    if embs is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+        model = ChromaFMModel(cfg).to(device)
+        model.load_state_dict(ckpt["model_state_dict"], strict=False)
+        model.eval()
+        embs = _encode_dataset(model, ds, device=device, use_bf16=use_bf16)
+
+    used_units = {e.unit_id for e in ds.index_entries}
+    ont_map = _load_run_ontology_map([d for d in assay_dirs if d.name in used_units])
     study_ids = [e.study_id for e in ds.index_entries]
     assay_ids = [e.assay_id for e in ds.index_entries]
     roles = [e.role for e in ds.index_entries]
@@ -550,9 +595,11 @@ def generate_visualizations(
         if len(ann_idx) >= 10
         else None
     )
+    all_idx = np.arange(len(embs), dtype=np.int64)
+    nl_idx = _stratified_subsample_indices(study_ids, max_tsne_points, seed=seed)
     pca_coords, (v1, v2) = _pca_2d(embs)
-    umap_coords = _umap_2d(embs, metric="cosine", seed=seed)
-    tsne_coords = _tsne_2d(embs, metric="cosine", seed=seed)
+    umap_coords = _umap_2d(embs[nl_idx], metric="cosine", seed=seed)
+    tsne_coords = _tsne_2d(embs[nl_idx], metric="cosine", seed=seed)
 
     saved_files: list[str] = []
 
@@ -585,24 +632,27 @@ def generate_visualizations(
     mat_counts = Counter(bio_matrices)
     ordered_mats = [m for m, _ in mat_counts.most_common() if m != "Unannotated"]
 
-    proj_rows: list[tuple[np.ndarray, str]] = [
-        (pca_coords, f"2D PCA (PC1 {v1:.1f}%, PC2 {v2:.1f}%)"),
+    nl_tag = f", n={nl_idx.size}" if nl_idx.size < len(embs) else ""
+    proj_rows: list[tuple[np.ndarray, np.ndarray, str]] = [
+        (pca_coords, all_idx, f"2D PCA (PC1 {v1:.1f}%, PC2 {v2:.1f}%)"),
     ]
     nl_methods_used: list[str] = []
     if umap_coords is not None:
-        proj_rows.append((umap_coords, "2D UMAP (cosine metric)"))
+        proj_rows.append((umap_coords, nl_idx, f"2D UMAP (cosine metric{nl_tag})"))
         nl_methods_used.append("UMAP")
     if tsne_coords is not None:
-        proj_rows.append((tsne_coords, "2D t-SNE (cosine metric)"))
+        proj_rows.append((tsne_coords, nl_idx, f"2D t-SNE (cosine metric{nl_tag})"))
         nl_methods_used.append("t-SNE")
 
     fig, axes = plt.subplots(len(proj_rows), 2, figsize=(16, 6.4 * len(proj_rows)), dpi=220)
     if len(proj_rows) == 1:
         axes = np.expand_dims(axes, axis=0)
-    for r_i, (coords, proj_lbl) in enumerate(proj_rows):
+    for r_i, (coords, row_idx, proj_lbl) in enumerate(proj_rows):
+        r_studies = [study_ids[int(k)] for k in row_idx]
+        r_mats = [bio_matrices[int(k)] for k in row_idx]
         # Left: Study ID
         ax = axes[r_i, 0]
-        other_mask = np.array([s not in study_color_map for s in study_ids], dtype=bool)
+        other_mask = np.array([s not in study_color_map for s in r_studies], dtype=bool)
         if np.any(other_mask):
             ax.scatter(
                 coords[other_mask, 0],
@@ -614,7 +664,7 @@ def generate_visualizations(
                 linewidths=0,
             )
         for sid in top_studies:
-            m = np.array([s == sid for s in study_ids], dtype=bool)
+            m = np.array([s == sid for s in r_studies], dtype=bool)
             ax.scatter(
                 coords[m, 0],
                 coords[m, 1],
@@ -631,7 +681,7 @@ def generate_visualizations(
 
         # Right: Biological Sample Matrix / Organism Class
         ax2 = axes[r_i, 1]
-        unann_m = np.array([t == "Unannotated" for t in bio_matrices], dtype=bool)
+        unann_m = np.array([t == "Unannotated" for t in r_mats], dtype=bool)
         if np.any(unann_m):
             ax2.scatter(
                 coords[unann_m, 0],
@@ -643,7 +693,7 @@ def generate_visualizations(
                 linewidths=0,
             )
         for mtype in ordered_mats[:12]:
-            m = np.array([t == mtype for t in bio_matrices], dtype=bool)
+            m = np.array([t == mtype for t in r_mats], dtype=bool)
             if not np.any(m):
                 continue
             ax2.scatter(
@@ -1208,6 +1258,17 @@ def main() -> None:
     parser.add_argument("--max-tokens", type=int, default=1022)
     parser.add_argument("--min-dqs", type=float, default=0.35)
     parser.add_argument("--studies", nargs="*", default=None, help="Optional explicit study IDs for Figure 2.")
+    parser.add_argument(
+        "--load-embeddings",
+        default=None,
+        help="Optional .npz saved by eval_phase2.py --save-embeddings (skips GPU re-encoding).",
+    )
+    parser.add_argument(
+        "--max-tsne-points",
+        type=int,
+        default=6000,
+        help="Stratified point cap for global 2D t-SNE/UMAP scatter plot (0 = all points; PCA/metrics always use all runs).",
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -1221,6 +1282,8 @@ def main() -> None:
         cache_dir=args.cache_dir,
         studies=args.studies,
         seed=args.seed,
+        load_embeddings_path=args.load_embeddings,
+        max_tsne_points=args.max_tsne_points,
     )
     print(json.dumps(summary, indent=2), flush=True)
 

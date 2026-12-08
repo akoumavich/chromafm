@@ -12,6 +12,7 @@ Guardrails enforced by construction:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 import torch
 import torch.distributed as dist
@@ -590,23 +591,62 @@ def disjoint_view_contrastive_loss(
     return 0.5 * (diag_ab.mean() + diag_ba.mean())
 
 
+def koleo_sample_loss(
+    sample_embeddings: torch.Tensor,
+    study_int_ids: torch.Tensor,
+    biospecimen_int_ids: torch.Tensor,
+    is_pooled_qc: torch.Tensor,
+    *,
+    eps: float = 1e-4,
+) -> torch.Tensor:
+    """DINOv2 Kozachenko-Leonenko (KoLeo) 1-NN hyperspherical entropy regularizer on h_bio.
+
+    Pushes each sample away from ONLY its closest distinct non-twin, non-QC neighbor with 1/d force
+    (non-vanishing as d -> 0, unlike Gaussian uniformity) while stopping once orthogonal (d >= sqrt(2))
+    so phenotype clusters stay intact and antipodal collapse is never encouraged.
+    """
+    n = sample_embeddings.shape[0]
+    if n < 3:
+        return sample_embeddings.sum() * 0.0
+
+    h = F.normalize(sample_embeddings.float(), p=2, dim=-1)
+    eye = torch.eye(n, dtype=torch.bool, device=h.device)
+    same_study = study_int_ids[:, None] == study_int_ids[None, :]
+    both_qc = same_study & is_pooled_qc[:, None] & is_pooled_qc[None, :]
+    valid_bio = biospecimen_int_ids >= 0
+    same_bio = same_study & (biospecimen_int_ids[:, None] == biospecimen_int_ids[None, :]) & valid_bio[:, None] & valid_bio[None, :]
+    distinct_pairs = (~eye) & (~both_qc) & (~same_bio)
+
+    has_nbr = distinct_pairs.any(dim=1)
+    if not bool(has_nbr.any()):
+        return sample_embeddings.sum() * 0.0
+
+    cos = (h @ h.T).clamp(-1.0, 1.0)
+    dist = torch.sqrt((2.0 - 2.0 * cos).clamp(min=1e-6))
+    dist_masked = dist.masked_fill(~distinct_pairs, 10.0)
+    min_dist = dist_masked[has_nbr].min(dim=1).values
+    return (-torch.log(min_dist.clamp(min=eps)) + 0.5 * math.log(2.0)).clamp(min=0.0).mean()
+
+
 def sample_embedding_anticollapse_loss(
     sample_embeddings: torch.Tensor,
     study_int_ids: torch.Tensor,
     biospecimen_int_ids: torch.Tensor,
     is_pooled_qc: torch.Tensor,
+    *,
+    koleo_weight: float = 0.35,
 ) -> torch.Tensor:
-    """Hyperspherical uniformity + zero-mean centering + VICReg covariance decorrelation on h_bio.
+    """Global isotropy (zero-mean + VICReg covariance + uniformity) + local DINOv2 KoLeo on h_bio.
 
-    Prevents dimensional collapse (effective rank << D) and narrow-cone anisotropy while
-    explicitly excluding same-biospecimen twins and same-study Pooled-QC pairs from repulsion.
+    Prevents dimensional collapse (effective rank << D), narrow-cone anisotropy, and within-cluster
+    subject stacking while strictly excluding twins, same-run crops, and Pooled-QC pairs from repulsion.
     """
     n, d = sample_embeddings.shape
     if n < 3:
         return sample_embeddings.sum() * 0.0
 
     h = sample_embeddings.float()
-    # 1. Zero-mean centering on S^{D-1} (eliminates global cone bias)
+    # 1. Zero-mean centering on S^{D-1} (eliminates global cone bias even at B=32)
     mean_vec = h.mean(dim=0)
     mean_loss = mean_vec.pow(2).sum()
 
@@ -616,7 +656,7 @@ def sample_embedding_anticollapse_loss(
     off_diag = cov - torch.diag(torch.diag(cov))
     cov_loss = off_diag.pow(2).sum() / float(d)
 
-    # 3. Hyperspherical uniformity over distinct subjects (never repels twins or same-study QCs)
+    # 3. Hyperspherical uniformity + local 1-NN KoLeo over distinct subjects (never repels twins or QCs)
     eye = torch.eye(n, dtype=torch.bool, device=h.device)
     same_study = study_int_ids[:, None] == study_int_ids[None, :]
     both_qc = same_study & is_pooled_qc[:, None] & is_pooled_qc[None, :]
@@ -626,12 +666,20 @@ def sample_embedding_anticollapse_loss(
 
     if bool(distinct_pairs.any()):
         cos = (h @ h.T).clamp(-1.0, 1.0)
-        sq_dist = 2.0 - 2.0 * cos
+        sq_dist = (2.0 - 2.0 * cos).clamp(min=0.0)
         unif_loss = torch.log(torch.exp(-2.0 * sq_dist[distinct_pairs]).mean().clamp(min=1e-8)) + 4.0
+        has_nbr = distinct_pairs.any(dim=1)
+        if koleo_weight > 0.0 and bool(has_nbr.any()):
+            dist = torch.sqrt(sq_dist.clamp(min=1e-6))
+            min_dist = dist.masked_fill(~distinct_pairs, 10.0)[has_nbr].min(dim=1).values
+            koleo_loss = (-torch.log(min_dist.clamp(min=1e-4)) + 0.5 * math.log(2.0)).clamp(min=0.0).mean()
+        else:
+            koleo_loss = h.sum() * 0.0
     else:
         unif_loss = h.sum() * 0.0
+        koleo_loss = h.sum() * 0.0
 
-    return 2.0 * mean_loss + 0.8 * unif_loss + 0.16 * cov_loss
+    return 4.0 * mean_loss + 0.6 * unif_loss + 0.30 * cov_loss + koleo_weight * koleo_loss
 
 
 @torch.no_grad()
@@ -683,7 +731,7 @@ def dino_self_distillation_loss(
     center: torch.Tensor | None = None,
     student_temp: float = 0.10,
     teacher_temp: float = 0.05,
-    latent_cos_weight: float = 0.35,
+    latent_cos_weight: float = 0.0,
 ) -> torch.Tensor:
     """L7-dIon: DINOv2 / dIon self-distillation from clean EMA teacher to partial/noisy chemical student crops.
 
@@ -759,6 +807,7 @@ class ChromaFMMultiTaskLoss(nn.Module):
         dino_student_logits_b: torch.Tensor | None = None,
         dino_teacher_logits: torch.Tensor | None = None,
         dino_teacher_h: torch.Tensor | None = None,
+        dino_teacher_temp: float = 0.05,
         polarity_id: torch.Tensor | None = None,
         chrom_id: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
@@ -823,8 +872,8 @@ class ChromaFMMultiTaskLoss(nn.Module):
                     teacher_h=dino_teacher_h,
                     center=center,
                     student_temp=0.10,
-                    teacher_temp=0.05,
-                    latent_cos_weight=0.35,
+                    teacher_temp=dino_teacher_temp,
+                    latent_cos_weight=0.0,
                 )
                 self._update_dino_center(dino_teacher_logits)
             else:

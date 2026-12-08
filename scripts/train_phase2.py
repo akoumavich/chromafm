@@ -435,6 +435,12 @@ def main() -> None:
         help="Self-supervised chemical-crop L7 mode: 'dino' (dIon EMA teacher + Sinkhorn-Knopp), 'infonce', or 'off'.",
     )
     parser.add_argument("--l7-every", type=int, default=2, help="Run L7 chemical-crop pass every N steps (0=disable).")
+    parser.add_argument(
+        "--dino-prototypes",
+        type=int,
+        default=128,
+        help="Number of DINOv2/dIon Sinkhorn-Knopp prototypes when --l7-mode=dino (128 matches B=32 cleanly).",
+    )
     parser.add_argument("--no-disjoint-views", action="store_true", help="Disable L7 chemical-crop self-supervision (alias for --l7-mode off).")
     parser.add_argument("--eval-every", type=int, default=2, help="Run held-out validation every N epochs (always runs on epoch 1 & last).")
     parser.add_argument("--num-workers", type=int, default=2, help="DataLoader worker processes (with persistent LRU cache).")
@@ -592,7 +598,7 @@ def main() -> None:
     )
     l7_mode = "off" if (args.no_disjoint_views or args.l7_every <= 0) else str(args.l7_mode)
     cfg.n_pool_queries = max(1, int(args.n_pool_queries))
-    cfg.dino_prototypes = 512 if l7_mode == "dino" else 0
+    cfg.dino_prototypes = max(16, int(args.dino_prototypes)) if l7_mode == "dino" else 0
     raw_model = ChromaFMModel(cfg).to(device)
     if args.init_from:
         init_src = Path(args.cache_dir) / "_init_from.pt" if str(args.init_from).startswith("s3://") else Path(args.init_from)
@@ -626,7 +632,8 @@ def main() -> None:
     if is_main:
         print(
             f"ChromaFMModel ({args.preset}): {n_params / 1e6:.2f}M trainable parameters | "
-            f"ms2_dim={ms2_dim} | iso_dim={iso_dim} | pool_queries={cfg.n_pool_queries} | l7_mode={l7_mode}",
+            f"ms2_dim={ms2_dim} | iso_dim={iso_dim} | pool_queries={cfg.n_pool_queries} | "
+            f"l7_mode={l7_mode} | dino_K={cfg.dino_prototypes}",
             flush=True,
         )
     train_m = int(args.train_max_tokens) if int(args.train_max_tokens) > 0 else int(args.max_tokens)
@@ -719,6 +726,10 @@ def main() -> None:
         model.train()
         ep_metrics: dict[str, list[float]] = {}
         optimizer.zero_grad(set_to_none=True)
+        # Standard DINOv2 teacher temperature warmup: 0.04 -> 0.07 over first ~6 epochs
+        t_warm_epochs = min(6, max(1, args.epochs // 4))
+        t_prog = min(1.0, float(epoch - 1) / float(max(1, t_warm_epochs)))
+        dino_t_temp = 0.04 + 0.03 * t_prog
 
         for b_idx, batch in enumerate(train_loader, start=1):
             micro_step += 1
@@ -847,6 +858,7 @@ def main() -> None:
                         dino_student_logits_b=dino_s_b,
                         dino_teacher_logits=dino_t_log,
                         dino_teacher_h=dino_t_h,
+                        dino_teacher_temp=dino_t_temp,
                         polarity_id=batch_dev["polarity_id"],
                         chrom_id=batch_dev["chrom_id"],
                     )

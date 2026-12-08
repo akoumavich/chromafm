@@ -1187,6 +1187,85 @@ def test_dion_dino_head_sinkhorn_and_chemical_crops() -> None:
     assert crit._dino_center is not None and crit._dino_center.shape == (1, 64)
 
 
+def test_koleo_local_repulsion_and_twin_qc_masking() -> None:
+    """Verify v3.1 DINOv2 KoLeo separates collapsed distinct subjects while sparing twins and QCs."""
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+
+    from chromafm.model.losses import koleo_sample_loss, sample_embedding_anticollapse_loss
+
+    # 1. Exact orthogonal distinct vectors -> KoLeo == 0.0
+    h_orth = torch.eye(4, dtype=torch.float32)
+    sids = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+    bids = torch.tensor([-1, -1, -1, -1], dtype=torch.long)
+    qcs = torch.zeros(4, dtype=torch.bool)
+    assert float(koleo_sample_loss(h_orth, sids, bids, qcs).item()) == pytest.approx(0.0, abs=1e-5)
+
+    # 2. Collapsed distinct subjects -> strong positive loss & finite non-vanishing gradient
+    h_col = F.normalize(
+        torch.tensor(
+            [[1.0, 0.0, 0.0, 0.0], [0.999, 0.04, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            dtype=torch.float32,
+        ),
+        p=2,
+        dim=-1,
+    ).requires_grad_(True)
+    l_col = koleo_sample_loss(h_col, sids, bids, qcs)
+    assert float(l_col.item()) > 1.0
+    l_col.backward()
+    assert h_col.grad is not None and torch.isfinite(h_col.grad).all()
+    assert float(h_col.grad[:2].norm().item()) > 0.5
+
+    # 3. Identical multi-method twins (0 & 1) and identical same-study QCs (2 & 3) orthogonal across groups -> 0.0!
+    h_pairs = torch.tensor(
+        [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
+        dtype=torch.float32,
+    )
+    bids_twin = torch.tensor([7, 7, -1, -1], dtype=torch.long)
+    qcs_pair = torch.tensor([False, False, True, True], dtype=torch.bool)
+    assert float(koleo_sample_loss(h_pairs, sids, bids_twin, qcs_pair).item()) == pytest.approx(0.0, abs=1e-5)
+
+    # 4. Integrated anticollapse loss remains finite and strictly higher for collapsed vs orthogonal
+    l_reg_orth = sample_embedding_anticollapse_loss(h_orth, sids, bids, qcs)
+    l_reg_col = sample_embedding_anticollapse_loss(h_col.detach(), sids, bids, qcs)
+    assert torch.isfinite(l_reg_orth) and torch.isfinite(l_reg_col)
+    assert float(l_reg_col.item()) > float(l_reg_orth.item())
+
+
+def test_preindexed_goal3_alignment_parity_and_no_sinkhorn() -> None:
+    """Verify fast preindexed Goal 3 scorer matches legacy API and supports run_sinkhorn=False."""
+    from chromafm.model.alignment import (
+        evaluate_zero_shot_alignment,
+        evaluate_zero_shot_alignment_preindexed,
+        preindex_unit,
+    )
+
+    rng = np.random.default_rng(7)
+    # Two co-mass isomer pairs + one unique mass
+    mz_a = np.array([200.1000, 200.1005, 350.2000, 500.3000], dtype=np.float64)
+    mz_b = np.array([200.1004, 200.1001, 350.2002, 500.3001], dtype=np.float64)
+    emb_a = rng.standard_normal((4, 32)).astype(np.float32)
+    emb_b = emb_a.copy()
+    # Swap isomer order in study B so embedding distinguishes isomers even when mass favors wrong isomer!
+    emb_b[0], emb_b[1] = emb_a[1], emb_a[0]
+    fids_a = [f"FA{i}" for i in range(4)]
+    fids_b = [f"FB{i}" for i in range(4)]
+    gt = {("FA0", "FB1"), ("FA1", "FB0"), ("FA2", "FB2"), ("FA3", "FB3")}
+
+    res_ref = evaluate_zero_shot_alignment(mz_a, emb_a, mz_b, emb_b, fids_a, fids_b, gt)
+    ua = preindex_unit(mz_a, emb_a, fids_a)
+    ub = preindex_unit(mz_b, emb_b, fids_b)
+    res_fast = evaluate_zero_shot_alignment_preindexed(ua, ub, gt, run_sinkhorn=True)
+    res_nosk = evaluate_zero_shot_alignment_preindexed(ua, ub, gt, run_sinkhorn=False)
+
+    assert res_fast == res_ref
+    assert res_fast["recall_at_1"] == 1.0
+    assert res_fast["sinkhorn_recall_at_1"] == 1.0
+    assert res_nosk["recall_at_1"] == 1.0
+    assert res_nosk["sinkhorn_recall_at_1"] == 1.0
+
+
+
 
 
 

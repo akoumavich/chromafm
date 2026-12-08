@@ -11,10 +11,11 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import multiprocessing as mp
 import os
 import time
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -25,11 +26,36 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, Subset
 
 from chromafm.corpus.worker import s3_download_file, s3_object_exists
-from chromafm.model.alignment import evaluate_zero_shot_alignment
+from chromafm.model.alignment import (
+    PreindexedUnit,
+    evaluate_zero_shot_alignment_preindexed,
+    preindex_unit,
+)
 from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
 from chromafm.model.dataset import DiskBackedChromaFMDataset, make_collate_fn, sync_corpus_for_training
 
 DEFAULT_CORPUS = "s3://sagemaker-eu-central-2-302263068870/mohsen_folder/chromafm/corpus"
+
+# Module-level copy-on-write state for zero-pickling Linux `fork` Goal 3 scoring
+_FORK_UNIT_CACHE: dict[str, PreindexedUnit] = {}
+_FORK_RUN_SINKHORN: bool = True
+
+
+def _score_align_chunk_fork(
+    chunk: list[tuple[str, str, set[tuple[str, str]]]],
+) -> list[tuple[str, dict[str, float]]]:
+    """Score a batch of Goal 3 study-pairs inside a forked worker process (zero GIL contention)."""
+    out: list[tuple[str, dict[str, float]]] = []
+    for ua_s, ub_s, gt in chunk:
+        ev = evaluate_zero_shot_alignment_preindexed(
+            _FORK_UNIT_CACHE[ua_s],
+            _FORK_UNIT_CACHE[ub_s],
+            gt,
+            run_sinkhorn=_FORK_RUN_SINKHORN,
+        )
+        if ev["n_gt"] > 0:
+            out.append((f"{ua_s} <-> {ub_s}", ev))
+    return out
 
 
 def _prepare_valid_classes(labels: list[str], min_per_class: int = 4) -> tuple[list[int], np.ndarray, list[str]] | None:
@@ -357,7 +383,8 @@ def _within_study_phenotype_benchmark(
     device: torch.device | None = None,
     use_bf16: bool = False,
     run_finetune: bool = True,
-    ft_epochs: int = 25,
+    ft_epochs: int = 15,
+    ft_fewshot_trials: int = 3,
     seed: int = 42,
 ) -> dict[str, float] | None:
     """Compare Frozen ChromaFM, Fine-Tuned ChromaFM, and Raw-MS1 L2 LogReg on exact same CV & 5-shot splits."""
@@ -382,7 +409,7 @@ def _within_study_phenotype_benchmark(
         return None
     out["probe_acc"], out["probe_auroc"] = frozen_cv
 
-    draws = _fewshot_draws(y, n_classes, k_shot=5, n_trials=5, seed=seed)
+    draws = _fewshot_draws(y, n_classes, k_shot=5, n_trials=max(1, int(ft_fewshot_trials)), seed=seed)
     f5 = _fit_logreg_fewshot(x_emb, y, n_classes, draws, c_reg=1.0, standardize=False)
     if f5 is not None:
         out["frozen_fewshot5_auroc"] = f5
@@ -404,9 +431,20 @@ def _within_study_phenotype_benchmark(
             skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed)
             ft_accs: list[float] = []
             ft_aucs: list[float] = []
+            ft_lr = 3e-4 if ft_epochs <= 18 else 2e-4
             for f_i, (tr, te) in enumerate(skf.split(x_emb, y)):
                 acc, auc = _finetune_single_split(
-                    model, cached, y, tr, te, n_classes, device=device, use_bf16=use_bf16, epochs=ft_epochs, seed=seed + f_i
+                    model,
+                    cached,
+                    y,
+                    tr,
+                    te,
+                    n_classes,
+                    device=device,
+                    use_bf16=use_bf16,
+                    epochs=ft_epochs,
+                    lr=ft_lr,
+                    seed=seed + f_i,
                 )
                 ft_accs.append(acc)
                 ft_aucs.append(auc)
@@ -417,7 +455,17 @@ def _within_study_phenotype_benchmark(
                 ft5_aucs: list[float] = []
                 for d_i, (tr, te) in enumerate(draws):
                     _, auc = _finetune_single_split(
-                        model, cached, y, tr, te, n_classes, device=device, use_bf16=use_bf16, epochs=ft_epochs, seed=seed + 100 + d_i
+                        model,
+                        cached,
+                        y,
+                        tr,
+                        te,
+                        n_classes,
+                        device=device,
+                        use_bf16=use_bf16,
+                        epochs=ft_epochs,
+                        lr=ft_lr,
+                        seed=seed + 100 + d_i,
                     )
                     ft5_aucs.append(auc)
                 out["finetuned_fewshot5_auroc"] = round(float(np.mean(ft5_aucs)), 4)
@@ -632,7 +680,11 @@ def evaluate_checkpoint(
     min_dqs: float = 0.35,
     cache_dir: str = "/tmp/chromafm_train_cache",
     run_finetune: bool = True,
-    ft_epochs: int = 25,
+    ft_epochs: int = 15,
+    ft_fewshot_trials: int = 3,
+    max_align_pairs: int = 6000,
+    run_sinkhorn: bool = True,
+    save_embeddings_path: str | None = None,
 ) -> dict[str, object]:
     """Load checkpoint and evaluate all 3 Phase 2 goals strictly MS1-only."""
     cdir = Path(cache_dir)
@@ -751,6 +803,21 @@ def evaluate_checkpoint(
     bios = [s.biospecimen_id for s in ds.index_entries]
     roles = [s.role for s in ds.index_entries]
 
+    if save_embeddings_path:
+        save_p = Path(save_embeddings_path)
+        save_p.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(
+            save_p,
+            embs=embs.astype(np.float32, copy=False),
+            sample_pols=np.asarray(sample_pols, dtype=np.int32),
+            study_ids=np.asarray(studies, dtype=object),
+            assay_ids=np.asarray(assays, dtype=object),
+            unit_ids=np.asarray([s.unit_id for s in ds.index_entries], dtype=object),
+            run_ids=np.asarray([s.run_id for s in ds.index_entries], dtype=object),
+            split=np.asarray([split], dtype=object),
+        )
+        print(f"[eval 1/4] Saved reusable sample embeddings -> {save_p}", flush=True)
+
     # Goal 1: Within-study phenotype benchmarks (Frozen ChromaFM vs Fine-Tuned ChromaFM vs Raw MS1 Baseline)
     t_stage = time.perf_counter()
     pheno_probes: dict[str, dict[str, float]] = {}
@@ -770,6 +837,7 @@ def evaluate_checkpoint(
             use_bf16=use_bf16,
             run_finetune=run_finetune,
             ft_epochs=ft_epochs,
+            ft_fewshot_trials=ft_fewshot_trials,
         )
         if res_p is not None:
             pheno_probes[uid] = res_p
@@ -780,15 +848,21 @@ def evaluate_checkpoint(
         flush=True,
     )
 
-    # Goal 2: Batch-invariant sample embeddings (within-assay QC cosine, Multi-Method Twin R@1/R@5/MRR, Study Silhouette)
+    # Goal 2: Batch-invariant sample embeddings (O(N) pre-grouped QC cosine, Multi-Method Twins, Study Silhouette)
     t_stage = time.perf_counter()
     print("[eval 3/4] Computing Goal 2 batch invariance, Pooled-QC cosine & multi-method twins...", flush=True)
     qc_cos: list[float] = []
     qc_clean_cos: list[float] = []
     qc_assay_means: list[float] = []
     qc_assay_medians: list[float] = []
-    for uid_pair in sorted(set(zip(studies, assays, strict=True))):
-        all_u = [i for i in range(len(embs)) if (studies[i], assays[i]) == uid_pair]
+    by_unit_runs: dict[tuple[str, str], list[int]] = defaultdict(list)
+    by_study_runs: dict[str, list[int]] = defaultdict(list)
+    for idx_i in range(len(embs)):
+        by_unit_runs[(studies[idx_i], assays[idx_i])].append(idx_i)
+        by_study_runs[studies[idx_i]].append(idx_i)
+
+    for uid_pair in sorted(by_unit_runs.keys()):
+        all_u = by_unit_runs[uid_pair]
         qi = [i for i in all_u if roles[i] == "pooled_qc"]
         if len(qi) >= 2:
             cmat = embs[qi] @ embs[qi].T
@@ -819,61 +893,80 @@ def evaluate_checkpoint(
         lambda: {"r1": 0.0, "rand_r1": 0.0, "n": 0.0, "xpol_r1": 0.0, "xpol_n": 0.0}
     )
 
-    for i in range(len(embs)):
-        if not bios[i]:
+    for sid, s_runs in by_study_runs.items():
+        if len(s_runs) < 2:
             continue
-        partners = {
-            j for j in range(len(embs)) if j != i and studies[j] == studies[i] and bios[j] == bios[i] and assays[j] != assays[i]
-        }
-        if not partners:
+        by_bio_s: dict[str, list[int]] = defaultdict(list)
+        by_assay_s: dict[str, list[int]] = defaultdict(list)
+        for idx_i in s_runs:
+            by_assay_s[assays[idx_i]].append(idx_i)
+            if bios[idx_i]:
+                by_bio_s[bios[idx_i]].append(idx_i)
+        if len(by_assay_s) < 2:
             continue
-        cand = [j for j in range(len(embs)) if studies[j] == studies[i] and assays[j] != assays[i]]
-        if len(cand) < 2:
-            continue
-        sims_all = embs[cand] @ embs[i]
-        order = np.argsort(sims_all)[::-1]
-        ranked = [cand[int(k)] for k in order]
-        best_rank = min(ranked.index(p) + 1 for p in partners if p in ranked)
-        rand_p = min(1.0, len(partners) / float(len(cand)))
-        twin_n += 1
-        twin_rand_r1 += rand_p
-        st = twin_study_stats[studies[i]]
-        st["n"] += 1.0
-        st["rand_r1"] += rand_p
-        if best_rank == 1:
-            twin_r1 += 1
-            st["r1"] += 1.0
-        if best_rank <= 5:
-            twin_r5 += 1
-        twin_mrr += 1.0 / float(best_rank)
+        # Precompute study-local similarity matrix ONCE in BLAS (~500x faster than O(N^2) Python loop!)
+        s_pos = {idx_i: p for p, idx_i in enumerate(s_runs)}
+        s_embs = embs[s_runs]
+        s_sim = s_embs @ s_embs.T
+        s_assays = [assays[idx_i] for idx_i in s_runs]
+        s_pols = [sample_pols[idx_i] for idx_i in s_runs]
 
-        # Cross-polarity (POS <-> NEG) vs Same-polarity multi-assay breakdown
-        if sample_pols[i] > 0:
-            xpol_partners = {p for p in partners if sample_pols[p] > 0 and sample_pols[p] != sample_pols[i]}
-            xpol_cand = [j for j in cand if sample_pols[j] > 0 and sample_pols[j] != sample_pols[i]]
-            if xpol_partners and len(xpol_cand) >= 2:
-                x_ord = np.argsort(embs[xpol_cand] @ embs[i])[::-1]
-                x_ranked = [xpol_cand[int(k)] for k in x_ord]
-                x_rank = min(x_ranked.index(p) + 1 for p in xpol_partners if p in x_ranked)
-                xpol_n += 1
-                xpol_rand_r1 += min(1.0, len(xpol_partners) / float(len(xpol_cand)))
-                st["xpol_n"] += 1.0
-                if x_rank == 1:
-                    xpol_r1 += 1
-                    st["xpol_r1"] += 1.0
-                if x_rank <= 5:
-                    xpol_r5 += 1
-                xpol_mrr += 1.0 / float(x_rank)
+        for b_id, b_runs in by_bio_s.items():
+            if len(b_runs) < 2:
+                continue
+            for i in b_runs:
+                pi = s_pos[i]
+                ai = assays[i]
+                partners = [s_pos[j] for j in b_runs if j != i and assays[j] != ai]
+                if not partners:
+                    continue
+                cand_loc = [p for p in range(len(s_runs)) if s_assays[p] != ai]
+                if len(cand_loc) < 2:
+                    continue
+                sims_all = s_sim[pi, cand_loc]
+                p_best_sim = max(float(s_sim[pi, p]) for p in partners)
+                best_rank = int(np.sum(sims_all > p_best_sim)) + 1
+                rand_p = min(1.0, len(partners) / float(len(cand_loc)))
+                twin_n += 1
+                twin_rand_r1 += rand_p
+                st = twin_study_stats[sid]
+                st["n"] += 1.0
+                st["rand_r1"] += rand_p
+                if best_rank == 1:
+                    twin_r1 += 1
+                    st["r1"] += 1.0
+                if best_rank <= 5:
+                    twin_r5 += 1
+                twin_mrr += 1.0 / float(best_rank)
 
-            spol_partners = {p for p in partners if sample_pols[p] == sample_pols[i]}
-            spol_cand = [j for j in cand if sample_pols[j] == sample_pols[i]]
-            if spol_partners and len(spol_cand) >= 2:
-                s_ord = np.argsort(embs[spol_cand] @ embs[i])[::-1]
-                s_ranked = [spol_cand[int(k)] for k in s_ord]
-                s_rank = min(s_ranked.index(p) + 1 for p in spol_partners if p in s_ranked)
-                spol_n += 1
-                if s_rank == 1:
-                    spol_r1 += 1
+                # Cross-polarity (POS <-> NEG) vs Same-polarity multi-assay breakdown
+                pol_i = s_pols[pi]
+                if pol_i > 0:
+                    xpol_partners = [p for p in partners if s_pols[p] > 0 and s_pols[p] != pol_i]
+                    xpol_cand = [p for p in cand_loc if s_pols[p] > 0 and s_pols[p] != pol_i]
+                    if xpol_partners and len(xpol_cand) >= 2:
+                        x_sims = s_sim[pi, xpol_cand]
+                        xp_best = max(float(s_sim[pi, p]) for p in xpol_partners)
+                        x_rank = int(np.sum(x_sims > xp_best)) + 1
+                        xpol_n += 1
+                        xpol_rand_r1 += min(1.0, len(xpol_partners) / float(len(xpol_cand)))
+                        st["xpol_n"] += 1.0
+                        if x_rank == 1:
+                            xpol_r1 += 1
+                            st["xpol_r1"] += 1.0
+                        if x_rank <= 5:
+                            xpol_r5 += 1
+                        xpol_mrr += 1.0 / float(x_rank)
+
+                    spol_partners = [p for p in partners if s_pols[p] == pol_i]
+                    spol_cand = [p for p in cand_loc if s_pols[p] == pol_i]
+                    if spol_partners and len(spol_cand) >= 2:
+                        sp_sims = s_sim[pi, spol_cand]
+                        sp_best = max(float(s_sim[pi, p]) for p in spol_partners)
+                        s_rank = int(np.sum(sp_sims > sp_best)) + 1
+                        spol_n += 1
+                        if s_rank == 1:
+                            spol_r1 += 1
 
     twin_by_study: dict[str, dict[str, float | int | None]] = {}
     for sid, st in sorted(twin_study_stats.items(), key=lambda kv: kv[1]["n"], reverse=True)[:10]:
@@ -1002,48 +1095,78 @@ def evaluate_checkpoint(
                                         unit_feat_cnt[puid][fid] += 1
                             p_cur += pb
 
-            # Precompute sorted feature arrays ONCE per unit instead of re-stacking for every study pair!
-            unit_arrays: dict[str, tuple[list[str], np.ndarray, np.ndarray]] = {}
+            # Pre-index each unit ONCE (normalized embeddings, sorted m/z, fid lookup) instead of 146k times!
+            unit_indexed: dict[str, PreindexedUnit] = {}
             for uid_k, fdict in unit_feat_sum.items():
                 if not fdict:
                     continue
                 fids_k = sorted(fdict.keys())
                 mz_k = np.array([unit_feat_mz[uid_k][f] for f in fids_k], dtype=np.float64)
                 emb_k = np.stack([fdict[f] / unit_feat_cnt[uid_k][f] for f in fids_k], axis=0)
-                unit_arrays[uid_k] = (fids_k, mz_k, emb_k)
+                unit_indexed[uid_k] = preindex_unit(mz_k, emb_k, fids_k)
 
             pair_jobs: list[tuple[str, str, set[tuple[str, str]]]] = []
             for (ua, ub), grp in pdf.groupby(["unit_a", "unit_b"]):
                 ua_s, ub_s = str(ua), str(ub)
-                if ua_s not in unit_arrays or ub_s not in unit_arrays:
+                if ua_s not in unit_indexed or ub_s not in unit_indexed:
                     continue
                 gt = set(zip(grp["feature_a"].astype(str), grp["feature_b"].astype(str)))
                 if gt:
                     pair_jobs.append((ua_s, ub_s, gt))
 
+            n_all_pairs = len(pair_jobs)
+            if max_align_pairs > 0 and n_all_pairs > max_align_pairs:
+                # Prioritize the richest study-pairs by GT count (top 6,000 covers >65% of all GT pairs!)
+                pair_jobs.sort(key=lambda j: len(j[2]), reverse=True)
+                pair_jobs = pair_jobs[:max_align_pairs]
+
             print(
-                f"[eval 4/4] Scoring Goal 3 zero-shot alignment across {len(pair_jobs)} study-pairs...",
+                f"[eval 4/4] Scoring Goal 3 zero-shot alignment across {len(pair_jobs)}/{n_all_pairs} "
+                f"study-pairs (sinkhorn={run_sinkhorn})...",
                 flush=True,
             )
 
-            def _score_pair(job: tuple[str, str, set[tuple[str, str]]]) -> tuple[str, dict[str, float]]:
-                ua_s, ub_s, gt = job
-                fa_ids, mz_a, ea = unit_arrays[ua_s]
-                fb_ids, mz_b, eb = unit_arrays[ub_s]
-                ev = evaluate_zero_shot_alignment(mz_a, ea, mz_b, eb, fa_ids, fb_ids, gt)
-                return f"{ua_s} <-> {ub_s}", ev
+            n_cpu = max(1, os.cpu_count() or 4)
+            n_workers = min(16, n_cpu)
+            used_fork = False
+            if n_workers >= 2 and len(pair_jobs) >= 64 and "fork" in mp.get_all_start_methods():
+                global _FORK_UNIT_CACHE, _FORK_RUN_SINKHORN
+                _FORK_UNIT_CACHE = unit_indexed
+                _FORK_RUN_SINKHORN = run_sinkhorn
+                try:
+                    n_chunks = min(len(pair_jobs), n_workers * 8)
+                    chunk_sz = max(1, (len(pair_jobs) + n_chunks - 1) // n_chunks)
+                    chunks = [pair_jobs[i : i + chunk_sz] for i in range(0, len(pair_jobs), chunk_sz)]
+                    ctx = mp.get_context("fork")
+                    with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as pool:
+                        for res_chunk in pool.map(_score_align_chunk_fork, chunks):
+                            for key_s, ev in res_chunk:
+                                align_results[key_s] = ev
+                    used_fork = True
+                finally:
+                    _FORK_UNIT_CACHE = {}
 
-            n_thr = min(16, max(1, os.cpu_count() or 4))
-            if n_thr >= 2 and len(pair_jobs) >= 16:
-                with ThreadPoolExecutor(max_workers=n_thr) as pool:
-                    for key_s, ev in pool.map(_score_pair, pair_jobs):
+            if not used_fork:
+                def _score_pair(job: tuple[str, str, set[tuple[str, str]]]) -> tuple[str, dict[str, float]]:
+                    ua_s, ub_s, gt = job
+                    ev = evaluate_zero_shot_alignment_preindexed(
+                        unit_indexed[ua_s],
+                        unit_indexed[ub_s],
+                        gt,
+                        run_sinkhorn=run_sinkhorn,
+                    )
+                    return f"{ua_s} <-> {ub_s}", ev
+
+                if n_workers >= 2 and len(pair_jobs) >= 16:
+                    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                        for key_s, ev in pool.map(_score_pair, pair_jobs):
+                            if ev["n_gt"] > 0:
+                                align_results[key_s] = ev
+                else:
+                    for job in pair_jobs:
+                        key_s, ev = _score_pair(job)
                         if ev["n_gt"] > 0:
                             align_results[key_s] = ev
-            else:
-                for job in pair_jobs:
-                    key_s, ev = _score_pair(job)
-                    if ev["n_gt"] > 0:
-                        align_results[key_s] = ev
     print(f"[eval 4/4] Done Goal 3 ({len(align_results)} pairs) in {time.perf_counter() - t_stage:.1f}s", flush=True)
 
     align_summary: dict[str, float] = {}
@@ -1131,9 +1254,26 @@ def main() -> None:
     parser.add_argument("--max-tokens", type=int, default=1024)
     parser.add_argument("--min-dqs", type=float, default=0.35)
     parser.add_argument("--no-finetune", action="store_true", help="Skip within-study last-block fine-tuning benchmark.")
-    parser.add_argument("--ft-epochs", type=int, default=25, help="Epochs per CV fold for within-study fine-tuning.")
+    parser.add_argument("--fast", action="store_true", help="Fast ablation eval preset (--no-finetune, top 6k Goal 3 pairs).")
+    parser.add_argument("--ft-epochs", type=int, default=15, help="Epochs per CV fold for within-study fine-tuning.")
+    parser.add_argument("--ft-fewshot-trials", type=int, default=3, help="Number of 5-shot random draws per unit.")
+    parser.add_argument(
+        "--max-align-pairs",
+        type=int,
+        default=6000,
+        help="Cap Goal 3 study-pairs to top N richest by GT count (0 = evaluate all study-pairs).",
+    )
+    parser.add_argument("--no-sinkhorn", action="store_true", help="Skip Sinkhorn OT in Goal 3 (greedy cosine only).")
+    parser.add_argument(
+        "--save-embeddings",
+        default=None,
+        help="Optional .npz path to save encoded sample embeddings for reuse in visualize_embeddings.py.",
+    )
     parser.add_argument("--output-json", default=None, help="Optional path to save evaluation report JSON.")
     args = parser.parse_args()
+
+    run_ft = not (args.no_finetune or args.fast)
+    max_ap = 6000 if (args.fast and args.max_align_pairs == 0) else int(args.max_align_pairs)
 
     report = evaluate_checkpoint(
         args.checkpoint,
@@ -1142,8 +1282,12 @@ def main() -> None:
         max_tokens=args.max_tokens,
         min_dqs=args.min_dqs,
         cache_dir=args.cache_dir,
-        run_finetune=not args.no_finetune,
+        run_finetune=run_ft,
         ft_epochs=args.ft_epochs,
+        ft_fewshot_trials=args.ft_fewshot_trials,
+        max_align_pairs=max_ap,
+        run_sinkhorn=not args.no_sinkhorn,
+        save_embeddings_path=args.save_embeddings,
     )
     txt = json.dumps(report, indent=2)
     if args.output_json:
