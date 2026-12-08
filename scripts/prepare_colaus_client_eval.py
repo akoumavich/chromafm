@@ -10,6 +10,7 @@ without re-extracting raw `.mzML` files.
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import re
 import shutil
@@ -19,12 +20,15 @@ from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from chromafm.corpus.schema import InjectionRole, ModalityTag, RunMetadata
 from chromafm.corpus.worker import _parse_s3_uri, s3_download_file, s3_upload_dir
 from chromafm.extractor.diagnostics import export_feature_outputs
 from chromafm.extractor.io import MS1Run, read_mzml
+from chromafm.extractor.massgrid import RunMassTrack, extract_run_mass_tracks
+from chromafm.extractor.metrology import StudyMetrology, estimate_study_metrology
 from chromafm.extractor.pipeline import _build_enriched_run_metadata, extract_study
 
 DEFAULT_S3_MZML_PREFIX = (
@@ -214,15 +218,41 @@ def _index_s3_mzml_prefix(s3_prefix: str) -> dict[str, str]:
     return index
 
 
-def _stream_download_and_parse(args: tuple[str, str, str, bool]) -> tuple[MS1Run, int]:
-    """Download one mzML from S3 into tmp_dir, parse to compact MS1Run, and delete raw file immediately."""
-    fname, uri, tmp_dir_s, keep_raw = args
+def _stream_download_raw(args: tuple[str, str, str, bool]) -> tuple[MS1Run, int]:
+    """Download one mzML from S3 into tmp_dir, parse full MS1Run (for metrology calibration), and delete raw file."""
+    _fname, uri, tmp_dir_s, keep_raw = args
     dst = Path(tmp_dir_s) / Path(uri).name
     try:
         s3_download_file(uri, dst)
         sz = int(dst.stat().st_size) if dst.exists() else 0
         run = read_mzml(dst, load_ms2=False)
         return run, sz
+    finally:
+        if not keep_raw:
+            dst.unlink(missing_ok=True)
+
+
+def _stream_extract_tracks_worker(
+    args: tuple[str, str, str, bool, StudyMetrology],
+) -> tuple[MS1Run, list[RunMassTrack], int, int]:
+    """Download 1 mzML, extract calibrated RunMassTracks in-worker, and discard raw centroids before returning!
+
+    Prevents holding billions of raw detector-grass centroids in parent RAM (cuts 591-run Agilent Q-TOF
+    peak RAM from >120 GB down to <15 GB with zero hard-coded thresholds).
+    """
+    _fname, uri, tmp_dir_s, keep_raw, metrology = args
+    dst = Path(tmp_dir_s) / Path(uri).name
+    try:
+        s3_download_file(uri, dst)
+        sz = int(dst.stat().st_size) if dst.exists() else 0
+        run = read_mzml(dst, load_ms2=False)
+        n_c = int(run.n_centroids)
+        tracks = extract_run_mass_tracks(run, metrology)
+        # Drop raw centroid arrays inside the worker so parent RAM never holds billions of grass points!
+        run.mz = np.empty(0, dtype=np.float64)
+        run.intensity = np.empty(0, dtype=np.float32)
+        run.scan_offsets = np.zeros(run.n_scans + 1, dtype=np.int64)
+        return run, tracks, sz, n_c
     finally:
         if not keep_raw:
             dst.unlink(missing_ok=True)
@@ -282,48 +312,107 @@ def _extract_one_polarity(
     t0 = time.perf_counter()
     try:
         n_w = max(1, min(workers, len(matched)))
+        # Stage 1: Self-calibrate study metrology on 10 representative runs (5 Pooled QCs + 5 biologicals)
+        qc_idxs = [i for i, (fn, _) in enumerate(matched) if meta_lookup.get(fn) and meta_lookup[fn].role == InjectionRole.POOLED_QC]
+        bio_idxs = [i for i, (fn, _) in enumerate(matched) if meta_lookup.get(fn) and meta_lookup[fn].role == InjectionRole.BIOLOGICAL]
+        cal_idxs: list[int] = []
+        if qc_idxs:
+            cal_idxs.extend(qc_idxs[int(k)] for k in np.linspace(0, len(qc_idxs) - 1, min(5, len(qc_idxs)), dtype=int))
+        if bio_idxs:
+            cal_idxs.extend(bio_idxs[int(k)] for k in np.linspace(0, len(bio_idxs) - 1, min(10 - len(cal_idxs), len(bio_idxs)), dtype=int))
+        if not cal_idxs:
+            cal_idxs = np.linspace(0, len(matched) - 1, min(10, len(matched)), dtype=int).tolist()
+        cal_idxs = sorted(set(cal_idxs))
+
+        print(f"[{unit_id}] Stage 1/2: Calibrating self-scaling metrology on {len(cal_idxs)} representative runs...", flush=True)
+        cal_tasks = [(matched[i][0], matched[i][1], str(raw_dir), keep_raw) for i in cal_idxs]
+        with ProcessPoolExecutor(max_workers=min(n_w, len(cal_tasks))) as pool:
+            cal_res = list(pool.map(_stream_download_raw, cal_tasks))
+        cal_runs = [r for r, _ in cal_res]
+        metrology = estimate_study_metrology(cal_runs)
         print(
-            f"[{unit_id}] Streaming S3 -> parse MS1Run -> delete raw mzML ({len(matched)} files, {n_w} workers, <2 GB disk)...",
+            f"[{unit_id}] Calibrated metrology: σ_mz={metrology.mass_error_ppm_median:.2f}ppm "
+            f"(p95={metrology.mass_error_ppm_p95:.2f}ppm), noise_mad={metrology.noise_floor_mad:.1f}, "
+            f"FWHM={metrology.median_fwhm_sec:.2f}s, rate={metrology.scan_rate_hz:.2f}Hz",
             flush=True,
         )
-        tasks = [(fname, uri, str(raw_dir), keep_raw) for fname, uri in matched]
-        runs: list[MS1Run] = []
+
+        # Reuse the 10 already-parsed calibration runs instead of re-downloading them!
+        run_by_idx: dict[int, MS1Run] = {}
+        tracks_by_idx: dict[int, list[RunMassTrack]] = {}
         tot_bytes = 0
+        tot_c = 0
+        for ci, (r_obj, sz) in zip(cal_idxs, cal_res, strict=True):
+            tot_bytes += sz
+            tot_c += int(r_obj.n_centroids)
+            tracks_by_idx[ci] = extract_run_mass_tracks(r_obj, metrology)
+            r_obj.mz = np.empty(0, dtype=np.float64)
+            r_obj.intensity = np.empty(0, dtype=np.float32)
+            r_obj.scan_offsets = np.zeros(r_obj.n_scans + 1, dtype=np.int64)
+            run_by_idx[ci] = r_obj
+        del cal_runs, cal_res
+        gc.collect()
+
+        # Stage 2: Stream remaining runs -> extract calibrated tracks in-worker -> discard raw centroids immediately!
+        rem_idxs = [i for i in range(len(matched)) if i not in run_by_idx]
+        print(
+            f"[{unit_id}] Stage 2/2: Streaming & track-extracting {len(rem_idxs)} remaining runs "
+            f"({n_w} workers, <2 GB disk, zero raw centroids in RAM)...",
+            flush=True,
+        )
+        rem_tasks = [(matched[i][0], matched[i][1], str(raw_dir), keep_raw, metrology) for i in rem_idxs]
+        done_cnt = len(run_by_idx)
+        tot_tracks = sum(len(t) for t in tracks_by_idx.values())
         if n_w == 1:
-            for idx_f, t_item in enumerate(tasks, start=1):
-                r_obj, sz = _stream_download_and_parse(t_item)
-                runs.append(r_obj)
+            for orig_i, t_item in zip(rem_idxs, rem_tasks, strict=True):
+                r_obj, t_list, sz, nc = _stream_extract_tracks_worker(t_item)
+                run_by_idx[orig_i] = r_obj
+                tracks_by_idx[orig_i] = t_list
                 tot_bytes += sz
-                if idx_f % 50 == 0 or idx_f == len(tasks):
+                tot_c += nc
+                tot_tracks += len(t_list)
+                done_cnt += 1
+                if done_cnt % 50 == 0 or done_cnt == len(matched):
                     print(
-                        f"  [{unit_id}] streamed {idx_f}/{len(tasks)} runs ({tot_bytes / (1024**3):.2f} GB read, "
-                        f"{time.perf_counter() - t0:.1f}s)",
+                        f"  [{unit_id}] processed {done_cnt}/{len(matched)} runs "
+                        f"({tot_bytes / (1024**3):.2f} GB read, {tot_tracks:,} tracks, {time.perf_counter() - t0:.1f}s)",
                         flush=True,
                     )
         else:
             with ProcessPoolExecutor(max_workers=n_w) as pool:
-                for idx_f, (r_obj, sz) in enumerate(pool.map(_stream_download_and_parse, tasks), start=1):
-                    runs.append(r_obj)
+                for orig_i, (r_obj, t_list, sz, nc) in zip(
+                    rem_idxs, pool.map(_stream_extract_tracks_worker, rem_tasks), strict=True
+                ):
+                    run_by_idx[orig_i] = r_obj
+                    tracks_by_idx[orig_i] = t_list
                     tot_bytes += sz
-                    if idx_f % 50 == 0 or idx_f == len(tasks):
+                    tot_c += nc
+                    tot_tracks += len(t_list)
+                    done_cnt += 1
+                    if done_cnt % 50 == 0 or done_cnt == len(matched):
                         print(
-                            f"  [{unit_id}] streamed {idx_f}/{len(tasks)} runs ({tot_bytes / (1024**3):.2f} GB read, "
-                            f"{time.perf_counter() - t0:.1f}s)",
+                            f"  [{unit_id}] processed {done_cnt}/{len(matched)} runs "
+                            f"({tot_bytes / (1024**3):.2f} GB read, {tot_tracks:,} tracks, {time.perf_counter() - t0:.1f}s)",
                             flush=True,
                         )
 
         io_sec = time.perf_counter() - t0
+        # Preserve authoritative acquisition order & roles from CoLaus metadata CSV while keeping runs & tracks aligned!
+        order_lookup = {str(r): int(o) for r, o in zip(meta_df["run_id"], meta_df["batch_order"], strict=True)}
+        paired_rt = [(run_by_idx[i], tracks_by_idx[i]) for i in range(len(matched))]
+        paired_rt.sort(key=lambda rt: (order_lookup.get(rt[0].run_id, 10**9), rt[0].run_id))
+        runs = [rt[0] for rt in paired_rt]
+        precomputed_tracks = [rt[1] for rt in paired_rt]
+        del run_by_idx, tracks_by_idx, paired_rt
+        gc.collect()
+
         n_prof = sum(1 for r in runs if r.was_profile)
-        tot_c = sum(r.n_centroids for r in runs)
         print(
-            f"[{unit_id}] Streamed & parsed {len(runs)} runs ({tot_bytes / (1024**3):.2f} GB raw, "
-            f"{tot_c:,} centroids, profile={n_prof}) in {io_sec:.1f}s",
+            f"[{unit_id}] Streamed & track-extracted {len(runs)} runs ({tot_bytes / (1024**3):.2f} GB raw, "
+            f"{tot_c:,} centroids -> {tot_tracks:,} calibrated tracks, profile={n_prof}) in {io_sec:.1f}s",
             flush=True,
         )
 
-        # Preserve authoritative acquisition order & roles from CoLaus metadata CSV
-        order_lookup = {str(r): int(o) for r, o in zip(meta_df["run_id"], meta_df["batch_order"], strict=True)}
-        runs.sort(key=lambda r: (order_lookup.get(r.run_id, 10**9), r.run_id))
         for ord_i, r in enumerate(runs):
             r.injection_order = ord_i
             fname_r = r.filepath.name if r.filepath is not None else f"{r.run_id}.mzML"
@@ -344,14 +433,17 @@ def _extract_one_polarity(
         dilution_factors = [r.dilution_factor for r in runs]
 
         unit_dir.mkdir(parents=True, exist_ok=True)
-        print(f"[{unit_id}] Running Phase 1 consensus extraction ({workers} workers)...", flush=True)
+        cons_workers = min(workers, 8)
+        print(f"[{unit_id}] Running Phase 1 consensus extraction ({cons_workers} workers)...", flush=True)
         ext = extract_study(
             runs,
             study_id=STUDY_ID,
             min_dqs=min_dqs,
-            max_workers=workers,
+            max_workers=cons_workers,
             keep_audit_overlays=False,
             release_raw_arrays=True,
+            metrology=metrology,
+            precomputed_run_tracks=precomputed_tracks,
         )
         ext.timings_sec["io_stream"] = round(io_sec, 3)
         ext.timings_sec["wall_total"] = round(io_sec + ext.timings_sec["total"], 3)

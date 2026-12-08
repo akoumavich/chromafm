@@ -30,6 +30,7 @@ from chromafm.extractor.io import MS1Run, MS2Spectrum, load_study
 from chromafm.extractor.massgrid import (
     MassGridRow,
     RTWarp,
+    RunMassTrack,
     build_aligned_rt_grid,
     build_mass_grid,
     fit_cohort_rt_warps,
@@ -112,6 +113,8 @@ def extract_study(
     keep_audit_overlays: bool = True,
     max_overlay_features: int = 80,
     release_raw_arrays: bool = False,
+    metrology: StudyMetrology | None = None,
+    precomputed_run_tracks: list[list[RunMassTrack]] | None = None,
 ) -> StudyExtraction:
     """Run the full parameter-free Phase 1 consensus extraction pipeline on in-memory MS1Runs."""
     if not runs:
@@ -125,12 +128,18 @@ def extract_study(
 
     # 1. Self-calibrating metrology
     t0 = time.perf_counter()
-    metrology = estimate_study_metrology(runs)
+    if metrology is None:
+        metrology = estimate_study_metrology(runs)
     timings["metrology"] = round(time.perf_counter() - t0, 3)
 
     # 2. m/z-first MassGrid (bounded-RAM multi-process per-run track extraction)
     t0 = time.perf_counter()
-    grid = build_mass_grid(runs, metrology, max_workers=n_workers)
+    grid = build_mass_grid(
+        runs,
+        metrology,
+        max_workers=n_workers,
+        precomputed_run_tracks=precomputed_run_tracks,
+    )
     timings["massgrid"] = round(time.perf_counter() - t0, 3)
 
     # 3. Global monotonic nonlinear RT warping + precompute warped per-run scan RTs once
