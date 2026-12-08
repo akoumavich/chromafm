@@ -231,9 +231,12 @@ def evaluate_heldout_studies(
         metrics["val_twin_r1"] = round(twin_hits / float(twin_total), 4)
         metrics["val_twin_n"] = float(twin_total)
 
-    # 3. Held-out h_bio effective rank (monitors dimensional collapse live!)
+    # 3. Held-out h_bio effective rank & mean pairwise cosine (monitors collapse & off-center cone live!)
     if len(embs) >= 4:
-        xc = embs.astype(np.float64) - np.mean(embs, axis=0, keepdims=True)
+        e64 = embs.astype(np.float64)
+        mean_u = np.mean(e64, axis=0)
+        metrics["val_mean_cos"] = round(float(np.dot(mean_u, mean_u)), 4)
+        xc = e64 - mean_u[None, :]
         _, sv, _ = np.linalg.svd(xc, full_matrices=False)
         s2 = sv**2
         tot_s2 = float(np.sum(s2))
@@ -799,6 +802,8 @@ def main() -> None:
                     )
                     h_view_a: torch.Tensor | None = None
                     h_view_b: torch.Tensor | None = None
+                    r_view_a: torch.Tensor | None = None
+                    r_view_b: torch.Tensor | None = None
                     dino_s_a: torch.Tensor | None = None
                     dino_s_b: torch.Tensor | None = None
                     dino_t_log: torch.Tensor | None = None
@@ -858,6 +863,8 @@ def main() -> None:
                             update_center=False,
                         )
                         h_view_a, h_view_b = v_out.sample_embedding.chunk(2, dim=0)
+                        if v_out.sample_repr is not None:
+                            r_view_a, r_view_b = v_out.sample_repr.chunk(2, dim=0)
                         if l7_mode == "dino" and v_out.dino_logits is not None:
                             dino_s_a, dino_s_b = v_out.dino_logits.chunk(2, dim=0)
 
@@ -878,6 +885,8 @@ def main() -> None:
                         mz=batch_dev["mz"],
                         h_view_a=h_view_a,
                         h_view_b=h_view_b,
+                        r_view_a=r_view_a,
+                        r_view_b=r_view_b,
                         dino_student_logits_a=dino_s_a,
                         dino_student_logits_b=dino_s_b,
                         dino_teacher_logits=dino_t_log,

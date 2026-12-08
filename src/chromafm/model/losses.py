@@ -634,26 +634,34 @@ def sample_embedding_anticollapse_loss(
     biospecimen_int_ids: torch.Tensor,
     is_pooled_qc: torch.Tensor,
     *,
+    sample_repr: torch.Tensor | None = None,
     koleo_weight: float = 0.20,
     cov_weight: float = 0.25,
-    cone_hinge_weight: float = 0.5,
+    var_weight: float = 0.50,
+    cone_hinge_weight: float = 1.5,
+    repr_center_weight: float = 1.5,
 ) -> torch.Tensor:
-    """Clean DINOv2 sample-space regularizer: VICReg covariance + 1-NN KoLeo + one-sided cone hinge.
+    """Clean DINOv2 + VICReg sample-space regularizer: covariance + variance floor + 1-NN KoLeo + pre-L2 centering.
 
-    Drops global mean_loss (which caused antipodal banana tails) and redundant Gaussian uniformity.
-    Strictly masks out self, same-run crops, multi-method twins, and same-study Pooled-QCs from KoLeo.
+    - VICReg diagonal variance floor (`F.relu(0.5 - std_z)`) closes the rank-1 axis-aligned loophole where
+      off-diagonal covariance alone is zero on collapsed 1D embeddings.
+    - Gentle pre-L2 centering on un-normalized `sample_repr` (`mean(h_repr, dim=0)^2`) rigidly translates
+      the sample cloud to the origin without Epoch-1 norm division shocks or antipodal banana tails.
+    - Strictly masks out self, same-run crops, multi-method twins, and same-study Pooled-QCs from KoLeo.
     """
     n, d = sample_embeddings.shape
     if n < 3:
         return sample_embeddings.sum() * 0.0
 
     h = F.normalize(sample_embeddings.float(), p=2, dim=-1)
-    # 1. VICReg off-diagonal covariance decorrelation (global axis independence -> high effective rank)
+    # 1. VICReg covariance decorrelation + diagonal variance floor (prevents rank-1 collapse permanently!)
     mean_vec = h.mean(dim=0, keepdim=True)
     z = (h - mean_vec) * (d**0.5)
     cov = (z.T @ z) / float(max(n - 1, 1))
     off_diag = cov - torch.diag(torch.diag(cov))
     cov_loss = off_diag.pow(2).sum() / float(d)
+    std_z = torch.sqrt(z.var(dim=0, unbiased=False) + 1e-4)
+    var_loss = F.relu(0.5 - std_z).mean()
 
     eye = torch.eye(n, dtype=torch.bool, device=h.device)
     same_study = study_int_ids[:, None] == study_int_ids[None, :]
@@ -674,14 +682,25 @@ def sample_embedding_anticollapse_loss(
         koleo_loss = h.sum() * 0.0
 
     # 3. One-sided cross-study cone hinge: penalizes ONLY cos > 0.05 across distinct studies
-    #    (antipodal outliers at cos < 0 receive zero credit -> eliminates antipodal banana tails!).
     diff_study = (~same_study) & (~eye)
     if cone_hinge_weight > 0.0 and bool(diff_study.any()):
         cone_loss = F.relu(cos[diff_study] - 0.05).pow(2).mean()
     else:
         cone_loss = h.sum() * 0.0
 
-    return cov_weight * cov_loss + koleo_weight * koleo_loss + cone_hinge_weight * cone_loss
+    # 4. Gentle pre-L2 rigid centering on un-normalized RMSNorm `sample_repr` (zero Epoch-1 shock, zero banana tail)
+    if repr_center_weight > 0.0 and sample_repr is not None:
+        repr_center_loss = sample_repr.float().mean(dim=0).pow(2).mean()
+    else:
+        repr_center_loss = h.sum() * 0.0
+
+    return (
+        cov_weight * cov_loss
+        + var_weight * var_loss
+        + koleo_weight * koleo_loss
+        + cone_hinge_weight * cone_loss
+        + repr_center_weight * repr_center_loss
+    )
 
 
 @torch.no_grad()
@@ -805,6 +824,8 @@ class ChromaFMMultiTaskLoss(nn.Module):
         mz: torch.Tensor | None = None,
         h_view_a: torch.Tensor | None = None,
         h_view_b: torch.Tensor | None = None,
+        r_view_a: torch.Tensor | None = None,
+        r_view_b: torch.Tensor | None = None,
         dino_student_logits_a: torch.Tensor | None = None,
         dino_student_logits_b: torch.Tensor | None = None,
         dino_teacher_logits: torch.Tensor | None = None,
@@ -909,19 +930,24 @@ class ChromaFMMultiTaskLoss(nn.Module):
                     phenotype_int_ids=phenotype_int_ids,
                     temperature=self.w.temperature,
                 )
-            # Combine main + crop views (3B samples!) for rock-solid covariance estimation
+            # Combine main + crop views (3B samples!) for rock-solid covariance & centering estimation
             h_reg = torch.cat([out.sample_embedding, h_view_a, h_view_b], dim=0)
+            r_reg = (
+                torch.cat([out.sample_repr, r_view_a, r_view_b], dim=0)
+                if (out.sample_repr is not None and r_view_a is not None and r_view_b is not None)
+                else out.sample_repr
+            )
             s_reg = torch.cat([study_int_ids, study_int_ids, study_int_ids], dim=0)
             q_reg = torch.cat([is_pooled_qc, is_pooled_qc, is_pooled_qc], dim=0)
             # Tag distinct runs uniquely when biospecimen_id == -1 so (h_bio_i, h_a_i, h_b_i) don't repel each other!
             run_ids = torch.arange(out.sample_embedding.shape[0], device=h_reg.device, dtype=torch.long)
             fallback_bio = torch.where(biospecimen_int_ids >= 0, biospecimen_int_ids, run_ids + 1_000_000)
             b_reg = torch.cat([fallback_bio, fallback_bio, fallback_bio], dim=0)
-            l_reg = sample_embedding_anticollapse_loss(h_reg, s_reg, b_reg, q_reg)
+            l_reg = sample_embedding_anticollapse_loss(h_reg, s_reg, b_reg, q_reg, sample_repr=r_reg)
         else:
             l_view = out.sample_embedding.sum() * 0.0
             l_reg = sample_embedding_anticollapse_loss(
-                out.sample_embedding, study_int_ids, biospecimen_int_ids, is_pooled_qc
+                out.sample_embedding, study_int_ids, biospecimen_int_ids, is_pooled_qc, sample_repr=out.sample_repr
             )
 
         total = (

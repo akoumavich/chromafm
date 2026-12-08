@@ -1499,7 +1499,26 @@ def test_v4_five_pillar_architecture_intensity_rank_and_mass_tie_honesty() -> No
     assert model.contrastive_proj is not None
     assert any(p.grad is not None and torch.isfinite(p.grad).all() for p in model.contrastive_proj.parameters())
 
-    # 4. RunningMeanCenter: zeroes training batch mean, respects update=False, and stays single-sample deterministic in eval()
+    # 4. v4.2 anticollapse: VICReg diagonal variance floor blocks rank-1 collapse & pre-L2 repr_center penalizes off-center cone
+    from chromafm.model.losses import sample_embedding_anticollapse_loss
+
+    assert cfg.use_sample_center is False
+    g_iso = torch.Generator().manual_seed(0)
+    h_iso = torch.nn.functional.normalize(torch.randn(32, 32, generator=g_iso), p=2, dim=-1)
+    # Rank-1 axis-aligned collapsed vectors (+/- e_0): off-diagonal cov == 0, but var_loss catches collapse!
+    h_rank1 = torch.zeros(32, 32)
+    h_rank1[:16, 0] = 1.0
+    h_rank1[16:, 0] = -1.0
+    s_ac = torch.arange(32) // 8
+    b_ac = torch.full((32,), -1, dtype=torch.long)
+    q_ac = torch.zeros(32, dtype=torch.bool)
+    loss_iso = sample_embedding_anticollapse_loss(h_iso, s_ac, b_ac, q_ac, sample_repr=h_iso * (32**0.5))
+    loss_r1 = sample_embedding_anticollapse_loss(h_rank1, s_ac, b_ac, q_ac, sample_repr=h_rank1 * (32**0.5))
+    loss_off = sample_embedding_anticollapse_loss(h_iso, s_ac, b_ac, q_ac, sample_repr=h_iso * (32**0.5) + 2.0)
+    assert float(loss_r1.item()) > float(loss_iso.item()) + 0.15
+    assert float(loss_off.item()) > float(loss_iso.item()) + 3.0
+
+    # 5. Optional RunningMeanCenter (still supported for legacy/experimental configs)
     from chromafm.model.architecture import RunningMeanCenter
 
     rc = RunningMeanCenter(8, momentum=0.1).train()

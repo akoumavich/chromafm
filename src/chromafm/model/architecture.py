@@ -38,7 +38,7 @@ class ChromaFMConfig:
     dino_prototypes: int = 128
     use_intensity_rank: bool = True
     use_contrastive_proj: bool = True
-    use_sample_center: bool = True
+    use_sample_center: bool = False
 
     @classmethod
     def preset(
