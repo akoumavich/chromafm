@@ -827,14 +827,18 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
                 run_id_str = str(mrec["run_id"])
                 if raw_role == "pooled_qc":
                     # Re-check legacy cached shards so synthetic standard cocktails (e.g. QC_6mix)
-                    # or dilution/blank runs never poison L5a pooled-QC invariance or evaluation.
-                    inferred_role, _ = infer_injection_role(run_id_str)
-                    if inferred_role in (
-                        InjectionRole.REFERENCE_STANDARD,
-                        InjectionRole.DILUTION_QC,
-                        InjectionRole.BLANK,
-                    ):
-                        raw_role = inferred_role.value
+                    # or dilution/blank runs never poison L5a pooled-QC invariance or evaluation,
+                    # while preserving genuine pooled QCs spiked with an internal standard (`PooledQC*_istd_mix`).
+                    low_rid = run_id_str.lower()
+                    is_explicit_pooled = ("pooledqc" in low_rid or "pooled_qc" in low_rid) and ("dilut" not in low_rid)
+                    if not is_explicit_pooled:
+                        inferred_role, _ = infer_injection_role(run_id_str)
+                        if inferred_role in (
+                            InjectionRole.REFERENCE_STANDARD,
+                            InjectionRole.DILUTION_QC,
+                            InjectionRole.BLANK,
+                        ):
+                            raw_role = inferred_role.value
                 mz_sig_str = str(mrec.get("mz_sig") or "")
                 n_tok_est = max_tokens
                 if ":" in mz_sig_str:

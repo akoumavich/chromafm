@@ -1265,6 +1265,151 @@ def test_preindexed_goal3_alignment_parity_and_no_sinkhorn() -> None:
     assert res_nosk["sinkhorn_recall_at_1"] == 1.0
 
 
+def test_colaus_client_eval_and_4x3_visualization_end_to_end(tmp_path: Path) -> None:
+    """Verify CoLaus CSV role/order parsing, paired client eval (Sex + Case/Control), and 4x3 PNG rendering."""
+    torch = pytest.importorskip("torch")
+    import importlib.util
+    import pandas as pd
+
+    from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
+    from chromafm.model.client_eval import evaluate_client_dataset, render_client_embeddings_figures
+
+    # 1. Verify prepare_colaus_client_eval role & batch_order parsing (including _istd_mix immunity!)
+    prep_path = Path(__file__).resolve().parents[1] / "scripts" / "prepare_colaus_client_eval.py"
+    spec = importlib.util.spec_from_file_location("prepare_colaus_client_eval", prep_path)
+    assert spec is not None and spec.loader is not None
+    prep_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(prep_mod)
+
+    assert prep_mod.infer_colaus_role("qc", "20260923_b6_PooledQC8_istd_mix.mzML", "", "").value == "pooled_qc"
+    assert prep_mod.infer_colaus_role("sample", "20260929_b7_DilutedQC1_istd_mix.mzML", "", "").value == "dilution_qc"
+    assert prep_mod.infer_colaus_role("sample", "20260929_b7_NIST_istd_mix.mzML", "", "").value == "reference_standard"
+    assert prep_mod.infer_colaus_role("sample", "20260820_b1_10_samp1_1232_Control_istd_mix.mzML", "Control", "1232").value == "biological"
+
+    # 2. Build synthetic paired CLIENT_COLAUS__polar_neg and CLIENT_COLAUS__polar_pos units
+    client_root = tmp_path / "colaus"
+    rng = np.random.default_rng(123)
+    n_bio = 24
+    n_qc = 4
+    n_feats = 20
+
+    for pol_short, pol_full in (("neg", "negative"), ("pos", "positive")):
+        udir = client_root / f"CLIENT_COLAUS__polar_{pol_short}"
+        udir.mkdir(parents=True, exist_ok=True)
+        run_ids = [f"20260820_637_polar_{pol_short}_b{(i % 3) + 1}_{i}_samp_{1000 + i}_istd_mix" for i in range(n_bio)]
+        run_ids += [f"20260820_637_polar_{pol_short}_b1_PooledQC{q}_istd_mix" for q in range(n_qc)]
+        n_tot = len(run_ids)
+
+        feat_rows: dict[str, object] = {
+            "feature_id": [f"F{k:03d}" for k in range(n_feats)],
+            "mz": np.linspace(120.0, 650.0, n_feats),
+            "rt_sec": np.linspace(40.0, 500.0, n_feats),
+            "dqs": np.full(n_feats, 0.85, dtype=np.float32),
+            "group_id": [f"G{k:03d}" for k in range(n_feats)],
+            "adduct": ["[M-H]-" if pol_short == "neg" else "[M+H]+"] * n_feats,
+        }
+        areas = rng.uniform(1e4, 5e4, size=(n_feats, n_tot)).astype(np.float32)
+        for i in range(n_bio):
+            if i % 2 == 0:
+                areas[0, i] *= 8.0  # sex signal
+            if i >= n_bio // 2:
+                areas[1, i] *= 6.0  # case/control signal
+        for j, rid in enumerate(run_ids):
+            feat_rows[f"datafile:{rid}:area"] = areas[:, j]
+        pd.DataFrame(feat_rows).to_parquet(udir / "features.parquet", index=False)
+
+        c_rows = []
+        for i, rid in enumerate(run_ids):
+            is_bio = i < n_bio
+            c_rows.append(
+                {
+                    "run_id": rid,
+                    "filename": f"{rid}.mzML",
+                    "study_id": "CLIENT_COLAUS",
+                    "assay_id": f"polar_{pol_short}",
+                    "polarity": pol_full,
+                    "batch": f"b{(i % 3) + 1}" if is_bio else "b1",
+                    "batch_num": (i % 3) + 1 if is_bio else 1,
+                    "batch_order": i + 1,
+                    "samp_number": i + 1,
+                    "role": "biological" if is_bio else "pooled_qc",
+                    "case_or_control": ("Control" if i < n_bio // 2 else "Case") if is_bio else "",
+                    "colaus_identifier": str(1000 + i) if is_bio else "",
+                    "biospecimen_id": f"COLAUS_{1000 + i}" if is_bio else "",
+                    "sex": ("Man" if i % 2 == 0 else "Woman") if is_bio else "",
+                }
+            )
+        cdf = pd.DataFrame(c_rows)
+        cdf.to_csv(udir / "client_metadata.csv", index=False)
+        pd.DataFrame(
+            {
+                "run_id": cdf["run_id"],
+                "study_id": "CLIENT_COLAUS",
+                "assay_id": f"polar_{pol_short}",
+                "role": cdf["role"],
+                "biospecimen_id": cdf["biospecimen_id"],
+                "batch_id": cdf["batch"],
+                "injection_order": cdf["batch_order"],
+                "biological_sex": cdf["sex"],
+                "phenotype_label": cdf["case_or_control"],
+                "polarity": pol_full,
+                "chromatography": "hilic",
+                "mass_analyzer": "qtof",
+            }
+        ).to_parquet(udir / "runs_metadata.parquet", index=False)
+
+    # 3. Save a tiny checkpoint and run evaluate_client_dataset + render_client_embeddings_figures
+    cfg = ChromaFMConfig.preset("tiny", ms2_embed_dim=32, n_studies_adv=16, iso_dim=12)
+    model = ChromaFMModel(cfg).eval()
+    ckpt_p = tmp_path / "tiny.pt"
+    from dataclasses import asdict
+
+    torch.save({"config": asdict(cfg), "model_state_dict": model.state_dict(), "splits": {}}, ckpt_p)
+
+    embs_npz = tmp_path / "client_embs.npz"
+    res = evaluate_client_dataset(
+        model,
+        str(client_root),
+        device=torch.device("cpu"),
+        use_bf16=False,
+        max_tokens=32,
+        min_dqs=0.35,
+        cache_dir=tmp_path / "cache",
+        run_finetune=True,
+        ft_epochs=2,
+        ft_fewshot_trials=2,
+        save_embeddings_path=str(embs_npz),
+    )
+    assert "CLIENT_COLAUS__polar_neg" in res["per_polarity"]
+    assert "CLIENT_COLAUS__polar_pos" in res["per_polarity"]
+    neg_r = res["per_polarity"]["CLIENT_COLAUS__polar_neg"]
+    assert neg_r["n_pooled_qc"] == n_qc
+    assert neg_r["pooled_qc_cosine"] is not None
+    assert neg_r["sex"]["probe_auroc"] is not None
+    assert neg_r["sex"]["finetuned_auroc"] is not None
+    assert neg_r["sex"]["raw_ms1_auroc"] is not None
+    assert neg_r["case_or_control"]["probe_auroc"] is not None
+    assert neg_r["case_or_control"]["finetuned_auroc"] is not None
+    assert res["paired_cross_polarity"]["cross_polarity_twins"]["n_paired_subjects"] == n_bio
+    assert res["paired_cross_polarity"]["cross_polarity_zero_shot_sex"]["mean_xpol_auroc"] is not None
+    assert res["paired_cross_polarity"]["cross_polarity_zero_shot_case_or_control"]["mean_xpol_auroc"] is not None
+    assert embs_npz.exists()
+
+    viz = render_client_embeddings_figures(
+        checkpoint_path=str(ckpt_p),
+        client_location=str(client_root),
+        output_dir=tmp_path / "figs",
+        max_tokens=32,
+        min_dqs=0.35,
+        cache_dir=tmp_path / "cache",
+        load_embeddings_path=str(embs_npz),
+    )
+    assert len(viz["saved_figures"]) == 3
+    for fp in viz["saved_figures"]:
+        assert Path(fp).exists() and Path(fp).stat().st_size > 10_000
+
+
+
 
 
 

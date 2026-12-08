@@ -32,6 +32,7 @@ from chromafm.model.alignment import (
     preindex_unit,
 )
 from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
+from chromafm.model.client_eval import evaluate_client_dataset
 from chromafm.model.dataset import DiskBackedChromaFMDataset, make_collate_fn, sync_corpus_for_training
 
 DEFAULT_CORPUS = "s3://sagemaker-eu-central-2-302263068870/mohsen_folder/chromafm/corpus"
@@ -685,6 +686,9 @@ def evaluate_checkpoint(
     max_align_pairs: int = 6000,
     run_sinkhorn: bool = True,
     save_embeddings_path: str | None = None,
+    client_dir: str | None = None,
+    run_client_finetune: bool = True,
+    client_only: bool = False,
 ) -> dict[str, object]:
     """Load checkpoint and evaluate all 3 Phase 2 goals strictly MS1-only."""
     cdir = Path(cache_dir)
@@ -708,6 +712,29 @@ def evaluate_checkpoint(
     model = ChromaFMModel(cfg).to(device)
     model.load_state_dict(ckpt["model_state_dict"], strict=False)
     model.eval()
+
+    if client_only:
+        if not client_dir:
+            return {"error": "--client-only requires --client-dir"}
+        client_save = None
+        if save_embeddings_path:
+            sp = Path(save_embeddings_path)
+            client_save = str(sp.with_name(f"{sp.stem}_client{sp.suffix or '.npz'}"))
+        return {
+            "client_evaluation": evaluate_client_dataset(
+                model,
+                client_dir,
+                device=device,
+                use_bf16=use_bf16,
+                max_tokens=max_tokens,
+                min_dqs=min_dqs,
+                cache_dir=cdir,
+                run_finetune=run_client_finetune,
+                ft_epochs=ft_epochs,
+                ft_fewshot_trials=max(ft_fewshot_trials, 5),
+                save_embeddings_path=client_save,
+            )
+        }
 
     splits = ckpt.get("splits", {})
     if split == "heldout":
@@ -1209,7 +1236,7 @@ def evaluate_checkpoint(
         p_pos = p[p > 1e-12]
         erank = round(float(np.exp(-np.sum(p_pos * np.log(p_pos)))), 2)
 
-    return {
+    report_out: dict[str, object] = {
         "split": split,
         "n_runs": len(ds),
         "studies": sorted(set(studies)),
@@ -1243,6 +1270,25 @@ def evaluate_checkpoint(
         "goal3_summary": align_summary,
         "goal3_zero_shot_cross_study_alignment": align_results,
     }
+    if client_dir:
+        client_save = None
+        if save_embeddings_path:
+            sp = Path(save_embeddings_path)
+            client_save = str(sp.with_name(f"{sp.stem}_client{sp.suffix or '.npz'}"))
+        report_out["client_evaluation"] = evaluate_client_dataset(
+            model,
+            client_dir,
+            device=device,
+            use_bf16=use_bf16,
+            max_tokens=max_tokens,
+            min_dqs=min_dqs,
+            cache_dir=cdir,
+            run_finetune=run_client_finetune,
+            ft_epochs=ft_epochs,
+            ft_fewshot_trials=max(ft_fewshot_trials, 5),
+            save_embeddings_path=client_save,
+        )
+    return report_out
 
 
 def main() -> None:
@@ -1269,6 +1315,21 @@ def main() -> None:
         default=None,
         help="Optional .npz path to save encoded sample embeddings for reuse in visualize_embeddings.py.",
     )
+    parser.add_argument(
+        "--client-dir",
+        default=None,
+        help="Optional extracted client eval dir or s3:// prefix (e.g. CoLaus NEG/POS); printed LAST.",
+    )
+    parser.add_argument(
+        "--no-client-finetune",
+        action="store_true",
+        help="Skip fine-tuning on --client-dir (by default client fine-tuning runs even under --fast).",
+    )
+    parser.add_argument(
+        "--client-only",
+        action="store_true",
+        help="Evaluate ONLY --client-dir (skips public held-out corpus evaluation).",
+    )
     parser.add_argument("--output-json", default=None, help="Optional path to save evaluation report JSON.")
     args = parser.parse_args()
 
@@ -1288,36 +1349,49 @@ def main() -> None:
         max_align_pairs=max_ap,
         run_sinkhorn=not args.no_sinkhorn,
         save_embeddings_path=args.save_embeddings,
+        client_dir=args.client_dir,
+        run_client_finetune=not args.no_client_finetune,
+        client_only=args.client_only,
     )
     txt = json.dumps(report, indent=2)
     if args.output_json:
         Path(args.output_json).write_text(txt, encoding="utf-8")
-    # Print compact headline report (omitting huge per-study-pair dict when >20 pairs)
-    pairs_dict = report.get("goal3_zero_shot_cross_study_alignment", {})
-    if isinstance(pairs_dict, dict) and len(pairs_dict) > 20:
-        compact = {k: v for k, v in report.items() if k != "goal3_zero_shot_cross_study_alignment"}
-        hard = [v for v in pairs_dict.values() if isinstance(v, dict) and v.get("mean_mass_candidates", 0) >= 2.0]
-        if hard:
-            tot = sum(float(v["n_gt"]) for v in hard)
-            compact["goal3_hard_isomer_summary"] = {
-                "n_study_pairs": len(hard),
-                "total_gt_pairs": tot,
-                "chromafm_r1": round(sum(float(v["recall_at_1"]) * float(v["n_gt"]) for v in hard) / tot, 4),
-                "chromafm_sinkhorn_r1": round(
-                    sum(float(v.get("sinkhorn_recall_at_1", 0.0)) * float(v["n_gt"]) for v in hard) / tot, 4
-                ),
-                "mass_only_r1": round(sum(float(v.get("mass_only_recall_at_1", 0.0)) * float(v["n_gt"]) for v in hard) / tot, 4),
-                "random_r1": round(sum(float(v.get("random_recall_at_1", 0.0)) * float(v["n_gt"]) for v in hard) / tot, 4),
-                "chromafm_mrr": round(sum(float(v["mrr"]) * float(v["n_gt"]) for v in hard) / tot, 4),
-                "chromafm_sinkhorn_mrr": round(
-                    sum(float(v.get("sinkhorn_mrr", 0.0)) * float(v["n_gt"]) for v in hard) / tot, 4
-                ),
-                "mass_only_mrr": round(sum(float(v.get("mass_only_mrr", 0.0)) * float(v["n_gt"]) for v in hard) / tot, 4),
-                "chromafm_r5": round(sum(float(v["recall_at_5"]) * float(v["n_gt"]) for v in hard) / tot, 4),
-            }
-        print(json.dumps(compact, indent=2), flush=True)
-    else:
-        print(txt, flush=True)
+
+    # Print public headline report FIRST (omitting huge per-study-pair dict), then print Client Evaluation LAST!
+    client_block = report.get("client_evaluation")
+    public_report = {k: v for k, v in report.items() if k != "client_evaluation"}
+    if public_report:
+        pairs_dict = public_report.get("goal3_zero_shot_cross_study_alignment", {})
+        if isinstance(pairs_dict, dict) and len(pairs_dict) > 20:
+            compact = {k: v for k, v in public_report.items() if k != "goal3_zero_shot_cross_study_alignment"}
+            hard = [v for v in pairs_dict.values() if isinstance(v, dict) and v.get("mean_mass_candidates", 0) >= 2.0]
+            if hard:
+                tot = sum(float(v["n_gt"]) for v in hard)
+                compact["goal3_hard_isomer_summary"] = {
+                    "n_study_pairs": len(hard),
+                    "total_gt_pairs": tot,
+                    "chromafm_r1": round(sum(float(v["recall_at_1"]) * float(v["n_gt"]) for v in hard) / tot, 4),
+                    "chromafm_sinkhorn_r1": round(
+                        sum(float(v.get("sinkhorn_recall_at_1", 0.0)) * float(v["n_gt"]) for v in hard) / tot, 4
+                    ),
+                    "mass_only_r1": round(sum(float(v.get("mass_only_recall_at_1", 0.0)) * float(v["n_gt"]) for v in hard) / tot, 4),
+                    "random_r1": round(sum(float(v.get("random_recall_at_1", 0.0)) * float(v["n_gt"]) for v in hard) / tot, 4),
+                    "chromafm_mrr": round(sum(float(v["mrr"]) * float(v["n_gt"]) for v in hard) / tot, 4),
+                    "chromafm_sinkhorn_mrr": round(
+                        sum(float(v.get("sinkhorn_mrr", 0.0)) * float(v["n_gt"]) for v in hard) / tot, 4
+                    ),
+                    "mass_only_mrr": round(sum(float(v.get("mass_only_mrr", 0.0)) * float(v["n_gt"]) for v in hard) / tot, 4),
+                    "chromafm_r5": round(sum(float(v["recall_at_5"]) * float(v["n_gt"]) for v in hard) / tot, 4),
+                }
+            print(json.dumps(compact, indent=2), flush=True)
+        else:
+            print(json.dumps(public_report, indent=2), flush=True)
+
+    if client_block is not None:
+        print("\n" + "=" * 72, flush=True)
+        print("CLIENT EVALUATION (STRICTLY EXTERNAL, MS1-ONLY)", flush=True)
+        print("=" * 72, flush=True)
+        print(json.dumps(client_block, indent=2), flush=True)
 
 
 if __name__ == "__main__":

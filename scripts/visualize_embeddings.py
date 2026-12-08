@@ -37,6 +37,7 @@ from torch.utils.data import DataLoader
 
 from chromafm.corpus.worker import s3_download_file
 from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
+from chromafm.model.client_eval import render_client_embeddings_figures
 from chromafm.model.dataset import DiskBackedChromaFMDataset, make_collate_fn, sync_corpus_for_training
 
 DEFAULT_CORPUS = "s3://sagemaker-eu-central-2-302263068870/mohsen_folder/chromafm/corpus"
@@ -1269,22 +1270,59 @@ def main() -> None:
         default=6000,
         help="Stratified point cap for global 2D t-SNE/UMAP scatter plot (0 = all points; PCA/metrics always use all runs).",
     )
+    parser.add_argument(
+        "--client-dir",
+        default=None,
+        help="Optional extracted client eval dir or s3:// prefix to render dedicated 4x3 client PNGs.",
+    )
+    parser.add_argument(
+        "--load-client-embeddings",
+        default=None,
+        help="Optional cached client embeddings .npz (auto-detected from --load-embeddings <stem>_client.npz if omitted).",
+    )
+    parser.add_argument(
+        "--client-only",
+        action="store_true",
+        help="Render ONLY the client 4x3 embedding PNGs (skip public held-out figures).",
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
-    summary = generate_visualizations(
-        args.checkpoint,
-        args.corpus,
-        args.output_dir,
-        split=args.split,
-        max_tokens=args.max_tokens,
-        min_dqs=args.min_dqs,
-        cache_dir=args.cache_dir,
-        studies=args.studies,
-        seed=args.seed,
-        load_embeddings_path=args.load_embeddings,
-        max_tsne_points=args.max_tsne_points,
-    )
+    summary: dict[str, object] = {}
+    if not args.client_only:
+        summary = generate_visualizations(
+            args.checkpoint,
+            args.corpus,
+            args.output_dir,
+            split=args.split,
+            max_tokens=args.max_tokens,
+            min_dqs=args.min_dqs,
+            cache_dir=args.cache_dir,
+            studies=args.studies,
+            seed=args.seed,
+            load_embeddings_path=args.load_embeddings,
+            max_tsne_points=args.max_tsne_points,
+        )
+
+    if args.client_dir:
+        client_embs_p = args.load_client_embeddings
+        if not client_embs_p and args.load_embeddings:
+            ep = Path(args.load_embeddings)
+            cand = ep.with_name(f"{ep.stem}_client{ep.suffix or '.npz'}")
+            if cand.exists():
+                client_embs_p = str(cand)
+        client_viz = render_client_embeddings_figures(
+            checkpoint_path=args.checkpoint,
+            client_location=args.client_dir,
+            output_dir=args.output_dir,
+            max_tokens=args.max_tokens,
+            min_dqs=args.min_dqs,
+            cache_dir=Path(args.cache_dir),
+            load_embeddings_path=client_embs_p,
+            seed=args.seed,
+        )
+        summary["client_visualizations"] = client_viz
+
     print(json.dumps(summary, indent=2), flush=True)
 
 
