@@ -1516,6 +1516,77 @@ def test_v4_five_pillar_architecture_intensity_rank_and_mass_tie_honesty() -> No
     assert torch.allclose(y_batch[:1], y_single, atol=1e-6)
 
 
+def test_same_matrix_vs_cross_tissue_twin_evaluation() -> None:
+    """Verify Same-Matrix twins (CSF_NEG<->CSF_POS, PLASMA_NEG<->PLASMA_POS) are cleanly separated from Cross-Tissue twins (CSF<->PLASMA)."""
+    from chromafm.model.twin_eval import (
+        canonicalize_tissue_matrix,
+        evaluate_multi_method_twins,
+        is_cross_tissue_pair,
+        is_same_matrix_pair,
+    )
+
+    assert canonicalize_tissue_matrix("cerebrospinal fluid", "CSF_NEG_mass_spectrometry") == "csf"
+    assert canonicalize_tissue_matrix("", "PLASMA_POS_mass_spectrometry") == "plasma"
+    assert canonicalize_tissue_matrix("", "NEG_1_Cecal_metabolite_profiling") == "cecal"
+    assert canonicalize_tissue_matrix("", "POS_1_Serum_metabolite_profiling") == "serum"
+    assert canonicalize_tissue_matrix("blood", "Serum_POS") == "serum"
+    assert canonicalize_tissue_matrix("renal cortex", "a0") == "kidney"
+    assert canonicalize_tissue_matrix("adrenal gland", "a0") == "adrenal gland"
+    assert canonicalize_tissue_matrix("", "LC-MS_negative_reverse-phase_metabolite_profiling") == ""
+    assert is_cross_tissue_pair("csf", "plasma") is True
+    assert is_same_matrix_pair("csf", "csf") is True
+    assert is_same_matrix_pair("plasma", "") is True  # missing metadata on one side is not cross-tissue
+
+    # Synthetic MTBLS413-style study: 6 subjects x 4 assays (CSF_NEG, CSF_POS, PLASMA_NEG, PLASMA_POS).
+    # CSF lives in dims [0..7], Plasma lives in dims [8..15] (orthogonal tissues!),
+    # while POS <-> NEG of the SAME tissue share the exact subject vector!
+    n_subj = 6
+    embs_list: list[np.ndarray] = []
+    studies: list[str] = []
+    assays: list[str] = []
+    bios: list[str | None] = []
+    pols: list[int] = []
+    mats: list[str] = []
+    for subj in range(n_subj):
+        v_csf = np.zeros(16, dtype=np.float32)
+        v_csf[0] = 1.0  # shared CSF organ axis
+        v_csf[1 + subj] = 0.8  # subject identity inside CSF
+        v_csf /= np.linalg.norm(v_csf)
+
+        v_pla = np.zeros(16, dtype=np.float32)
+        v_pla[8] = 1.0  # shared Plasma organ axis (orthogonal to CSF!)
+        v_pla[9 + ((subj + 2) % n_subj)] = 0.8  # scrambled subject axis vs CSF
+        v_pla /= np.linalg.norm(v_pla)
+
+        for aid, pol, mat, vec in (
+            ("CSF_NEG_mass_spectrometry", 2, "csf", v_csf),
+            ("CSF_POS_mass_spectrometry", 1, "csf", v_csf),
+            ("PLASMA_NEG_mass_spectrometry", 2, "plasma", v_pla),
+            ("PLASMA_POS_mass_spectrometry", 1, "plasma", v_pla),
+        ):
+            embs_list.append(vec)
+            studies.append("MTBLS_SYNTH")
+            assays.append(aid)
+            bios.append(f"SUBJ_{subj}")
+            pols.append(pol)
+            mats.append(mat)
+
+    embs = np.stack(embs_list, axis=0)
+    res = evaluate_multi_method_twins(embs, studies, assays, bios, pols, mats)
+    assert res["same_matrix_twin_n"] == 24
+    assert res["same_matrix_twin_r1"] == 1.0
+    assert res["same_matrix_cross_polarity_twin_n"] == 24
+    assert res["same_matrix_cross_polarity_twin_r1"] == 1.0
+    assert res["cross_tissue_twin_n"] == 24
+    assert res["cross_tissue_twin_r1"] is not None and float(res["cross_tissue_twin_r1"]) < 1.0
+    # Per-study breakdown reports both matrices and separate Same-Matrix vs Cross-Tissue R@1
+    by_s = res["twin_by_study"]
+    assert isinstance(by_s, dict) and "MTBLS_SYNTH" in by_s
+    assert by_s["MTBLS_SYNTH"]["same_matrix_r1"] == 1.0
+    assert by_s["MTBLS_SYNTH"]["matrices"] == ["csf", "plasma"]
+
+
+
 
 
 

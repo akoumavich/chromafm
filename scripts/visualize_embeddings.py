@@ -39,6 +39,11 @@ from chromafm.corpus.worker import s3_download_file
 from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
 from chromafm.model.client_eval import render_client_embeddings_figures
 from chromafm.model.dataset import DiskBackedChromaFMDataset, make_collate_fn, sync_corpus_for_training
+from chromafm.model.twin_eval import (
+    canonicalize_tissue_matrix,
+    is_cross_tissue_pair,
+    is_same_matrix_pair,
+)
 
 DEFAULT_CORPUS = "s3://sagemaker-eu-central-2-302263068870/mohsen_folder/chromafm/corpus"
 
@@ -592,6 +597,10 @@ def generate_visualizations(
         _classify_bio_matrix(ont_map.get((e.unit_id, e.run_id), {}), e.role)
         for e in ds.index_entries
     ]
+    run_matrices = [
+        canonicalize_tissue_matrix(ont_map.get((e.unit_id, e.run_id), {}).get("uberon_tissue"), e.assay_id)
+        for e in ds.index_entries
+    ]
 
     sil = _study_silhouette_cosine(embs, study_ids)
     ann_idx = [i for i, m in enumerate(bio_matrices) if m not in ("Unannotated", "Blank / Control")]
@@ -1058,50 +1067,84 @@ def generate_visualizations(
                     label=f"{aid} ({int(m.sum())})",
                     zorder=3,
                 )
-            # Draw lines between same-biospecimen twins across assays, colored by Rank-1 hit vs miss
-            hits = 0
-            tot = 0
+            # Draw lines between SAME-MATRIX twins across assays (colored by Rank-1 hit vs miss);
+            # report Cross-Tissue R@1 separately when the study spans multiple organs/biofluids.
+            sm_hits = 0
+            sm_tot = 0
+            ct_hits = 0
+            ct_tot = 0
             drawn: set[tuple[int, int]] = set()
             for loc_i, g_i in enumerate(idxs):
                 if not bios[g_i]:
                     continue
-                partners = [
+                mi = run_matrices[g_i]
+                sm_partners = [
                     loc_j
                     for loc_j, g_j in enumerate(idxs)
-                    if loc_j != loc_i and bios[g_j] == bios[g_i] and assay_ids[g_j] != assay_ids[g_i]
+                    if loc_j != loc_i
+                    and bios[g_j] == bios[g_i]
+                    and assay_ids[g_j] != assay_ids[g_i]
+                    and is_same_matrix_pair(mi, run_matrices[g_j])
                 ]
-                cands = [loc_j for loc_j, g_j in enumerate(idxs) if assay_ids[g_j] != assay_ids[g_i]]
-                if not partners or len(cands) < 2:
-                    continue
-                sims = sub_emb[cands] @ sub_emb[loc_i]
-                top1 = cands[int(np.argmax(sims))]
-                is_hit = top1 in partners
-                tot += 1
-                if is_hit:
-                    hits += 1
-                p0 = partners[0]
-                edge = (min(loc_i, p0), max(loc_i, p0))
-                if edge not in drawn:
-                    drawn.add(edge)
-                    ax.plot(
-                        [coords[loc_i, 0], coords[p0, 0]],
-                        [coords[loc_i, 1], coords[p0, 1]],
-                        color="#2ca02c" if is_hit else "#d62728",
-                        alpha=0.55 if is_hit else 0.18,
-                        linewidth=1.3 if is_hit else 0.6,
-                        zorder=2,
-                    )
-            r1 = hits / max(tot, 1)
+                sm_cands = [
+                    loc_j
+                    for loc_j, g_j in enumerate(idxs)
+                    if assay_ids[g_j] != assay_ids[g_i] and is_same_matrix_pair(mi, run_matrices[g_j])
+                ]
+                if sm_partners and len(sm_cands) >= 2:
+                    sims = sub_emb[sm_cands] @ sub_emb[loc_i]
+                    top1 = sm_cands[int(np.argmax(sims))]
+                    is_hit = top1 in sm_partners
+                    sm_tot += 1
+                    if is_hit:
+                        sm_hits += 1
+                    p0 = sm_partners[0]
+                    edge = (min(loc_i, p0), max(loc_i, p0))
+                    if edge not in drawn:
+                        drawn.add(edge)
+                        ax.plot(
+                            [coords[loc_i, 0], coords[p0, 0]],
+                            [coords[loc_i, 1], coords[p0, 1]],
+                            color="#2ca02c" if is_hit else "#d62728",
+                            alpha=0.55 if is_hit else 0.18,
+                            linewidth=1.3 if is_hit else 0.6,
+                            zorder=2,
+                        )
+                ct_partners = [
+                    loc_j
+                    for loc_j, g_j in enumerate(idxs)
+                    if loc_j != loc_i
+                    and bios[g_j] == bios[g_i]
+                    and assay_ids[g_j] != assay_ids[g_i]
+                    and is_cross_tissue_pair(mi, run_matrices[g_j])
+                ]
+                ct_cands = [
+                    loc_j
+                    for loc_j, g_j in enumerate(idxs)
+                    if assay_ids[g_j] != assay_ids[g_i] and is_cross_tissue_pair(mi, run_matrices[g_j])
+                ]
+                if ct_partners and len(ct_cands) >= 2:
+                    ct_sims = sub_emb[ct_cands] @ sub_emb[loc_i]
+                    ct_top1 = ct_cands[int(np.argmax(ct_sims))]
+                    ct_tot += 1
+                    if ct_top1 in ct_partners:
+                        ct_hits += 1
+            sm_r1 = sm_hits / max(sm_tot, 1)
+            if ct_tot > 0:
+                ct_r1 = ct_hits / max(ct_tot, 1)
+                title_line2 = f"Same-Matrix R@1={sm_r1:.1%} ({sm_hits}/{sm_tot}) | Cross-Tissue={ct_r1:.1%}"
+            else:
+                title_line2 = f"Same-Matrix R@1={sm_r1:.1%} ({sm_hits}/{sm_tot}) | PCA {tv1:.0f}%+{tv2:.0f}%"
             ax.set_title(
-                f"{sid} Multi-Method Twins\nR@1={r1:.1%} ({hits}/{tot}) | PCA {tv1:.0f}%+{tv2:.0f}%",
-                fontsize=10.5,
+                f"{sid} Multi-Method Twins\n{title_line2}",
+                fontsize=10.2,
                 fontweight="bold",
             )
             ax.grid(alpha=0.2)
             ax.legend(fontsize=8, loc="best", framealpha=0.85)
 
         fig.suptitle(
-            "Multi-Method Twin Alignment (Green Lines = Top-1 Hit, Red Lines = Miss)",
+            "Multi-Method Twin Alignment — Same-Matrix Pairs (Green = Top-1 Hit, Red = Miss)",
             fontsize=13,
             fontweight="bold",
             y=0.99,
@@ -1119,7 +1162,8 @@ def generate_visualizations(
     n = len(embs)
     diff_study_cos: list[float] = []
     same_study_diff_subj_cos: list[float] = []
-    twin_cos: list[float] = []
+    same_matrix_twin_cos: list[float] = []
+    cross_tissue_twin_cos: list[float] = []
     qc_cos: list[float] = []
     qc_assay_means: list[float] = []
 
@@ -1146,6 +1190,7 @@ def generate_visualizations(
         s_roles = np.asarray([roles[i] for i in idxs], dtype=object)
         s_assays = np.asarray([assay_ids[i] for i in idxs], dtype=object)
         s_bios = np.asarray([bios[i] or "" for i in idxs], dtype=object)
+        s_mats = np.asarray([run_matrices[i] for i in idxs], dtype=object)
 
         is_qc_pair = (s_roles[iu] == "pooled_qc") & (s_roles[ju] == "pooled_qc") & (s_assays[iu] == s_assays[ju])
         if np.any(is_qc_pair):
@@ -1164,7 +1209,13 @@ def generate_visualizations(
 
         is_twin = (~is_qc_pair) & (s_bios[iu] != "") & (s_bios[iu] == s_bios[ju]) & (s_assays[iu] != s_assays[ju])
         if np.any(is_twin):
-            twin_cos.extend(sub_c[iu[is_twin], ju[is_twin]].astype(np.float64).tolist())
+            is_ct_pair = (s_mats[iu] != "") & (s_mats[ju] != "") & (s_mats[iu] != s_mats[ju])
+            sm_mask = is_twin & (~is_ct_pair)
+            ct_mask = is_twin & is_ct_pair
+            if np.any(sm_mask):
+                same_matrix_twin_cos.extend(sub_c[iu[sm_mask], ju[sm_mask]].astype(np.float64).tolist())
+            if np.any(ct_mask):
+                cross_tissue_twin_cos.extend(sub_c[iu[ct_mask], ju[ct_mask]].astype(np.float64).tolist())
 
         is_diff_subj = (~is_qc_pair) & (~is_twin) & (s_roles[iu] != "pooled_qc") & (s_roles[ju] != "pooled_qc")
         if np.any(is_diff_subj):
@@ -1184,7 +1235,24 @@ def generate_visualizations(
             f"Same Study, Diff Subject (mean={np.mean(same_study_diff_subj_cos):.2f})" if same_study_diff_subj_cos else "",
             "#1f77b4",
         ),
-        (twin_cos, f"Multi-Method Twins (mean={np.mean(twin_cos):.2f}, n={len(twin_cos)})" if twin_cos else "", "#2ca02c"),
+        (
+            same_matrix_twin_cos,
+            (
+                f"Same-Matrix Twins (mean={np.mean(same_matrix_twin_cos):.2f}, n={len(same_matrix_twin_cos)})"
+                if same_matrix_twin_cos
+                else ""
+            ),
+            "#2ca02c",
+        ),
+        (
+            cross_tissue_twin_cos,
+            (
+                f"Cross-Tissue Twins (mean={np.mean(cross_tissue_twin_cos):.2f}, n={len(cross_tissue_twin_cos)})"
+                if cross_tissue_twin_cos
+                else ""
+            ),
+            "#9467bd",
+        ),
         (
             qc_cos,
             (

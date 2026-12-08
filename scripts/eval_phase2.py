@@ -34,6 +34,11 @@ from chromafm.model.alignment import (
 from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
 from chromafm.model.client_eval import evaluate_client_dataset
 from chromafm.model.dataset import DiskBackedChromaFMDataset, make_collate_fn, sync_corpus_for_training
+from chromafm.model.twin_eval import (
+    canonicalize_tissue_matrix,
+    evaluate_multi_method_twins,
+    load_run_tissue_map,
+)
 
 DEFAULT_CORPUS = "s3://sagemaker-eu-central-2-302263068870/mohsen_folder/chromafm/corpus"
 
@@ -916,10 +921,8 @@ def evaluate_checkpoint(
     qc_assay_means: list[float] = []
     qc_assay_medians: list[float] = []
     by_unit_runs: dict[tuple[str, str], list[int]] = defaultdict(list)
-    by_study_runs: dict[str, list[int]] = defaultdict(list)
     for idx_i in range(len(embs)):
         by_unit_runs[(studies[idx_i], assays[idx_i])].append(idx_i)
-        by_study_runs[studies[idx_i]].append(idx_i)
 
     for uid_pair in sorted(by_unit_runs.keys()):
         all_u = by_unit_runs[uid_pair]
@@ -934,113 +937,21 @@ def evaluate_checkpoint(
                 qc_assay_means.append(float(np.mean(vals)))
                 qc_assay_medians.append(float(np.median(vals)))
 
-    twin_r1 = 0
-    twin_r5 = 0
-    twin_mrr = 0.0
-    twin_rand_r1 = 0.0
-    twin_n = 0
-
-    xpol_r1 = 0
-    xpol_r5 = 0
-    xpol_mrr = 0.0
-    xpol_rand_r1 = 0.0
-    xpol_n = 0
-
-    spol_r1 = 0
-    spol_n = 0
-
-    twin_study_stats: dict[str, dict[str, float]] = defaultdict(
-        lambda: {"r1": 0.0, "rand_r1": 0.0, "n": 0.0, "xpol_r1": 0.0, "xpol_n": 0.0}
+    heldout_uids = {s.unit_id for s in ds.index_entries}
+    heldout_dirs = [adir for adir in assay_dirs if adir.name in heldout_uids]
+    tissue_map = load_run_tissue_map(heldout_dirs)
+    run_matrices = [
+        canonicalize_tissue_matrix(tissue_map.get((s.unit_id, s.run_id)), s.assay_id)
+        for s in ds.index_entries
+    ]
+    twin_metrics = evaluate_multi_method_twins(
+        embs,
+        studies,
+        assays,
+        bios,
+        sample_pols,
+        run_matrices,
     )
-
-    for sid, s_runs in by_study_runs.items():
-        if len(s_runs) < 2:
-            continue
-        by_bio_s: dict[str, list[int]] = defaultdict(list)
-        by_assay_s: dict[str, list[int]] = defaultdict(list)
-        for idx_i in s_runs:
-            by_assay_s[assays[idx_i]].append(idx_i)
-            if bios[idx_i]:
-                by_bio_s[bios[idx_i]].append(idx_i)
-        if len(by_assay_s) < 2:
-            continue
-        # Precompute study-local similarity matrix ONCE in BLAS (~500x faster than O(N^2) Python loop!)
-        s_pos = {idx_i: p for p, idx_i in enumerate(s_runs)}
-        s_embs = embs[s_runs]
-        s_sim = s_embs @ s_embs.T
-        s_assays = [assays[idx_i] for idx_i in s_runs]
-        s_pols = [sample_pols[idx_i] for idx_i in s_runs]
-
-        for b_id, b_runs in by_bio_s.items():
-            if len(b_runs) < 2:
-                continue
-            for i in b_runs:
-                pi = s_pos[i]
-                ai = assays[i]
-                partners = [s_pos[j] for j in b_runs if j != i and assays[j] != ai]
-                if not partners:
-                    continue
-                cand_loc = [p for p in range(len(s_runs)) if s_assays[p] != ai]
-                if len(cand_loc) < 2:
-                    continue
-                sims_all = s_sim[pi, cand_loc]
-                p_best_sim = max(float(s_sim[pi, p]) for p in partners)
-                best_rank = int(np.sum(sims_all > p_best_sim)) + 1
-                rand_p = min(1.0, len(partners) / float(len(cand_loc)))
-                twin_n += 1
-                twin_rand_r1 += rand_p
-                st = twin_study_stats[sid]
-                st["n"] += 1.0
-                st["rand_r1"] += rand_p
-                if best_rank == 1:
-                    twin_r1 += 1
-                    st["r1"] += 1.0
-                if best_rank <= 5:
-                    twin_r5 += 1
-                twin_mrr += 1.0 / float(best_rank)
-
-                # Cross-polarity (POS <-> NEG) vs Same-polarity multi-assay breakdown
-                pol_i = s_pols[pi]
-                if pol_i > 0:
-                    xpol_partners = [p for p in partners if s_pols[p] > 0 and s_pols[p] != pol_i]
-                    xpol_cand = [p for p in cand_loc if s_pols[p] > 0 and s_pols[p] != pol_i]
-                    if xpol_partners and len(xpol_cand) >= 2:
-                        x_sims = s_sim[pi, xpol_cand]
-                        xp_best = max(float(s_sim[pi, p]) for p in xpol_partners)
-                        x_rank = int(np.sum(x_sims > xp_best)) + 1
-                        xpol_n += 1
-                        xpol_rand_r1 += min(1.0, len(xpol_partners) / float(len(xpol_cand)))
-                        st["xpol_n"] += 1.0
-                        if x_rank == 1:
-                            xpol_r1 += 1
-                            st["xpol_r1"] += 1.0
-                        if x_rank <= 5:
-                            xpol_r5 += 1
-                        xpol_mrr += 1.0 / float(x_rank)
-
-                    spol_partners = [p for p in partners if s_pols[p] == pol_i]
-                    spol_cand = [p for p in cand_loc if s_pols[p] == pol_i]
-                    if spol_partners and len(spol_cand) >= 2:
-                        sp_sims = s_sim[pi, spol_cand]
-                        sp_best = max(float(s_sim[pi, p]) for p in spol_partners)
-                        s_rank = int(np.sum(sp_sims > sp_best)) + 1
-                        spol_n += 1
-                        if s_rank == 1:
-                            spol_r1 += 1
-
-    twin_by_study: dict[str, dict[str, float | int | None]] = {}
-    for sid, st in sorted(twin_study_stats.items(), key=lambda kv: kv[1]["n"], reverse=True)[:10]:
-        n_s = int(st["n"])
-        if n_s < 10:
-            continue
-        nx_s = int(st["xpol_n"])
-        twin_by_study[sid] = {
-            "n": n_s,
-            "r1": round(st["r1"] / float(n_s), 4),
-            "random_r1": round(st["rand_r1"] / float(n_s), 4),
-            "cross_polarity_r1": round(st["xpol_r1"] / float(nx_s), 4) if nx_s > 0 else None,
-            "cross_polarity_n": nx_s,
-        }
 
     print(f"[eval 3/4] Done Goal 2 in {time.perf_counter() - t_stage:.1f}s", flush=True)
 
@@ -1304,19 +1215,7 @@ def evaluate_checkpoint(
             "pooled_qc_macro_cosine": round(float(np.mean(qc_assay_means)), 4) if qc_assay_means else None,
             "pooled_qc_macro_median_cosine": round(float(np.mean(qc_assay_medians)), 4) if qc_assay_medians else None,
             "pooled_qc_n_clean_assays": len(qc_assay_means),
-            "multi_method_twin_r1": round(twin_r1 / float(twin_n), 4) if twin_n > 0 else None,
-            "multi_method_twin_random_r1": round(twin_rand_r1 / float(twin_n), 4) if twin_n > 0 else None,
-            "multi_method_twin_r5": round(twin_r5 / float(twin_n), 4) if twin_n > 0 else None,
-            "multi_method_twin_mrr": round(twin_mrr / float(twin_n), 4) if twin_n > 0 else None,
-            "multi_method_twin_n": twin_n,
-            "cross_polarity_twin_r1": round(xpol_r1 / float(xpol_n), 4) if xpol_n > 0 else None,
-            "cross_polarity_twin_random_r1": round(xpol_rand_r1 / float(xpol_n), 4) if xpol_n > 0 else None,
-            "cross_polarity_twin_r5": round(xpol_r5 / float(xpol_n), 4) if xpol_n > 0 else None,
-            "cross_polarity_twin_mrr": round(xpol_mrr / float(xpol_n), 4) if xpol_n > 0 else None,
-            "cross_polarity_twin_n": xpol_n,
-            "same_polarity_twin_r1": round(spol_r1 / float(spol_n), 4) if spol_n > 0 else None,
-            "same_polarity_twin_n": spol_n,
-            "twin_by_study": twin_by_study,
+            **twin_metrics,
             "study_cosine_silhouette": _study_silhouette_cosine(embs, studies),
             "h_bio_effective_rank": erank,
         },
