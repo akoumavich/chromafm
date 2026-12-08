@@ -453,6 +453,7 @@ def _encode_dataset(
                 kmd=bdev["kmd"],
                 relative_rt=bdev["relative_rt"],
                 abundance=bdev["abundance"],
+                intensity_rank=bdev.get("intensity_rank"),
                 dqs=bdev["dqs"],
                 eic_patches=bdev["eic_patches"],
                 iso_features=bdev["iso_features"],
@@ -530,6 +531,8 @@ def generate_visualizations(
     cfg_dict.setdefault("n_pool_queries", 1)
     cfg_dict.setdefault("eic_encoder", "conv1d")
     cfg_dict.setdefault("dino_prototypes", 0)
+    cfg_dict.setdefault("use_intensity_rank", False)
+    cfg_dict.setdefault("use_contrastive_proj", False)
     cfg = ChromaFMConfig(**cfg_dict)
 
     splits = ckpt.get("splits", {})

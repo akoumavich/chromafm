@@ -35,7 +35,9 @@ class ChromaFMConfig:
     use_signed_abundance_pooling: bool = True
     n_pool_queries: int = 8
     eic_encoder: str = "mlp"
-    dino_prototypes: int = 512
+    dino_prototypes: int = 128
+    use_intensity_rank: bool = True
+    use_contrastive_proj: bool = True
 
     @classmethod
     def preset(
@@ -78,6 +80,8 @@ class ChromaFMOutput:
     polarity_logits: torch.Tensor | None = None  # (B, n_pol), adversarial polarity logits via GRL
     chrom_logits: torch.Tensor | None = None  # (B, n_chrom), adversarial chromatography logits via GRL
     dino_logits: torch.Tensor | None = None  # (B, K_proto), cosine prototype logits for dIon/DINO pretraining
+    sample_repr: torch.Tensor | None = None  # (B, D), un-squashed RMSNorm sample representation before L2 norm
+    contrastive_embedding: torch.Tensor | None = None  # (B, D), L2-normalized projector output for L4/L6
 
 
 class _GradientReversalFn(torch.autograd.Function):
@@ -206,7 +210,9 @@ class ContinuousPhysicsTokenizer(nn.Module):
         self.rt_proj = nn.Sequential(nn.Linear(2 * cfg.n_rt_freqs + 1, d // 4), nn.SiLU(), nn.Linear(d // 4, d // 4))
         self.shape_enc = EICShapeEncoder(d // 4, mode=cfg.eic_encoder)
         self.iso_proj = nn.Sequential(nn.Linear(cfg.iso_dim, d // 4), nn.SiLU(), nn.Linear(d // 4, d // 4))
-        self.abund_proj = nn.Sequential(nn.Linear(2, d // 4), nn.SiLU(), nn.Linear(d // 4, d // 4))
+        self.use_intensity_rank = bool(cfg.use_intensity_rank)
+        abund_in_dim = 3 if self.use_intensity_rank else 2
+        self.abund_proj = nn.Sequential(nn.Linear(abund_in_dim, d // 4), nn.SiLU(), nn.Linear(d // 4, d // 4))
         self.mask_abund_token = nn.Parameter(torch.zeros(1, 1, d // 4))
         nn.init.normal_(self.mask_abund_token, std=0.02)
 
@@ -236,6 +242,7 @@ class ContinuousPhysicsTokenizer(nn.Module):
         polarity_id: torch.Tensor,
         chrom_id: torch.Tensor,
         abundance_mask: torch.Tensor | None = None,
+        intensity_rank: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return (feature_tokens [B, M, D], modality_token [B, 1, D])."""
         e_mass = self.mass_enc(mz, kmd)
@@ -244,9 +251,15 @@ class ContinuousPhysicsTokenizer(nn.Module):
         e_shape = self.shape_enc(eic_patches, dqs)
         e_iso = self.iso_proj(iso_features)
 
-        # Abundance encoding with explicit masking support for L1 self-supervision
+        # Abundance encoding with explicit masking support for L1 self-supervision (also masks rank to prevent leakage!)
         is_masked = abundance_mask.float() if abundance_mask is not None else torch.zeros_like(abundance)
-        abund_in = torch.stack([abundance * (1.0 - is_masked), is_masked], dim=-1)
+        keep_f = 1.0 - is_masked
+        if self.use_intensity_rank:
+            irank = intensity_rank if intensity_rank is not None else torch.full_like(abundance, 0.5)
+            irank_c = (irank - 0.5) * 2.0
+            abund_in = torch.stack([abundance * keep_f, irank_c * keep_f, is_masked], dim=-1)
+        else:
+            abund_in = torch.stack([abundance * keep_f, is_masked], dim=-1)
         e_abund = self.abund_proj(abund_in)
         if abundance_mask is not None:
             e_abund = torch.where(abundance_mask.unsqueeze(-1), self.mask_abund_token.expand_as(e_abund), e_abund)
@@ -383,6 +396,18 @@ class ChromaFMModel(nn.Module):
             nn.SiLU(),
             nn.Linear(d, d),
         )
+        # Un-squashed sample norm + SimCLR/DINOv2 projection head isolating L4/L6 contrastive pressure from h_bio
+        self.sample_norm = RMSNorm(d)
+        self.contrastive_proj: nn.Module | None = (
+            nn.Sequential(
+                nn.Linear(d, 2 * d),
+                RMSNorm(2 * d),
+                nn.SiLU(),
+                nn.Linear(2 * d, d),
+            )
+            if bool(cfg.use_contrastive_proj)
+            else None
+        )
 
         # Self-supervised & pretraining heads
         self.abundance_head = nn.Sequential(nn.Linear(d, d // 2), nn.SiLU(), nn.Linear(d // 2, 1))
@@ -428,6 +453,7 @@ class ChromaFMModel(nn.Module):
         chrom_id: torch.Tensor,
         abundance_mask: torch.Tensor | None,
         all_valid_flag: bool,
+        intensity_rank: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Static-shape tokenizer + SetTransformer backbone (ideal target for torch.compile)."""
         b = mz.shape[0]
@@ -443,6 +469,7 @@ class ChromaFMModel(nn.Module):
             polarity_id=polarity_id,
             chrom_id=chrom_id,
             abundance_mask=abundance_mask,
+            intensity_rank=intensity_rank,
         )
         cls_tok = self.cls_bio.expand(b, -1, -1)
         seq = torch.cat([cls_tok, mod_tok, feat_toks], dim=1)  # (B, M + 2, D)
@@ -456,7 +483,7 @@ class ChromaFMModel(nn.Module):
         h = self.final_norm(h)
         return h[:, 0, :], h[:, 2:, :]
 
-    def pool_sample(
+    def pool_sample_repr(
         self,
         h_cls: torch.Tensor,
         z_feat: torch.Tensor,
@@ -465,7 +492,7 @@ class ChromaFMModel(nn.Module):
         abundance: torch.Tensor,
         abundance_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Pool contextualized feature tokens into L2-normalized sample embedding h_bio (supports K>=1 pathway queries)."""
+        """Pool contextualized feature tokens into an un-squashed RMSNorm sample representation h_repr."""
         dqs_bias = torch.log(torch.clamp(dqs, min=0.05)).unsqueeze(-1)  # (B, M, 1)
         gate_logits = self.pool_gate(z_feat) + dqs_bias  # (B, M, K)
         eff_mask = token_mask
@@ -490,8 +517,10 @@ class ChromaFMModel(nn.Module):
                 )
                 abund_eff = torch.clamp(abund_eff, -6.0, 6.0) / 3.0
                 h_signed = torch.sum(aw * (abund_eff.unsqueeze(-1) * z_feat), dim=1)
-                return F.normalize(self.sample_proj(torch.cat([h_cls, h_pool, h_signed], dim=-1)), p=2, dim=-1)
-            return F.normalize(self.sample_proj(torch.cat([h_cls, h_pool], dim=-1)), p=2, dim=-1)
+                raw = self.sample_proj(torch.cat([h_cls, h_pool, h_signed], dim=-1))
+            else:
+                raw = self.sample_proj(torch.cat([h_cls, h_pool], dim=-1))
+            return self.sample_norm(raw) if self.cfg.use_contrastive_proj else raw
 
         # Multi-query pathway pooling: (B, K, D) distinct chemical-pathway readouts
         aw_t = attn_w.transpose(1, 2)  # (B, K, M)
@@ -510,7 +539,24 @@ class ChromaFMModel(nn.Module):
         assert self.query_proj_w is not None and self.query_proj_b is not None
         q_out = torch.einsum("bkc,kco->bko", q_in, self.query_proj_w) + self.query_proj_b  # (B, K, q_out)
         q_flat = F.silu(q_out).reshape(h_cls.shape[0], -1)
-        return F.normalize(self.sample_proj(torch.cat([h_cls, q_flat], dim=-1)), p=2, dim=-1)
+        raw = self.sample_proj(torch.cat([h_cls, q_flat], dim=-1))
+        return self.sample_norm(raw) if self.cfg.use_contrastive_proj else raw
+
+    def pool_sample(
+        self,
+        h_cls: torch.Tensor,
+        z_feat: torch.Tensor,
+        dqs: torch.Tensor,
+        token_mask: torch.Tensor,
+        abundance: torch.Tensor,
+        abundance_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Pool contextualized feature tokens into L2-normalized sample embedding h_bio."""
+        return F.normalize(
+            self.pool_sample_repr(h_cls, z_feat, dqs, token_mask, abundance, abundance_mask),
+            p=2,
+            dim=-1,
+        )
 
     def forward(
         self,
@@ -527,7 +573,8 @@ class ChromaFMModel(nn.Module):
         polarity_id: torch.Tensor,
         chrom_id: torch.Tensor,
         abundance_mask: torch.Tensor | None = None,
-        grl_lambda: float = 0.5,
+        intensity_rank: torch.Tensor | None = None,
+        grl_lambda: float = 0.0,
         all_valid: bool | None = None,
         ms2_batch_idx: torch.Tensor | None = None,
         ms2_tok_idx: torch.Tensor | None = None,
@@ -538,6 +585,7 @@ class ChromaFMModel(nn.Module):
         else:
             all_valid_flag = bool(all_valid)
 
+        irank_in = intensity_rank if intensity_rank is not None else abundance.new_full(abundance.shape, 0.5)
         compiled_map = getattr(self, "_compiled_backbones", None)
         backbone_fn = (
             compiled_map.get(int(mz.shape[1]), self.encode_backbone)
@@ -558,9 +606,12 @@ class ChromaFMModel(nn.Module):
             chrom_id,
             abundance_mask,
             all_valid_flag,
+            irank_in,
         )
 
-        h_bio = self.pool_sample(h_cls, z_feat, dqs, token_mask, abundance, abundance_mask)
+        h_repr = self.pool_sample_repr(h_cls, z_feat, dqs, token_mask, abundance, abundance_mask)
+        h_bio = F.normalize(h_repr, p=2, dim=-1)
+        z_proj = F.normalize(self.contrastive_proj(h_repr), p=2, dim=-1) if self.contrastive_proj is not None else h_bio
 
         pred_abund = self.abundance_head(z_feat).squeeze(-1)
         if not compute_ms2:
@@ -572,11 +623,19 @@ class ChromaFMModel(nn.Module):
                 pred_ms2 = F.normalize(self.ms2_distill_head(z_feat[ms2_batch_idx, ms2_tok_idx]), p=2, dim=-1)
         else:
             pred_ms2 = F.normalize(self.ms2_distill_head(z_feat), p=2, dim=-1)
-        h_rev = grad_reverse(h_bio, lambd=grl_lambda)
-        study_logits = self.study_adversary(h_rev)
-        polarity_logits = self.polarity_adversary(h_rev)
-        chrom_logits = self.chrom_adversary(h_rev)
-        dino_logits = self.dino_head(h_bio) if self.dino_head is not None else None
+
+        if grl_lambda > 0.0:
+            h_rev = grad_reverse(h_bio, lambd=grl_lambda)
+            study_logits = self.study_adversary(h_rev)
+            polarity_logits = self.polarity_adversary(h_rev)
+            chrom_logits = self.chrom_adversary(h_rev)
+        else:
+            study_logits = h_bio.new_zeros((h_bio.shape[0], self.cfg.n_studies_adv))
+            polarity_logits = None
+            chrom_logits = None
+
+        dino_in = h_repr if self.cfg.use_contrastive_proj else h_bio
+        dino_logits = self.dino_head(dino_in) if self.dino_head is not None else None
 
         return ChromaFMOutput(
             feature_embeddings=z_feat,
@@ -587,4 +646,6 @@ class ChromaFMModel(nn.Module):
             polarity_logits=polarity_logits,
             chrom_logits=chrom_logits,
             dino_logits=dino_logits,
+            sample_repr=h_repr,
+            contrastive_embedding=z_proj,
         )

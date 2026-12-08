@@ -83,6 +83,7 @@ class SampleFeatureTokens:
     role: str = "biological"
     phenotype_label: str | None = None
     kmd: np.ndarray | None = None  # shape: (M,), float32
+    intensity_rank: np.ndarray | None = None  # shape: (M,) in [0, 1], study-independent within-run rank
 
 
 def _encode_isotope_adduct_features(feat_df: pd.DataFrame) -> np.ndarray:
@@ -492,6 +493,14 @@ def tokenize_extracted_assay(
         else:
             rel_rt = np.zeros(sel.size, dtype=np.float32)
 
+        # Within-run intensity percentile rank in [0, 1] (study-independent abundance hierarchy: major vs trace peaks).
+        sel_areas = sample_areas[sel]
+        if sel.size > 1:
+            iranks = np.argsort(np.argsort(sel_areas)).astype(np.float32)
+            int_rank = iranks / float(sel.size - 1)
+        else:
+            int_rank = np.full(sel.size, 0.5, dtype=np.float32)
+
         # 32-pt EIC patches are already normalized to [0, 1] in float16; guard finite values.
         if patches_all is not None:
             p = np.nan_to_num(
@@ -563,6 +572,7 @@ def tokenize_extracted_assay(
                 kmd=kmd_all[sel],
                 relative_rt=rel_rt,
                 normalized_abundance=norm_abund[sel, s_idx],
+                intensity_rank=int_rank,
                 dqs_score=dqs_all[sel],
                 eic_patches=p,
                 isotope_features=iso_all[sel],

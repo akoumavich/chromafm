@@ -136,6 +136,7 @@ def evaluate_heldout_studies(
                 kmd=batch_dev["kmd"],
                 relative_rt=batch_dev["relative_rt"],
                 abundance=batch_dev["abundance"],
+                intensity_rank=batch_dev.get("intensity_rank"),
                 dqs=batch_dev["dqs"],
                 eic_patches=batch_dev["eic_patches"],
                 iso_features=batch_dev["iso_features"],
@@ -153,6 +154,7 @@ def evaluate_heldout_studies(
                 kmd=batch_dev["kmd"],
                 relative_rt=batch_dev["relative_rt"],
                 abundance=batch_dev["abundance"],
+                intensity_rank=batch_dev.get("intensity_rank"),
                 dqs=batch_dev["dqs"],
                 eic_patches=batch_dev["eic_patches"],
                 iso_features=batch_dev["iso_features"],
@@ -283,6 +285,7 @@ def _gather_disjoint_views(
         "kmd": _g2(batch_dev["kmd"]),
         "relative_rt": _g2(batch_dev["relative_rt"]),
         "abundance": _g2(batch_dev["abundance"]),
+        "intensity_rank": _g2(batch_dev["intensity_rank"]) if "intensity_rank" in batch_dev else _g2(batch_dev["abundance"]).new_full((2 * b, m_half), 0.5),
         "dqs": _g2(batch_dev["dqs"]),
         "eic_patches": _g3(batch_dev["eic_patches"]),
         "iso_features": _g3(batch_dev["iso_features"]),
@@ -353,13 +356,26 @@ def _gather_dion_views(
         return torch.gather(t, 1, idx.unsqueeze(-1).expand(-1, -1, t.shape[-1]))
 
     # Gather View A (clean partial subset, modality withheld -> 0)
+    irank_src = batch_dev.get("intensity_rank")
+    if irank_src is None:
+        irank_src = mz.new_full(mz.shape, 0.5)
     mz_a, kmd_a, rt_a = _g2(mz, idx_a), _g2(batch_dev["kmd"], idx_a), _g2(rt, idx_a)
-    ab_a, dqs_a, tm_a = _g2(batch_dev["abundance"], idx_a), _g2(batch_dev["dqs"], idx_a), _g2(tmask, idx_a)
+    ab_a, ir_a, dqs_a, tm_a = (
+        _g2(batch_dev["abundance"], idx_a),
+        _g2(irank_src, idx_a),
+        _g2(batch_dev["dqs"], idx_a),
+        _g2(tmask, idx_a),
+    )
     eic_a, iso_a = _g3(batch_dev["eic_patches"], idx_a), _g3(batch_dev["iso_features"], idx_a)
 
     # Gather View B (drift-noisy + 10% chimeric background-ion swaps from cyclic-shifted run)
     mz_b, kmd_b, rt_b = _g2(mz, idx_b), _g2(batch_dev["kmd"], idx_b), _g2(rt, idx_b)
-    ab_b, dqs_b, tm_b = _g2(batch_dev["abundance"], idx_b), _g2(batch_dev["dqs"], idx_b), _g2(tmask, idx_b)
+    ab_b, ir_b, dqs_b, tm_b = (
+        _g2(batch_dev["abundance"], idx_b),
+        _g2(irank_src, idx_b),
+        _g2(batch_dev["dqs"], idx_b),
+        _g2(tmask, idx_b),
+    )
     eic_b, iso_b = _g3(batch_dev["eic_patches"], idx_b), _g3(batch_dev["iso_features"], idx_b)
 
     if b >= 2 and chimeric_swap_prob > 0.0:
@@ -370,12 +386,14 @@ def _gather_dion_views(
         kmd_b = torch.where(swap, torch.roll(kmd_b, 1, dims=0), kmd_b)
         rt_b = torch.where(swap, torch.roll(rt_b, 1, dims=0), rt_b)
         ab_b = torch.where(swap, torch.roll(ab_b, 1, dims=0), ab_b)
+        ir_b = torch.where(swap, torch.roll(ir_b, 1, dims=0), ir_b)
         dqs_b = torch.where(swap, torch.roll(dqs_b, 1, dims=0), dqs_b)
         eic_b = torch.where(swap3, torch.roll(eic_b, 1, dims=0), eic_b)
         iso_b = torch.where(swap3, torch.roll(iso_b, 1, dims=0), iso_b)
 
     if abund_jitter_std > 0.0:
         ab_b = ab_b + torch.randn_like(ab_b) * (abund_jitter_std * tm_b.to(dtype=ab_b.dtype))
+        ir_b = (ir_b + torch.randn_like(ir_b) * (0.04 * tm_b.to(dtype=ir_b.dtype))).clamp(0.0, 1.0)
 
     zeros_b = torch.zeros_like(batch_dev["analyzer_id"])
     tm_2b = torch.cat([tm_a, tm_b], dim=0)
@@ -385,6 +403,7 @@ def _gather_dion_views(
         "kmd": torch.cat([kmd_a, kmd_b], dim=0),
         "relative_rt": torch.cat([rt_a, rt_b], dim=0),
         "abundance": torch.cat([ab_a, ab_b], dim=0),
+        "intensity_rank": torch.cat([ir_a, ir_b], dim=0),
         "dqs": torch.cat([dqs_a, dqs_b], dim=0),
         "eic_patches": torch.cat([eic_a, eic_b], dim=0),
         "iso_features": torch.cat([iso_a, iso_b], dim=0),
@@ -426,7 +445,7 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=0.05)
     parser.add_argument("--mask-ratio", type=float, default=0.15)
-    parser.add_argument("--grl-max", type=float, default=0.15, help="Max GRL study-adversary lambda (kept gentle to preserve subject identity).")
+    parser.add_argument("--grl-max", type=float, default=0.0, help="Max GRL study-adversary lambda (0.0 = disabled in v4 5-pillar design).")
     parser.add_argument("--n-pool-queries", type=int, default=8, help="Number of learned multi-pathway sample pooling queries.")
     parser.add_argument(
         "--l7-mode",
@@ -675,7 +694,8 @@ def main() -> None:
         else raw_model
     )
 
-    criterion = ChromaFMMultiTaskLoss(LossWeights())
+    loss_weights = LossWeights(study_adversary=0.12 if args.grl_max > 0.0 else 0.0)
+    criterion = ChromaFMMultiTaskLoss(loss_weights)
     adam_kwargs: dict[str, object] = {"lr": args.lr, "weight_decay": args.weight_decay, "betas": (0.9, 0.95)}
     if device.type == "cuda":
         adam_kwargs["fused"] = True
@@ -726,10 +746,10 @@ def main() -> None:
         model.train()
         ep_metrics: dict[str, list[float]] = {}
         optimizer.zero_grad(set_to_none=True)
-        # Standard DINOv2 teacher temperature warmup: 0.04 -> 0.07 over first ~6 epochs
+        # Tight DINOv2 teacher temperature warmup: 0.04 -> 0.055 over first ~6 epochs (keeps dIon targets sharp)
         t_warm_epochs = min(6, max(1, args.epochs // 4))
         t_prog = min(1.0, float(epoch - 1) / float(max(1, t_warm_epochs)))
-        dino_t_temp = 0.04 + 0.03 * t_prog
+        dino_t_temp = 0.04 + 0.015 * t_prog
 
         for b_idx, batch in enumerate(train_loader, start=1):
             micro_step += 1
@@ -762,6 +782,7 @@ def main() -> None:
                         kmd=batch_dev["kmd"],
                         relative_rt=batch_dev["relative_rt"],
                         abundance=batch_dev["abundance"],
+                        intensity_rank=batch_dev.get("intensity_rank"),
                         dqs=batch_dev["dqs"],
                         eic_patches=batch_dev["eic_patches"],
                         iso_features=batch_dev["iso_features"],
@@ -797,6 +818,7 @@ def main() -> None:
                                     kmd=batch_dev["kmd"],
                                     relative_rt=batch_dev["relative_rt"],
                                     abundance=batch_dev["abundance"],
+                                    intensity_rank=batch_dev.get("intensity_rank"),
                                     dqs=batch_dev["dqs"],
                                     eic_patches=batch_dev["eic_patches"],
                                     iso_features=batch_dev["iso_features"],
@@ -821,6 +843,7 @@ def main() -> None:
                             kmd=v_dev["kmd"],
                             relative_rt=v_dev["relative_rt"],
                             abundance=v_dev["abundance"],
+                            intensity_rank=v_dev.get("intensity_rank"),
                             dqs=v_dev["dqs"],
                             eic_patches=v_dev["eic_patches"],
                             iso_features=v_dev["iso_features"],

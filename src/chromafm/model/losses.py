@@ -31,8 +31,8 @@ class LossWeights:
     cross_study_feature: float = 1.0
     twin_clip: float = 1.5
     qc_invariance: float = 1.8
-    study_adversary: float = 0.12
-    method_coral: float = 0.75
+    study_adversary: float = 0.0
+    method_coral: float = 1.0
     within_study_phenotype: float = 1.0
     disjoint_view: float = 0.80
     anticollapse: float = 0.65
@@ -634,29 +634,27 @@ def sample_embedding_anticollapse_loss(
     biospecimen_int_ids: torch.Tensor,
     is_pooled_qc: torch.Tensor,
     *,
-    koleo_weight: float = 0.35,
+    koleo_weight: float = 0.20,
+    cov_weight: float = 0.25,
+    cone_hinge_weight: float = 1.5,
 ) -> torch.Tensor:
-    """Global isotropy (zero-mean + VICReg covariance + uniformity) + local DINOv2 KoLeo on h_bio.
+    """Clean DINOv2 sample-space regularizer: VICReg covariance + 1-NN KoLeo + one-sided cone hinge.
 
-    Prevents dimensional collapse (effective rank << D), narrow-cone anisotropy, and within-cluster
-    subject stacking while strictly excluding twins, same-run crops, and Pooled-QC pairs from repulsion.
+    Drops global mean_loss (which caused antipodal banana tails) and redundant Gaussian uniformity.
+    Strictly masks out self, same-run crops, multi-method twins, and same-study Pooled-QCs from KoLeo.
     """
     n, d = sample_embeddings.shape
     if n < 3:
         return sample_embeddings.sum() * 0.0
 
-    h = sample_embeddings.float()
-    # 1. Zero-mean centering on S^{D-1} (eliminates global cone bias even at B=32)
-    mean_vec = h.mean(dim=0)
-    mean_loss = mean_vec.pow(2).sum()
-
-    # 2. VICReg off-diagonal covariance decorrelation (scaled by sqrt(D) so isotropic variance = 1)
-    z = (h - mean_vec.unsqueeze(0)) * (d**0.5)
+    h = F.normalize(sample_embeddings.float(), p=2, dim=-1)
+    # 1. VICReg off-diagonal covariance decorrelation (global axis independence -> high effective rank)
+    mean_vec = h.mean(dim=0, keepdim=True)
+    z = (h - mean_vec) * (d**0.5)
     cov = (z.T @ z) / float(max(n - 1, 1))
     off_diag = cov - torch.diag(torch.diag(cov))
     cov_loss = off_diag.pow(2).sum() / float(d)
 
-    # 3. Hyperspherical uniformity + local 1-NN KoLeo over distinct subjects (never repels twins or QCs)
     eye = torch.eye(n, dtype=torch.bool, device=h.device)
     same_study = study_int_ids[:, None] == study_int_ids[None, :]
     both_qc = same_study & is_pooled_qc[:, None] & is_pooled_qc[None, :]
@@ -664,22 +662,26 @@ def sample_embedding_anticollapse_loss(
     same_bio = same_study & (biospecimen_int_ids[:, None] == biospecimen_int_ids[None, :]) & valid_bio[:, None] & valid_bio[None, :]
     distinct_pairs = (~eye) & (~both_qc) & (~same_bio)
 
-    if bool(distinct_pairs.any()):
-        cos = (h @ h.T).clamp(-1.0, 1.0)
-        sq_dist = (2.0 - 2.0 * cos).clamp(min=0.0)
-        unif_loss = torch.log(torch.exp(-2.0 * sq_dist[distinct_pairs]).mean().clamp(min=1e-8)) + 4.0
-        has_nbr = distinct_pairs.any(dim=1)
-        if koleo_weight > 0.0 and bool(has_nbr.any()):
-            dist = torch.sqrt(sq_dist.clamp(min=1e-6))
-            min_dist = dist.masked_fill(~distinct_pairs, 10.0)[has_nbr].min(dim=1).values
-            koleo_loss = (-torch.log(min_dist.clamp(min=1e-4)) + 0.5 * math.log(2.0)).clamp(min=0.0).mean()
-        else:
-            koleo_loss = h.sum() * 0.0
+    cos = (h @ h.T).clamp(-1.0, 1.0)
+    # 2. DINOv2 1-NN KoLeo local spacing (non-vanishing 1/d force at collapse, zero beyond 90 deg)
+    has_nbr = distinct_pairs.any(dim=1)
+    if koleo_weight > 0.0 and bool(has_nbr.any()):
+        sq_dist = (2.0 - 2.0 * cos).clamp(min=1e-6)
+        dist = torch.sqrt(sq_dist)
+        min_dist = dist.masked_fill(~distinct_pairs, 10.0)[has_nbr].min(dim=1).values
+        koleo_loss = (-torch.log(min_dist.clamp(min=1e-4)) + 0.5 * math.log(2.0)).clamp(min=0.0).mean()
     else:
-        unif_loss = h.sum() * 0.0
         koleo_loss = h.sum() * 0.0
 
-    return 4.0 * mean_loss + 0.6 * unif_loss + 0.30 * cov_loss + koleo_weight * koleo_loss
+    # 3. One-sided cross-study cone hinge: penalizes ONLY cos > 0.05 across distinct studies
+    #    (antipodal outliers at cos < 0 receive zero credit -> eliminates antipodal banana tails!).
+    diff_study = (~same_study) & (~eye)
+    if cone_hinge_weight > 0.0 and bool(diff_study.any()):
+        cone_loss = F.relu(cos[diff_study] - 0.05).pow(2).mean()
+    else:
+        cone_loss = h.sum() * 0.0
+
+    return cov_weight * cov_loss + koleo_weight * koleo_loss + cone_hinge_weight * cone_loss
 
 
 @torch.no_grad()
@@ -829,30 +831,50 @@ class ChromaFMMultiTaskLoss(nn.Module):
             mz=mz,
             temperature=self.w.temperature,
         )
-        l_twin = multi_method_twin_clip_loss(
-            out.sample_embedding,
+        # SimCLR / DINOv2 projection-head separation: isolate contrastive L4/L6 shaping in z_proj
+        # while anchoring h_bio directly on physics-safe within-study invariance (0.25*Twin + QC + CORAL).
+        h_bio = out.sample_embedding
+        z_proj = out.contrastive_embedding if out.contrastive_embedding is not None else h_bio
+        l_twin_proj = multi_method_twin_clip_loss(
+            z_proj,
             study_int_ids,
             assay_int_ids,
             biospecimen_int_ids,
             temperature=self.w.temperature,
         )
-        l_qc = pooled_qc_invariance_loss(out.sample_embedding, study_int_ids, is_pooled_qc, assay_int_ids)
-        l_adv_study = adversarial_study_erasure_loss(out.study_logits, study_int_ids)
-        l_adv_pol = (
-            adversarial_method_erasure_loss(out.polarity_logits, polarity_id)
-            if out.polarity_logits is not None
-            else out.study_logits.sum() * 0.0
-        )
-        l_adv_chrom = (
-            adversarial_method_erasure_loss(out.chrom_logits, chrom_id)
-            if out.chrom_logits is not None
-            else out.study_logits.sum() * 0.0
-        )
-        l_adv = l_adv_study + 0.75 * l_adv_pol + 0.50 * l_adv_chrom
+        if out.contrastive_embedding is not None:
+            l_twin_bio = multi_method_twin_clip_loss(
+                h_bio,
+                study_int_ids,
+                assay_int_ids,
+                biospecimen_int_ids,
+                temperature=self.w.temperature,
+            )
+            l_twin = 0.75 * l_twin_proj + 0.25 * l_twin_bio
+        else:
+            l_twin = l_twin_proj
+        l_qc = pooled_qc_invariance_loss(h_bio, study_int_ids, is_pooled_qc, assay_int_ids)
+        if self.w.study_adversary > 0.0:
+            l_adv_study = adversarial_study_erasure_loss(out.study_logits, study_int_ids)
+            l_adv_pol = (
+                adversarial_method_erasure_loss(out.polarity_logits, polarity_id)
+                if out.polarity_logits is not None
+                else h_bio.sum() * 0.0
+            )
+            l_adv_chrom = (
+                adversarial_method_erasure_loss(out.chrom_logits, chrom_id)
+                if out.chrom_logits is not None
+                else h_bio.sum() * 0.0
+            )
+            l_adv = l_adv_study + 0.75 * l_adv_pol + 0.50 * l_adv_chrom
+        else:
+            l_adv_pol = h_bio.sum() * 0.0
+            l_adv_chrom = h_bio.sum() * 0.0
+            l_adv = h_bio.sum() * 0.0
         # Strictly WITHIN-study cross-assay centroid alignment (never aligns unmatched POS vs NEG studies!)
-        l_coral = within_study_assay_coral_loss(out.sample_embedding, study_int_ids, assay_int_ids)
+        l_coral = within_study_assay_coral_loss(h_bio, study_int_ids, assay_int_ids)
         l_pheno = within_study_phenotype_loss(
-            out.sample_embedding,
+            z_proj,
             study_int_ids,
             assay_int_ids,
             phenotype_int_ids,

@@ -570,6 +570,7 @@ def test_polarity_and_chrom_adversary_erasure_and_l7_phenotype_deconfliction() -
     from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
     from chromafm.model.losses import (
         ChromaFMMultiTaskLoss,
+        LossWeights,
         adversarial_method_erasure_loss,
         disjoint_view_contrastive_loss,
     )
@@ -619,8 +620,8 @@ def test_polarity_and_chrom_adversary_erasure_and_l7_phenotype_deconfliction() -
     assert float(l7_conflict.item()) > 1.0
     assert float(l7_clean.item()) < 0.01
 
-    # Full multi-task loss with polarity_id + chrom_id flows cleanly and backpropagates
-    crit = ChromaFMMultiTaskLoss()
+    # Full multi-task loss with optional GRL enabled (`study_adversary=0.12`) flows cleanly and backpropagates
+    crit = ChromaFMMultiTaskLoss(LossWeights(study_adversary=0.12))
     total, m_dict = crit(
         out,
         target_abundance=torch.randn(b, m),
@@ -1407,6 +1408,97 @@ def test_colaus_client_eval_and_4x3_visualization_end_to_end(tmp_path: Path) -> 
     assert len(viz["saved_figures"]) == 3
     for fp in viz["saved_figures"]:
         assert Path(fp).exists() and Path(fp).stat().st_size > 10_000
+
+
+def test_v4_five_pillar_architecture_intensity_rank_and_mass_tie_honesty() -> None:
+    """Verify v4 intensity_rank masking, projection-head separation, zero-GRL, and tie-honest Goal 3 mass_only."""
+    torch = pytest.importorskip("torch")
+    from chromafm.model.alignment import evaluate_zero_shot_alignment_preindexed, preindex_unit
+    from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
+    from chromafm.model.losses import ChromaFMMultiTaskLoss, LossWeights
+
+    # 1. Exact-mass tie honesty: two isomers with IDENTICAL m/z -> mass_only_r1 MUST be 0.5, NOT 1.0!
+    mz_tie = np.array([250.1000, 250.1000], dtype=np.float64)
+    emb_a = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    emb_b = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.float32)
+    ua = preindex_unit(mz_tie, emb_a, ["A0", "A1"])
+    ub = preindex_unit(mz_tie, emb_b, ["B0", "B1"])
+    ev = evaluate_zero_shot_alignment_preindexed(ua, ub, {("A0", "B1"), ("A1", "B0")}, run_sinkhorn=True)
+    assert ev["recall_at_1"] == 1.0
+    assert ev["sinkhorn_recall_at_1"] == 1.0
+    assert ev["mass_only_recall_at_1"] == pytest.approx(0.5, abs=1e-6)
+
+    # 2. v4 model: intensity_rank masking prevents leakage & contrastive_embedding separates L4/L6 from h_bio
+    torch.manual_seed(99)
+    cfg = ChromaFMConfig.preset("tiny", ms2_embed_dim=32, n_studies_adv=16, iso_dim=12)
+    assert cfg.use_intensity_rank is True and cfg.use_contrastive_proj is True
+    model = ChromaFMModel(cfg).eval()
+
+    b, m = 4, 16
+    mz = torch.linspace(150.0, 600.0, m).unsqueeze(0).expand(b, -1)
+    kmd = torch.zeros(b, m)
+    rt = torch.linspace(0.05, 0.95, m).unsqueeze(0).expand(b, -1)
+    abund = torch.randn(b, m)
+    dqs = torch.full((b, m), 0.9)
+    eic = torch.ones(b, m, 32) / 32.0
+    iso = torch.zeros(b, m, 12)
+    tmask = torch.ones(b, m, dtype=torch.bool)
+    amask = torch.zeros(b, m, dtype=torch.bool)
+    amask[:, 0] = True
+    aid = torch.ones(b, dtype=torch.long)
+
+    # Changing masked token's intensity_rank MUST produce identical tokenizer output for that masked token!
+    ir1 = torch.linspace(0.0, 1.0, m).unsqueeze(0).expand(b, -1).clone()
+    ir2 = ir1.clone()
+    ir2[:, 0] = 0.99
+    tok1, _ = model.tokenizer(mz, kmd, rt, abund, dqs, eic, iso, aid, aid, aid, abundance_mask=amask, intensity_rank=ir1)
+    tok2, _ = model.tokenizer(mz, kmd, rt, abund, dqs, eic, iso, aid, aid, aid, abundance_mask=amask, intensity_rank=ir2)
+    assert torch.allclose(tok1[:, 0], tok2[:, 0], atol=1e-6)
+    # Changing an UNMASKED token's intensity_rank MUST change its representation!
+    ir3 = ir1.clone()
+    ir3[:, 1] = 0.99
+    tok3, _ = model.tokenizer(mz, kmd, rt, abund, dqs, eic, iso, aid, aid, aid, abundance_mask=amask, intensity_rank=ir3)
+    assert not torch.allclose(tok1[:, 1], tok3[:, 1], atol=1e-4)
+
+    # 3. Forward + v4 zero-GRL 5-pillar loss check
+    model.train()
+    out = model(
+        mz=mz,
+        kmd=kmd,
+        relative_rt=rt,
+        abundance=abund,
+        intensity_rank=ir1,
+        dqs=dqs,
+        eic_patches=eic,
+        iso_features=iso,
+        token_mask=tmask,
+        analyzer_id=aid,
+        polarity_id=aid,
+        chrom_id=aid,
+        abundance_mask=amask,
+        grl_lambda=0.0,
+        compute_ms2=False,
+    )
+    assert out.sample_repr is not None and out.contrastive_embedding is not None
+    assert out.polarity_logits is None and out.chrom_logits is None
+    crit = ChromaFMMultiTaskLoss(LossWeights())
+    assert crit.w.study_adversary == 0.0
+    tot, mdict = crit(
+        out,
+        target_abundance=abund,
+        abundance_mask=amask,
+        token_mask=tmask,
+        study_int_ids=torch.tensor([0, 0, 1, 1]),
+        assay_int_ids=torch.tensor([0, 1, 2, 3]),
+        biospecimen_int_ids=torch.tensor([1, 1, 2, 2]),
+        is_pooled_qc=torch.zeros(b, dtype=torch.bool),
+        phenotype_int_ids=torch.tensor([0, 1, 0, 1]),
+    )
+    assert torch.isfinite(tot) and mdict["loss_adv"] == 0.0
+    tot.backward()
+    assert model.contrastive_proj is not None
+    assert any(p.grad is not None and torch.isfinite(p.grad).all() for p in model.contrastive_proj.parameters())
+
 
 
 

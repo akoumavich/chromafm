@@ -289,6 +289,11 @@ def _pack_assay_shard_v4(toks: list[SampleFeatureTokens]) -> dict[str, object]:
                 "feat_idx": feat_idx,
                 "relative_rt": tok.relative_rt.astype(np.float16),
                 "normalized_abundance": tok.normalized_abundance.astype(np.float16),
+                "intensity_rank": (
+                    tok.intensity_rank.astype(np.float16)
+                    if tok.intensity_rank is not None
+                    else np.full(m, 0.5, dtype=np.float16)
+                ),
                 "eic_patches_u8": eic_u8,
                 "modality_ids": tok.modality_ids,
                 "biospecimen_id": tok.biospecimen_id,
@@ -345,6 +350,13 @@ def _unpack_shard_item(shard_obj: object, local_idx: int) -> SampleFeatureTokens
             ms2_idx = nz.astype(np.int32)
             ms2_vals = np.asarray(ms2_bank[rows[nz]], dtype=np.float16)
 
+    irank_raw = rec.get("intensity_rank")
+    irank = (
+        np.asarray(irank_raw, dtype=np.float32)
+        if irank_raw is not None
+        else np.full(mz.shape[0], 0.5, dtype=np.float32)
+    )
+
     return SampleFeatureTokens(
         run_id=str(rec["run_id"]),
         study_id=str(rec["study_id"]),
@@ -355,6 +367,7 @@ def _unpack_shard_item(shard_obj: object, local_idx: int) -> SampleFeatureTokens
         kmd=kmd,
         relative_rt=np.asarray(rec["relative_rt"], dtype=np.float32),
         normalized_abundance=np.asarray(rec["normalized_abundance"], dtype=np.float32),
+        intensity_rank=irank,
         dqs_score=dqs,
         eic_patches=eic,
         isotope_features=iso,
@@ -451,6 +464,7 @@ def _pack_token_compact(tok: SampleFeatureTokens) -> dict[str, object]:
         "kmd": tok.kmd.astype(np.float16) if tok.kmd is not None else None,
         "relative_rt": tok.relative_rt.astype(np.float16),
         "normalized_abundance": tok.normalized_abundance.astype(np.float16),
+        "intensity_rank": tok.intensity_rank.astype(np.float16) if tok.intensity_rank is not None else None,
         "dqs_score": tok.dqs_score.astype(np.float16),
         "eic_patches": tok.eic_patches.astype(np.float16) if tok.eic_patches is not None else None,
         "isotope_features": tok.isotope_features.astype(np.float16) if tok.isotope_features is not None else None,
@@ -478,6 +492,11 @@ def _unpack_token_compact(d: dict[str, object]) -> SampleFeatureTokens:
         kmd=np.asarray(d["kmd"], dtype=np.float32) if d.get("kmd") is not None else None,
         relative_rt=np.asarray(d["relative_rt"], dtype=np.float32),
         normalized_abundance=np.asarray(d["normalized_abundance"], dtype=np.float32),
+        intensity_rank=(
+            np.asarray(d["intensity_rank"], dtype=np.float32)
+            if d.get("intensity_rank") is not None
+            else np.full(mz.shape[0], 0.5, dtype=np.float32)
+        ),
         dqs_score=np.asarray(d["dqs_score"], dtype=np.float32),
         eic_patches=np.asarray(d["eic_patches"], dtype=np.float32) if d.get("eic_patches") is not None else None,
         isotope_features=np.asarray(d["isotope_features"], dtype=np.float32) if d.get("isotope_features") is not None else None,
@@ -585,7 +604,7 @@ def _manifest_sig(adir: Path) -> str:
         f_sz = int((m.get("features.parquet") or {}).get("size", 0))
         e_sz = int((m.get("eic_patches.npz") or {}).get("size", 0))
         ms2_sz = int((m.get("ms2_embeddings.parquet") or {}).get("size", 0))
-        return f"f{f_sz}:e{e_sz}:m{ms2_sz}"
+        return f"f{f_sz}:e{e_sz}:m{ms2_sz}:v5"
     except Exception:
         return ""
 
@@ -1173,6 +1192,7 @@ def make_collate_fn(
         kmd = torch.zeros((b, max_m), dtype=torch.float32)
         rel_rt = torch.zeros((b, max_m), dtype=torch.float32)
         abund = torch.zeros((b, max_m), dtype=torch.float32)
+        int_rank = torch.full((b, max_m), 0.5, dtype=torch.float32)
         dqs = torch.zeros((b, max_m), dtype=torch.float32)
         iso_dim = int(getattr(dataset, "iso_feature_dim", 12))
         for s_chk in batch:
@@ -1207,6 +1227,8 @@ def make_collate_fn(
                 kmd[i, :m] = torch.from_numpy(s.kmd[:m].astype(np.float32, copy=False))
             rel_rt[i, :m] = torch.from_numpy(s.relative_rt[:m].astype(np.float32, copy=False))
             abund[i, :m] = torch.from_numpy(s.normalized_abundance[:m].astype(np.float32, copy=False))
+            if s.intensity_rank is not None and s.intensity_rank.shape[0] >= m:
+                int_rank[i, :m] = torch.from_numpy(s.intensity_rank[:m].astype(np.float32, copy=False))
             dqs[i, :m] = torch.from_numpy(s.dqs_score[:m].astype(np.float32, copy=False))
             if s.eic_patches is not None and s.eic_patches.ndim == 2 and s.eic_patches.shape[0] >= m and s.eic_patches.shape[1] == 32:
                 eic[i, :m] = torch.from_numpy(s.eic_patches[:m].astype(np.float32, copy=False))
@@ -1285,6 +1307,7 @@ def make_collate_fn(
             "kmd": kmd,
             "relative_rt": rel_rt,
             "abundance": abund,
+            "intensity_rank": int_rank,
             "dqs": dqs,
             "eic_patches": eic,
             "iso_features": iso,

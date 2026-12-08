@@ -297,10 +297,10 @@ def evaluate_zero_shot_alignment_preindexed(
             sk_pos = 1
             mass_pos = 1
         else:
-            # 1. Greedy ChromaFM contextual MS1 cosine ranking (count strictly greater -> exact tie-safe rank!)
+            # 1. Greedy ChromaFM contextual MS1 cosine ranking (deterministic argsort -> tie-safe!)
             sims = eb[cand_b] @ ea[ia]
-            target_sim = float(sims[ib_local])
-            rank_pos = int(np.sum(sims > target_sim)) + 1
+            ranked = np.argsort(sims)[::-1]
+            rank_pos = int(np.flatnonzero(ranked == ib_local)[0]) + 1
 
             # 2. Local 1-to-1 Mass-Gated Sinkhorn OT (enforces mutual exclusivity among co-mass isomers)
             if run_sinkhorn:
@@ -321,14 +321,15 @@ def evaluate_zero_shot_alignment_preindexed(
                     log_k = np.where(in_gate, score_blk * inv_eps, -1e4)
                     plan = _log_sinkhorn_unbalanced(log_k, n_iters=sinkhorn_iters, dustbin_cost=dustbin_c)
                     sk_cache[blk_key] = plan
-                row_p = plan[pos_a]
-                sk_pos = int(np.sum(row_p > row_p[ib_local])) + 1
+                sk_ranked = np.argsort(plan[pos_a])[::-1]
+                sk_pos = int(np.flatnonzero(sk_ranked == ib_local)[0]) + 1
             else:
                 sk_pos = rank_pos
 
-            # 3. Pure exact-mass baseline: rank solely by closest |m/z_a - m/z_b|
+            # 3. Pure exact-mass baseline: deterministic argsort by |m/z_a - m/z_b| (never inflates exact ties!)
             dmz = np.abs(mz_b[cand_b] - mza_i)
-            mass_pos = int(np.sum(dmz < dmz[ib_local])) + 1
+            mass_ranked = np.argsort(dmz)
+            mass_pos = int(np.flatnonzero(mass_ranked == ib_local)[0]) + 1
 
         if rank_pos == 1:
             r1 += 1

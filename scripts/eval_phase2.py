@@ -225,6 +225,7 @@ def _extract_penultimate_states(
                 kmd=bdev["kmd"],
                 relative_rt=bdev["relative_rt"],
                 abundance=bdev["abundance"],
+                intensity_rank=bdev.get("intensity_rank"),
                 dqs=bdev["dqs"],
                 eic_patches=bdev["eic_patches"],
                 iso_features=bdev["iso_features"],
@@ -275,6 +276,8 @@ def _finetune_single_split(
     final_norm = copy.deepcopy(model.final_norm).to(device).train()
     pool_gate = copy.deepcopy(model.pool_gate).to(device).train()
     sample_proj = copy.deepcopy(model.sample_proj).to(device).train()
+    sample_norm = copy.deepcopy(model.sample_norm).to(device).train() if hasattr(model, "sample_norm") else None
+    use_repr_norm = bool(getattr(model.cfg, "use_contrastive_proj", False)) and sample_norm is not None
     n_q = int(getattr(model, "n_pool_queries", 1))
     q_proj_w = nn.Parameter(model.query_proj_w.detach().clone().to(device)) if model.query_proj_w is not None else None
     q_proj_b = nn.Parameter(model.query_proj_b.detach().clone().to(device)) if model.query_proj_b is not None else None
@@ -291,17 +294,22 @@ def _finetune_single_split(
     use_signed = bool(model.cfg.use_signed_abundance_pooling)
     all_valid = bool(cached["all_valid"].item())
 
-    params = (
+    bb_params = (
         list(last_blk.parameters())
         + list(final_norm.parameters())
         + list(pool_gate.parameters())
         + list(sample_proj.parameters())
+        + (list(sample_norm.parameters()) if use_repr_norm and sample_norm is not None else [])
         + ([q_proj_w, q_proj_b] if (q_proj_w is not None and q_proj_b is not None) else [])
-        + list(head.parameters())
-        + list(tok_gate.parameters())
-        + list(tok_head.parameters())
     )
-    opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.05)
+    head_params = list(head.parameters()) + list(tok_gate.parameters()) + list(tok_head.parameters())
+    params = bb_params + head_params
+    opt = torch.optim.AdamW(
+        [
+            {"params": bb_params, "lr": 0.0, "weight_decay": 0.05},
+            {"params": head_params, "lr": 1.5e-3, "weight_decay": 0.05},
+        ]
+    )
 
     tr_idx = torch.tensor(tr, dtype=torch.long, device=device)
     te_idx = torch.tensor(te, dtype=torch.long, device=device)
@@ -325,9 +333,9 @@ def _finetune_single_split(
             h_pool = torch.sum(attn_w * z_feat, dim=1)
             if use_signed:
                 h_signed = torch.sum(attn_w * (abund_eff.unsqueeze(-1) * z_feat), dim=1)
-                h_bio = F.normalize(sample_proj(torch.cat([h_cls, h_pool, h_signed], dim=-1)), p=2, dim=-1)
+                raw_s = sample_proj(torch.cat([h_cls, h_pool, h_signed], dim=-1))
             else:
-                h_bio = F.normalize(sample_proj(torch.cat([h_cls, h_pool], dim=-1)), p=2, dim=-1)
+                raw_s = sample_proj(torch.cat([h_cls, h_pool], dim=-1))
         else:
             aw_t = attn_w.transpose(1, 2)
             h_pool_k = torch.bmm(aw_t, z_feat)
@@ -338,7 +346,8 @@ def _finetune_single_split(
                 q_in = h_pool_k
             assert q_proj_w is not None and q_proj_b is not None
             q_flat = F.silu(torch.einsum("bkc,kco->bko", q_in, q_proj_w) + q_proj_b).reshape(h_cls.shape[0], -1)
-            h_bio = F.normalize(sample_proj(torch.cat([h_cls, q_flat], dim=-1)), p=2, dim=-1)
+            raw_s = sample_proj(torch.cat([h_cls, q_flat], dim=-1))
+        h_bio = sample_norm(raw_s) if (use_repr_norm and sample_norm is not None) else F.normalize(raw_s, p=2, dim=-1)
 
         # Unnormalized signed-token residual readout (preserves fold-change magnitude of sparse biomarkers)
         tg = tok_gate(z_feat).masked_fill(~tmask_sub.unsqueeze(-1), -1e4)
@@ -347,7 +356,15 @@ def _finetune_single_split(
         return head(h_bio) + tok_head(tok_drop(signed_tok))
 
     bs = min(32, len(tr))
-    for _ in range(epochs):
+    # Guarantee >= 45-60 gradient steps even on small clinical cohorts (n_tr <= 32 -> 1 batch/epoch),
+    # with 2-stage head-first warmup so randomly-initialized heads never scramble pretrained weights.
+    steps_per_ep = max(1, (len(tr) + bs - 1) // bs)
+    eff_epochs = min(45, max(epochs, (60 + steps_per_ep - 1) // steps_per_ep))
+    head_warm_ep = max(2, eff_epochs // 4)
+    for ep_i in range(eff_epochs):
+        if ep_i == head_warm_ep:
+            opt.param_groups[0]["lr"] = lr
+            opt.param_groups[1]["lr"] = lr * 3.0
         perm = torch.randperm(len(tr), device=device)
         for start in range(0, len(tr), bs):
             sub_p = perm[start : start + bs]
@@ -363,6 +380,8 @@ def _finetune_single_split(
     final_norm.eval()
     pool_gate.eval()
     sample_proj.eval()
+    if sample_norm is not None:
+        sample_norm.eval()
     head.eval()
     tok_gate.eval()
     tok_drop.eval()
@@ -705,6 +724,8 @@ def evaluate_checkpoint(
     cfg_dict.setdefault("n_pool_queries", 1)
     cfg_dict.setdefault("eic_encoder", "conv1d")
     cfg_dict.setdefault("dino_prototypes", 0)
+    cfg_dict.setdefault("use_intensity_rank", False)
+    cfg_dict.setdefault("use_contrastive_proj", False)
     cfg = ChromaFMConfig(**cfg_dict)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
@@ -791,6 +812,7 @@ def evaluate_checkpoint(
                     kmd=bdev["kmd"],
                     relative_rt=bdev["relative_rt"],
                     abundance=bdev["abundance"],
+                    intensity_rank=bdev.get("intensity_rank"),
                     dqs=bdev["dqs"],
                     eic_patches=bdev["eic_patches"],
                     iso_features=bdev["iso_features"],
@@ -1094,6 +1116,7 @@ def evaluate_checkpoint(
                                     kmd=pbdev["kmd"],
                                     relative_rt=pbdev["relative_rt"],
                                     abundance=pbdev["abundance"],
+                                    intensity_rank=pbdev.get("intensity_rank"),
                                     dqs=pbdev["dqs"],
                                     eic_patches=pbdev["eic_patches"],
                                     iso_features=pbdev["iso_features"],
@@ -1143,9 +1166,10 @@ def evaluate_checkpoint(
 
             n_all_pairs = len(pair_jobs)
             if max_align_pairs > 0 and n_all_pairs > max_align_pairs:
-                # Prioritize the richest study-pairs by GT count (top 6,000 covers >65% of all GT pairs!)
-                pair_jobs.sort(key=lambda j: len(j[2]), reverse=True)
-                pair_jobs = pair_jobs[:max_align_pairs]
+                # Deterministic uniform random sample (seed=42) -> unbiased estimator of the full 73k distribution!
+                rng_ap = np.random.default_rng(42)
+                sel_ap = rng_ap.choice(n_all_pairs, size=max_align_pairs, replace=False)
+                pair_jobs = [pair_jobs[int(i)] for i in sorted(sel_ap.tolist())]
 
             print(
                 f"[eval 4/4] Scoring Goal 3 zero-shot alignment across {len(pair_jobs)}/{n_all_pairs} "
@@ -1236,11 +1260,29 @@ def evaluate_checkpoint(
         p_pos = p[p > 1e-12]
         erank = round(float(np.exp(-np.sum(p_pos * np.log(p_pos)))), 2)
 
+    goal1_summary: dict[str, dict[str, float]] = {}
+    for k_m in (
+        "probe_auroc",
+        "finetuned_auroc",
+        "raw_ms1_auroc",
+        "frozen_fewshot5_auroc",
+        "finetuned_fewshot5_auroc",
+        "raw_ms1_fewshot5_auroc",
+    ):
+        vals_m = [float(v[k_m]) for v in pheno_probes.values() if k_m in v and v[k_m] is not None]
+        if vals_m:
+            goal1_summary[k_m] = {
+                "n": float(len(vals_m)),
+                "mean": round(float(np.mean(vals_m)), 4),
+                "median": round(float(np.median(vals_m)), 4),
+            }
+
     report_out: dict[str, object] = {
         "split": split,
         "n_runs": len(ds),
         "studies": sorted(set(studies)),
         "goal1_within_study_phenotype_probes": pheno_probes,
+        "goal1_summary": goal1_summary,
         "goal1_cross_polarity_summary": xpol_transfer_summary,
         "goal1_cross_polarity_zero_shot": xpol_transfer,
         "goal2_batch_invariance": {

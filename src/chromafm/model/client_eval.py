@@ -307,6 +307,7 @@ def _encode_client_dataset(
                     kmd=bdev["kmd"],
                     relative_rt=bdev["relative_rt"],
                     abundance=bdev["abundance"],
+                    intensity_rank=bdev.get("intensity_rank"),
                     dqs=bdev["dqs"],
                     eic_patches=bdev["eic_patches"],
                     iso_features=bdev["iso_features"],
@@ -351,6 +352,7 @@ def _extract_penultimate_states(
                 kmd=bdev["kmd"],
                 relative_rt=bdev["relative_rt"],
                 abundance=bdev["abundance"],
+                intensity_rank=bdev.get("intensity_rank"),
                 dqs=bdev["dqs"],
                 eic_patches=bdev["eic_patches"],
                 iso_features=bdev["iso_features"],
@@ -399,6 +401,8 @@ def _finetune_single_split(
     final_norm = copy.deepcopy(model.final_norm).to(device).train()
     pool_gate = copy.deepcopy(model.pool_gate).to(device).train()
     sample_proj = copy.deepcopy(model.sample_proj).to(device).train()
+    sample_norm = copy.deepcopy(model.sample_norm).to(device).train() if hasattr(model, "sample_norm") else None
+    use_repr_norm = bool(getattr(model.cfg, "use_contrastive_proj", False)) and sample_norm is not None
     n_q = int(getattr(model, "n_pool_queries", 1))
     q_proj_w = nn.Parameter(model.query_proj_w.detach().clone().to(device)) if model.query_proj_w is not None else None
     q_proj_b = nn.Parameter(model.query_proj_b.detach().clone().to(device)) if model.query_proj_b is not None else None
@@ -412,17 +416,22 @@ def _finetune_single_split(
 
     use_signed = bool(model.cfg.use_signed_abundance_pooling)
     all_valid = bool(cached["all_valid"].item())
-    params = (
+    bb_params = (
         list(last_blk.parameters())
         + list(final_norm.parameters())
         + list(pool_gate.parameters())
         + list(sample_proj.parameters())
+        + (list(sample_norm.parameters()) if use_repr_norm and sample_norm is not None else [])
         + ([q_proj_w, q_proj_b] if (q_proj_w is not None and q_proj_b is not None) else [])
-        + list(head.parameters())
-        + list(tok_gate.parameters())
-        + list(tok_head.parameters())
     )
-    opt = torch.optim.AdamW(params, lr=lr, weight_decay=0.05)
+    head_params = list(head.parameters()) + list(tok_gate.parameters()) + list(tok_head.parameters())
+    params = bb_params + head_params
+    opt = torch.optim.AdamW(
+        [
+            {"params": bb_params, "lr": 0.0, "weight_decay": 0.05},
+            {"params": head_params, "lr": 1.5e-3, "weight_decay": 0.05},
+        ]
+    )
 
     tr_idx = torch.tensor(tr, dtype=torch.long, device=device)
     te_idx = torch.tensor(te, dtype=torch.long, device=device)
@@ -445,9 +454,9 @@ def _finetune_single_split(
             h_pool = torch.sum(attn_w * z_feat, dim=1)
             if use_signed:
                 h_signed = torch.sum(attn_w * (abund_eff.unsqueeze(-1) * z_feat), dim=1)
-                h_bio = F.normalize(sample_proj(torch.cat([h_cls, h_pool, h_signed], dim=-1)), p=2, dim=-1)
+                raw_s = sample_proj(torch.cat([h_cls, h_pool, h_signed], dim=-1))
             else:
-                h_bio = F.normalize(sample_proj(torch.cat([h_cls, h_pool], dim=-1)), p=2, dim=-1)
+                raw_s = sample_proj(torch.cat([h_cls, h_pool], dim=-1))
         else:
             aw_t = attn_w.transpose(1, 2)
             h_pool_k = torch.bmm(aw_t, z_feat)
@@ -458,14 +467,21 @@ def _finetune_single_split(
                 q_in = h_pool_k
             assert q_proj_w is not None and q_proj_b is not None
             q_flat = F.silu(torch.einsum("bkc,kco->bko", q_in, q_proj_w) + q_proj_b).reshape(h_cls.shape[0], -1)
-            h_bio = F.normalize(sample_proj(torch.cat([h_cls, q_flat], dim=-1)), p=2, dim=-1)
+            raw_s = sample_proj(torch.cat([h_cls, q_flat], dim=-1))
+        h_bio = sample_norm(raw_s) if (use_repr_norm and sample_norm is not None) else F.normalize(raw_s, p=2, dim=-1)
         tg = tok_gate(z_feat).masked_fill(~tmask_sub.unsqueeze(-1), -1e4)
         tw = F.softmax(tg, dim=1).transpose(1, 2)
         signed_tok = torch.bmm(tw, abund_eff.unsqueeze(-1) * z_feat).reshape(h_cls.shape[0], -1)
         return head(h_bio) + tok_head(tok_drop(signed_tok))
 
     bs = min(32, len(tr))
-    for _ in range(epochs):
+    steps_per_ep = max(1, (len(tr) + bs - 1) // bs)
+    eff_epochs = min(45, max(epochs, (60 + steps_per_ep - 1) // steps_per_ep))
+    head_warm_ep = max(2, eff_epochs // 4)
+    for ep_i in range(eff_epochs):
+        if ep_i == head_warm_ep:
+            opt.param_groups[0]["lr"] = lr
+            opt.param_groups[1]["lr"] = lr * 3.0
         perm = torch.randperm(len(tr), device=device)
         for start in range(0, len(tr), bs):
             sub_p = perm[start : start + bs]
@@ -479,6 +495,8 @@ def _finetune_single_split(
 
     for m in (last_blk, final_norm, pool_gate, sample_proj, head, tok_gate, tok_drop, tok_head):
         m.eval()
+    if sample_norm is not None:
+        sample_norm.eval()
     with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
         te_parts = [_forward_sub(te_idx[s : s + 32]).float() for s in range(0, len(te_idx), 32)]
         probs = F.softmax(torch.cat(te_parts, dim=0), dim=-1).cpu().numpy()
@@ -982,6 +1000,8 @@ def render_client_embeddings_figures(
     cfg_dict.setdefault("n_pool_queries", 1)
     cfg_dict.setdefault("eic_encoder", "conv1d")
     cfg_dict.setdefault("dino_prototypes", 0)
+    cfg_dict.setdefault("use_intensity_rank", False)
+    cfg_dict.setdefault("use_contrastive_proj", False)
     cfg = ChromaFMConfig(**cfg_dict)
 
     assay_dirs = sync_client_assay_dirs(client_location, cache_dir=cache_dir)
