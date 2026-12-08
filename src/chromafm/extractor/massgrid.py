@@ -15,7 +15,7 @@ from chromafm.extractor.io import MS1Run
 from chromafm.extractor.metrology import StudyMetrology
 
 
-@dataclass
+@dataclass(slots=True)
 class RunMassTrack:
     """Sparse EIC mass track extracted from a single LC-MS run."""
 
@@ -151,12 +151,43 @@ def _split_wide_cluster(
     return subclusters
 
 
+def _has_contiguous_chromatographic_run(
+    u_scans: np.ndarray,
+    u_ints: np.ndarray,
+    *,
+    min_scans: int,
+    min_peak_int: float,
+    max_gap: int = 2,
+) -> bool:
+    """Return True iff sorted scan indices contain >= min_scans contiguous points (gap <= max_gap)
+    reaching >= min_peak_int.
+
+    Rejects random non-contiguous detector grass scattered across an entire gradient (e.g. 4 isolated
+    noise spikes 5 minutes apart on dense Agilent Q-TOF runs) while preserving every real peak
+    (including weak/tailing peaks with occasional 1-scan centroid dropouts).
+    """
+    n = int(u_scans.size)
+    if n < min_scans:
+        return False
+    breaks = np.flatnonzero(np.diff(u_scans) > max_gap) + 1
+    if breaks.size == 0:
+        return float(np.max(u_ints)) >= min_peak_int
+    start = 0
+    for br in breaks:
+        b_int = int(br)
+        if (b_int - start) >= min_scans and float(np.max(u_ints[start:b_int])) >= min_peak_int:
+            return True
+        start = b_int
+    return (n - start) >= min_scans and float(np.max(u_ints[start:n])) >= min_peak_int
+
+
 def extract_run_mass_tracks(
     run: MS1Run,
     metrology: StudyMetrology,
     *,
     min_scans: int | None = None,
     n_sigma_within: float = 3.5,
+    max_tracks_per_run: int = 20_000,
 ) -> list[RunMassTrack]:
     """Extract m/z mass tracks from a single run using calibrated self-scaling tolerance."""
     fwhm_scans = metrology.median_fwhm_sec * metrology.scan_rate_hz
@@ -215,6 +246,14 @@ def extract_run_mass_tracks(
             max_i = float(np.max(u_ints))
             if max_i < min_peak_int:
                 continue
+            if not _has_contiguous_chromatographic_run(
+                u_scans,
+                u_ints,
+                min_scans=eff_min_scans,
+                min_peak_int=min_peak_int,
+                max_gap=2,
+            ):
+                continue
             w = u_ints.astype(np.float64)
             rep_mz = float(np.sum(u_mzs * w) / np.maximum(np.sum(w), 1e-12))
             tracks.append(
@@ -227,6 +266,9 @@ def extract_run_mass_tracks(
                 )
             )
 
+    if max_tracks_per_run > 0 and len(tracks) > max_tracks_per_run:
+        tracks.sort(key=lambda t: t.max_intensity, reverse=True)
+        tracks = tracks[:max_tracks_per_run]
     tracks.sort(key=lambda t: t.rep_mz)
     return tracks
 

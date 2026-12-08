@@ -270,3 +270,30 @@ def test_profile_scan_auto_centroiding() -> None:
     assert c_mz[1] == pytest.approx(300.25000, abs=5e-4)
     assert c_int[0] > 45_000.0
     assert c_int[1] > 10_000.0
+
+
+def test_contiguous_chromatographic_run_rejects_scattered_grass() -> None:
+    from chromafm.extractor.massgrid import _has_contiguous_chromatographic_run
+
+    # 4 isolated detector-grass spikes scattered across the gradient -> MUST reject
+    assert not _has_contiguous_chromatographic_run(
+        np.array([10, 210, 520, 890], dtype=np.int32),
+        np.array([600.0, 700.0, 800.0, 650.0], dtype=np.float32),
+        min_scans=4,
+        min_peak_int=500.0,
+    )
+    # Real peak with a 1-scan centroid dropout (gap == 2) -> MUST accept
+    assert _has_contiguous_chromatographic_run(
+        np.array([100, 101, 103, 104], dtype=np.int32),
+        np.array([300.0, 900.0, 700.0, 250.0], dtype=np.float32),
+        min_scans=4,
+        min_peak_int=500.0,
+    )
+    # High spike isolated from a weak contiguous baseline -> MUST reject
+    assert not _has_contiguous_chromatographic_run(
+        np.array([10, 11, 12, 13, 500], dtype=np.int32),
+        np.array([100.0, 150.0, 120.0, 110.0, 900.0], dtype=np.float32),
+        min_scans=4,
+        min_peak_int=500.0,
+    )
+
