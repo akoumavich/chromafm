@@ -440,6 +440,10 @@ class ChromaFMModel(nn.Module):
         self.sample_center: RunningMeanCenter | None = (
             RunningMeanCenter(d, momentum=0.05) if bool(cfg.use_sample_center) else None
         )
+        # Post-training frozen corpus mean center (inactive during pretraining; fitted once on train split
+        # after training completes to remove off-center hyperspherical cone bias at inference with zero rank loss).
+        self.register_buffer("eval_center", torch.zeros(1, d))
+        self.register_buffer("use_eval_center", torch.tensor(False, dtype=torch.bool))
         self.contrastive_proj: nn.Module | None = (
             nn.Sequential(
                 nn.Linear(d, 2 * d),
@@ -584,6 +588,20 @@ class ChromaFMModel(nn.Module):
         raw = self.sample_proj(torch.cat([h_cls, q_flat], dim=-1))
         return self.sample_norm(raw) if self.cfg.use_contrastive_proj else raw
 
+    def set_eval_center(self, center: torch.Tensor) -> None:
+        """Store a post-training frozen training-corpus mean vector for centered inference."""
+        c = center.detach().float().reshape(1, -1)
+        if c.shape != self.eval_center.shape:
+            raise ValueError(f"Expected eval_center shape {tuple(self.eval_center.shape)}, got {tuple(c.shape)}")
+        with torch.no_grad():
+            self.eval_center.copy_(c.to(device=self.eval_center.device, dtype=self.eval_center.dtype))
+            self.use_eval_center.fill_(True)
+
+    def _apply_eval_center(self, h_bio: torch.Tensor) -> torch.Tensor:
+        if bool(self.use_eval_center.item()):
+            return F.normalize(h_bio - self.eval_center.to(device=h_bio.device, dtype=h_bio.dtype), p=2, dim=-1)
+        return h_bio
+
     def pool_sample(
         self,
         h_cls: torch.Tensor,
@@ -599,7 +617,7 @@ class ChromaFMModel(nn.Module):
         h_repr = self.pool_sample_repr(h_cls, z_feat, dqs, token_mask, abundance, abundance_mask)
         if self.sample_center is not None:
             h_repr = self.sample_center(h_repr, update=update_center)
-        return F.normalize(h_repr, p=2, dim=-1)
+        return self._apply_eval_center(F.normalize(h_repr, p=2, dim=-1))
 
     def forward(
         self,
@@ -655,7 +673,7 @@ class ChromaFMModel(nn.Module):
 
         h_repr = self.pool_sample_repr(h_cls, z_feat, dqs, token_mask, abundance, abundance_mask)
         h_centered = self.sample_center(h_repr, update=update_center) if self.sample_center is not None else h_repr
-        h_bio = F.normalize(h_centered, p=2, dim=-1)
+        h_bio = self._apply_eval_center(F.normalize(h_centered, p=2, dim=-1))
         z_proj = F.normalize(self.contrastive_proj(h_centered), p=2, dim=-1) if self.contrastive_proj is not None else h_bio
 
         pred_abund = self.abundance_head(z_feat).squeeze(-1)

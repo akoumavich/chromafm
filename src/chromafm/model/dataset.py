@@ -30,6 +30,7 @@ from chromafm.corpus.schema import InjectionRole
 from chromafm.corpus.worker import _parse_s3_uri, s3_download_file, s3_object_exists
 from chromafm.extractor.io import infer_injection_role
 from chromafm.model.tokenizer import SampleFeatureTokens, tokenize_extracted_assay
+from chromafm.model.twin_eval import canonicalize_tissue_matrix, is_same_matrix_pair, load_run_tissue_map
 
 _TRAIN_ARTIFACTS = ("features.parquet", "eic_patches.npz", "runs_metadata.parquet", "ms2_embeddings.parquet")
 
@@ -212,6 +213,7 @@ class RunIndexEntry:
     cache_path: Path | None = None
     local_idx: int = 0
     n_tokens: int = 0
+    matrix_id: str = ""
 
 
 def _pack_assay_shard_v4(toks: list[SampleFeatureTokens]) -> dict[str, object]:
@@ -527,6 +529,7 @@ class ChromaFMDataset(Dataset[SampleFeatureTokens]):
                 phenotype_label=s.phenotype_label,
                 local_idx=i,
                 n_tokens=int(s.mz.shape[0]),
+                matrix_id=canonicalize_tissue_matrix(None, s.assay_id),
             )
             for i, s in enumerate(self.samples)
         ]
@@ -537,6 +540,8 @@ class ChromaFMDataset(Dataset[SampleFeatureTokens]):
         self.assay_to_int: dict[str, int] = {}
         self.bio_to_int: dict[tuple[str, str], int] = {}
         self.pheno_to_int: dict[tuple[str, str], int] = {}
+        self.matrix_to_int: dict[str, int] = {"": 0}
+        self.run_matrix_int: dict[tuple[str, str], int] = {}
 
         for e in self.index_entries:
             if e.study_id not in self.study_to_int:
@@ -552,6 +557,10 @@ class ChromaFMDataset(Dataset[SampleFeatureTokens]):
                 pkey = (e.study_id, e.phenotype_label.lower())
                 if pkey not in self.pheno_to_int:
                     self.pheno_to_int[pkey] = len(self.pheno_to_int)
+            m_tag = e.matrix_id or ""
+            if m_tag not in self.matrix_to_int:
+                self.matrix_to_int[m_tag] = len(self.matrix_to_int)
+            self.run_matrix_int[(e.unit_id, e.run_id)] = self.matrix_to_int[m_tag]
 
     @classmethod
     def from_assay_dirs(
@@ -717,6 +726,7 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
             for adir in assay_dirs
             if allowed_studies is None or adir.name.split("__", 1)[0] in allowed_studies
         ]
+        tissue_map = load_run_tissue_map(selected_dirs)
 
         # Build any missing/stale shards in parallel across CPU cores (spawn context is CUDA-safe).
         build_jobs: list[tuple[str, str, str, int, float, bool, str]] = []
@@ -864,18 +874,22 @@ class DiskBackedChromaFMDataset(ChromaFMDataset):
                     head_tok = mz_sig_str.split(":", 1)[0]
                     if head_tok.isdigit():
                         n_tok_est = min(int(head_tok), max_tokens)
+                uid_str = str(mrec["unit_id"])
+                aid_str = str(mrec["assay_id"])
+                mat_str = canonicalize_tissue_matrix(tissue_map.get((uid_str, run_id_str)), aid_str)
                 entries.append(
                     RunIndexEntry(
                         run_id=run_id_str,
                         study_id=sid,
-                        assay_id=str(mrec["assay_id"]),
-                        unit_id=str(mrec["unit_id"]),
+                        assay_id=aid_str,
+                        unit_id=uid_str,
                         biospecimen_id=mrec.get("biospecimen_id"),  # type: ignore[arg-type]
                         role=raw_role,
                         phenotype_label=mrec.get("phenotype_label"),  # type: ignore[arg-type]
                         cache_path=shard_p,
                         local_idx=int(mrec["loc_i"]),
                         n_tokens=n_tok_est,
+                        matrix_id=mat_str,
                     )
                 )
             if idx_a % 30 == 0 or idx_a == len(shard_pairs):
@@ -977,7 +991,13 @@ class StudyAwareBatchSampler(Sampler[list[int]]):
                 a_keys = sorted(by_a.keys())
                 for ii in range(len(a_keys)):
                     for jj in range(ii + 1, len(a_keys)):
-                        pair_map[(a_keys[ii], a_keys[jj])].append((by_a[a_keys[ii]], by_a[a_keys[jj]]))
+                        # Strictly enforce SAME biological matrix for technical twin pairs (never pair CSF<->Plasma!)
+                        ia_list = by_a[a_keys[ii]]
+                        ib_list = by_a[a_keys[jj]]
+                        ma = dataset.index_entries[ia_list[0]].matrix_id
+                        ib_same = [j for j in ib_list if is_same_matrix_pair(ma, dataset.index_entries[j].matrix_id)]
+                        if ib_same:
+                            pair_map[(a_keys[ii], a_keys[jj])].append((ia_list, ib_same))
             pair_list: list[tuple[bool, str, str, list[tuple[list[int], list[int]]]]] = []
             for (a1, a2), bios_list in pair_map.items():
                 if len(bios_list) >= 2:
@@ -1067,9 +1087,9 @@ class StudyAwareBatchSampler(Sampler[list[int]]):
                 pool_studies, pool_twins, pool_qcs = self.study_keys, self.twin_study_keys, self.qc_study_keys
 
             chosen_studies: list[str] = []
-            # Sample 1 dense twin study (50% of batches) and 1 clean QC study (60% of batches) so
-            # L4/L5a fire reliably without memorizing the ~50 twin studies or starving L3/L6 diversity!
-            if k_studies >= 2 and pool_twins and rng.random() < 0.50:
+            # Sample 1 dense same-matrix twin study (30% of batches -> avoids 10x memorization of ~45 twin studies)
+            # and 1 clean QC study (60% of batches) so L4/L5a fire reliably without starving L3/L6 diversity!
+            if k_studies >= 2 and pool_twins and rng.random() < 0.30:
                 chosen_studies.append(rng.choice(pool_twins))
             if k_studies >= 3 and pool_qcs and rng.random() < 0.60:
                 qc_cands = [s for s in pool_qcs if s not in chosen_studies]
@@ -1217,6 +1237,7 @@ def make_collate_fn(
         assay_ids = torch.full((b,), -1, dtype=torch.long)
         bio_ids = torch.full((b,), -1, dtype=torch.long)
         pheno_ids = torch.full((b,), -1, dtype=torch.long)
+        matrix_ids = torch.zeros(b, dtype=torch.long)
         is_qc = torch.zeros(b, dtype=torch.bool)
 
         for i, s in enumerate(batch):
@@ -1291,6 +1312,8 @@ def make_collate_fn(
                 bio_ids[i] = dataset.bio_to_int.get((s.study_id, s.biospecimen_id), -1)
             if s.phenotype_label:
                 pheno_ids[i] = dataset.pheno_to_int.get((s.study_id, s.phenotype_label.lower()), -1)
+            uid_m = s.unit_id or f"{s.study_id}__{s.assay_id}"
+            matrix_ids[i] = dataset.run_matrix_int.get((uid_m, s.run_id), 0)
             is_qc[i] = s.role == "pooled_qc"
 
         if ms2_b_parts:
@@ -1324,6 +1347,7 @@ def make_collate_fn(
             "assay_int_ids": assay_ids,
             "biospecimen_int_ids": bio_ids,
             "phenotype_int_ids": pheno_ids,
+            "matrix_int_ids": matrix_ids,
             "is_pooled_qc": is_qc,
         }
 

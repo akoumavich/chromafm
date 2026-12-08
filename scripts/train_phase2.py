@@ -26,7 +26,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 
 from chromafm.corpus.worker import s3_upload_file
 from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
@@ -41,6 +41,7 @@ from chromafm.model.dataset import (
 )
 from chromafm.model.losses import ChromaFMMultiTaskLoss, LossWeights
 from chromafm.model.tokenizer import SampleFeatureTokens, compute_kendrick_mass_defect
+from chromafm.model.twin_eval import evaluate_multi_method_twins
 
 DEFAULT_S3_CORPUS = "s3://sagemaker-eu-central-2-302263068870/mohsen_folder/chromafm/corpus"
 DEFAULT_S3_CKPT = "s3://sagemaker-eu-central-2-302263068870/mohsen_folder/chromafm/checkpoints"
@@ -124,6 +125,8 @@ def evaluate_heldout_studies(
     meta_assays: list[str] = []
     meta_bios: list[str | None] = []
     meta_roles: list[str] = []
+    meta_pols: list[int] = []
+    meta_mats: list[str] = []
 
     idx_cursor = 0
     for batch in loader:
@@ -172,12 +175,14 @@ def evaluate_heldout_studies(
             preds_all.append(out_masked.pred_abundance.float().cpu().numpy()[active])
             targs_all.append(batch["abundance"].numpy()[active])
         embs_all.append(out_unmasked.sample_embedding.float().cpu().numpy())
+        meta_pols.extend(int(x) for x in batch["polarity_id"].tolist())
         for offset in range(b):
             s = dataset.index_entries[idx_cursor + offset]
             meta_studies.append(s.study_id)
             meta_assays.append(s.assay_id)
             meta_bios.append(s.biospecimen_id)
             meta_roles.append(s.role)
+            meta_mats.append(s.matrix_id)
         idx_cursor += b
 
     metrics: dict[str, float] = {}
@@ -206,36 +211,31 @@ def evaluate_heldout_studies(
     if qc_cos:
         metrics["val_qc_cosine"] = round(float(np.mean(qc_cos)), 4)
 
-    # 2. Held-out Multi-Method Twin Retrieval Recall@1 (same biospecimen across different assays)
-    twin_hits = 0
-    twin_total = 0
-    for i in range(len(embs)):
-        if not meta_bios[i]:
-            continue
-        partners = [
-            j
-            for j in range(len(embs))
-            if j != i and meta_studies[j] == meta_studies[i] and meta_bios[j] == meta_bios[i] and meta_assays[j] != meta_assays[i]
-        ]
-        if not partners:
-            continue
-        cand = [j for j in range(len(embs)) if meta_studies[j] == meta_studies[i] and meta_assays[j] != meta_assays[i]]
-        if len(cand) < 2:
-            continue
-        sims = embs[cand] @ embs[i]
-        top1 = cand[int(np.argmax(sims))]
-        twin_total += 1
-        if top1 in partners:
-            twin_hits += 1
-    if twin_total > 0:
-        metrics["val_twin_r1"] = round(twin_hits / float(twin_total), 4)
-        metrics["val_twin_n"] = float(twin_total)
+    # 2. Held-out SAME-MATRIX Technical-Twin Retrieval Recall@1 (excludes cross-tissue & trivial 1-bio studies)
+    twin_res = evaluate_multi_method_twins(
+        embs, meta_studies, meta_assays, meta_bios, meta_pols, meta_mats
+    )
+    sm_n = int(twin_res.get("same_matrix_twin_n") or 0)
+    if sm_n > 0 and twin_res.get("same_matrix_twin_r1") is not None:
+        metrics["val_twin_r1"] = float(twin_res["same_matrix_twin_r1"])  # type: ignore[arg-type]
+        metrics["val_twin_n"] = float(sm_n)
 
-    # 3. Held-out h_bio effective rank & mean pairwise cosine (monitors collapse & off-center cone live!)
+    # 3. 3-number live geometry health trio:
+    #    - val_erank: effective rank (catches dimensional collapse)
+    #    - val_mean_cos = ||mean(u)||^2 (catches off-center cone shift)
+    #    - val_abs_cos = E[|cos(u_i, u_j)|] (catches bipolar +/-e_0 collapse even when val_mean_cos == 0!)
     if len(embs) >= 4:
         e64 = embs.astype(np.float64)
         mean_u = np.mean(e64, axis=0)
         metrics["val_mean_cos"] = round(float(np.dot(mean_u, mean_u)), 4)
+        rng_g = np.random.default_rng(42)
+        n_e = len(e64)
+        n_p = min(20_000, n_e * (n_e - 1))
+        ia = rng_g.integers(0, n_e, size=n_p)
+        ib = rng_g.integers(0, n_e, size=n_p)
+        neq = ia != ib
+        if np.any(neq):
+            metrics["val_abs_cos"] = round(float(np.mean(np.abs(np.sum(e64[ia[neq]] * e64[ib[neq]], axis=1)))), 4)
         xc = e64 - mean_u[None, :]
         _, sv, _ = np.linalg.svd(xc, full_matrices=False)
         s2 = sv**2
@@ -246,6 +246,75 @@ def evaluate_heldout_studies(
             metrics["val_erank"] = round(float(np.exp(-np.sum(p_pos * np.log(p_pos)))), 1)
 
     return metrics
+
+
+@torch.no_grad()
+def fit_post_training_eval_center(
+    model: ChromaFMModel,
+    train_dataset: ChromaFMDataset,
+    *,
+    device: torch.device,
+    use_bf16: bool,
+    ms2_embed_dim: int,
+    max_runs: int = 8192,
+    batch_size: int = 64,
+) -> float:
+    """Compute frozen training-corpus mean `mu_train = E_train[h_bio]` once post-training.
+
+    Eliminates off-center hyperspherical cone bias (`Diff Study = 0.75 -> ~0.002`) at inference
+    with zero training instability, zero rank drop, and zero test-split leakage.
+    """
+    n_tot = len(train_dataset)
+    if n_tot < 4:
+        return 0.0
+    model.eval()
+    model.use_eval_center.fill_(False)
+    if n_tot > max_runs:
+        idxs = np.linspace(0, n_tot - 1, max_runs, dtype=int).tolist()
+        ds_sub: torch.utils.data.Dataset[SampleFeatureTokens] = Subset(train_dataset, idxs)
+    else:
+        ds_sub = train_dataset
+
+    loader = DataLoader(
+        ds_sub,
+        batch_size=batch_size,
+        shuffle=False,
+        collate_fn=make_collate_fn(train_dataset, mask_ratio=0.0, ms2_embed_dim=ms2_embed_dim, training=False),
+        pin_memory=device.type == "cuda",
+    )
+    emb_sum: torch.Tensor | None = None
+    n_seen = 0
+    for batch in loader:
+        b = int(batch["mz"].shape[0])
+        all_valid = bool(batch["token_mask"].all().item())
+        bdev = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            out = model(
+                mz=bdev["mz"],
+                kmd=bdev["kmd"],
+                relative_rt=bdev["relative_rt"],
+                abundance=bdev["abundance"],
+                intensity_rank=bdev.get("intensity_rank"),
+                dqs=bdev["dqs"],
+                eic_patches=bdev["eic_patches"],
+                iso_features=bdev["iso_features"],
+                token_mask=bdev["token_mask"],
+                analyzer_id=bdev["analyzer_id"],
+                polarity_id=bdev["polarity_id"],
+                chrom_id=bdev["chrom_id"],
+                abundance_mask=None,
+                grl_lambda=0.0,
+                all_valid=all_valid,
+                compute_ms2=False,
+            )
+        h_f = out.sample_embedding.float().sum(dim=0, keepdim=True)
+        emb_sum = h_f if emb_sum is None else emb_sum + h_f
+        n_seen += b
+    if emb_sum is None or n_seen == 0:
+        return 0.0
+    mu_train = emb_sum / float(n_seen)
+    model.set_eval_center(mu_train)
+    return float(mu_train.norm().item())
 
 
 def _disjoint_half_len(m: int) -> int:
@@ -894,6 +963,7 @@ def main() -> None:
                         dino_teacher_temp=dino_t_temp,
                         polarity_id=batch_dev["polarity_id"],
                         chrom_id=batch_dev["chrom_id"],
+                        matrix_int_ids=batch_dev.get("matrix_int_ids"),
                     )
 
                 (loss / accum_div).backward()
@@ -1008,11 +1078,35 @@ def main() -> None:
             dist.barrier()
 
     if is_main:
+        best_ckpt_p = out_dir / "chromafm_best.pt"
+        if best_ckpt_p.exists() and len(train_ds) >= 4:
+            best_blob = torch.load(best_ckpt_p, map_location=device, weights_only=False)
+            raw_model.load_state_dict(best_blob["model_state_dict"], strict=False)
+            center_norm = fit_post_training_eval_center(
+                raw_model,
+                train_ds,
+                device=device,
+                use_bf16=use_bf16,
+                ms2_embed_dim=ms2_dim,
+            )
+            val_centered = evaluate_heldout_studies(
+                raw_model, val_ds, device=device, use_bf16=use_bf16, ms2_embed_dim=ms2_dim
+            )
+            print(
+                f"[post-center] Fitted frozen train-corpus eval_center (||mu||={center_norm:.4f}) | "
+                f"val_centered={val_centered}",
+                flush=True,
+            )
+            best_blob["model_state_dict"] = raw_model.state_dict()
+            best_blob["eval_center_norm"] = round(center_norm, 4)
+            best_blob["val_centered_metrics"] = val_centered
+            torch.save(best_blob, best_ckpt_p)
+
         (out_dir / "train_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
         if args.s3_checkpoint_prefix:
             prefix = args.s3_checkpoint_prefix.rstrip("/")
-            if (out_dir / "chromafm_best.pt").exists():
-                s3_upload_file(out_dir / "chromafm_best.pt", f"{prefix}/chromafm_best.pt")
+            if best_ckpt_p.exists():
+                s3_upload_file(best_ckpt_p, f"{prefix}/chromafm_best.pt")
             s3_upload_file(out_dir / "train_history.json", f"{prefix}/train_history.json")
             print(f"Uploaded checkpoints -> {prefix}/", flush=True)
 

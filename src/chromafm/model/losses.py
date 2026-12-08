@@ -326,23 +326,34 @@ def multi_method_twin_clip_loss(
     assay_int_ids: torch.Tensor,
     biospecimen_int_ids: torch.Tensor,
     *,
+    matrix_int_ids: torch.Tensor | None = None,
     temperature: float = 0.10,
 ) -> torch.Tensor:
-    """L4: Within-study CLIP contrastive loss aligning same biospecimen across distinct methods.
+    """L4: Within-study, SAME-MATRIX technical-twin CLIP loss across distinct analytical methods.
 
-    Restricts negatives to DIFFERENT biospecimens in the SAME study & DIFFERENT assay whenever
-    available so the model cannot shortcut via study ID and must preserve subject identity.
+    Strictly requires identical biological matrix (`matrix_i == matrix_j` or unspecified `0`) so
+    different tissues/organs of the same subject (e.g. CSF vs Plasma, Serum vs Cecal) are NEVER
+    pulled together. Splits the contrastive objective cleanly into:
+      - 0.5 * cross-assay retrieval CLIP (`POS_i` vs `{NEG_i, NEG_j}` -> exact eval ranking task)
+      - 0.5 * within-study all-assay CLIP (`POS_i` vs `{POS_j, NEG_i, NEG_j}` -> closes polarity offset)
+      - 0.20 * direct twin cosine alignment pull.
     """
     b = sample_embedding.shape[0]
     if b < 2:
         return sample_embedding.sum() * 0.0
 
-    # Positive pairs: identical (study, biospecimen) with valid biospecimen_id >= 0 and DIFFERENT assay_id
+    # Positive pairs: identical (study, biospecimen, matrix) with DIFFERENT assay_id
     valid_bio = biospecimen_int_ids >= 0
     same_study = study_int_ids[:, None] == study_int_ids[None, :]
     same_bio = (biospecimen_int_ids[:, None] == biospecimen_int_ids[None, :]) & valid_bio[:, None] & valid_bio[None, :]
     diff_assay = assay_int_ids[:, None] != assay_int_ids[None, :]
-    pos_mask = same_study & same_bio & diff_assay
+    if matrix_int_ids is not None:
+        m_i = matrix_int_ids[:, None]
+        m_j = matrix_int_ids[None, :]
+        same_matrix = (m_i == 0) | (m_j == 0) | (m_i == m_j)
+    else:
+        same_matrix = torch.ones((b, b), dtype=torch.bool, device=sample_embedding.device)
+    pos_mask = same_study & same_bio & diff_assay & same_matrix
 
     has_pos = pos_mask.any(dim=1)
     if not bool(has_pos.any()):
@@ -355,23 +366,35 @@ def multi_method_twin_clip_loss(
     # Direct twin cosine alignment pull (closes any global POS<->NEG / RP<->HILIC modality offset).
     l_align_cos = (1.0 - cos_mat[pos_mask]).mean()
 
-    # Include BOTH same-assay AND diff-assay non-twins inside the same study as negatives!
-    # Mathematically forces POS_i to be closer to NEG_i than to POS_j -> eliminates polarity gap v_pol -> 0.
-    within_neg = same_study & (~same_bio) & (~eye)
+    # 1. Within-study same-matrix negatives (both same-assay and cross-assay -> eliminates polarity offset)
+    within_neg = same_study & same_matrix & (~same_bio) & (~eye)
     use_within = has_pos & within_neg.any(dim=1)
+    # 2. Strictly cross-assay same-matrix negatives (`POS_i` vs `{NEG_i, NEG_j}` -> directly optimizes eval R@1!)
+    xassay_neg = within_neg & diff_assay
+    use_xassay = has_pos & xassay_neg.any(dim=1)
+
     if bool(use_within.any()):
-        denom_mask = (pos_mask | within_neg)[use_within]
-        sim_w = sim[use_within].masked_fill(~denom_mask, -1e4)
+        denom_w = (pos_mask | within_neg)[use_within]
+        sim_w = sim[use_within].masked_fill(~denom_w, -1e4)
         lp_w = F.log_softmax(sim_w, dim=-1)
         p_w = pos_mask[use_within].float()
-        l_clip = (-(lp_w * p_w).sum(dim=-1) / p_w.sum(dim=-1).clamp(min=1.0)).mean()
-        return l_clip + 0.12 * l_align_cos
+        l_within = (-(lp_w * p_w).sum(dim=-1) / p_w.sum(dim=-1).clamp(min=1.0)).mean()
+        if bool(use_xassay.any()):
+            denom_x = (pos_mask | xassay_neg)[use_xassay]
+            sim_x = sim[use_xassay].masked_fill(~denom_x, -1e4)
+            lp_x = F.log_softmax(sim_x, dim=-1)
+            p_x = pos_mask[use_xassay].float()
+            l_xassay = (-(lp_x * p_x).sum(dim=-1) / p_x.sum(dim=-1).clamp(min=1.0)).mean()
+            l_clip = 0.5 * l_xassay + 0.5 * l_within
+        else:
+            l_clip = l_within
+        return l_clip + 0.20 * l_align_cos
 
     sim = sim.masked_fill(eye, -1e4)
     log_prob = F.log_softmax(sim, dim=-1)
     pos_counts = pos_mask.float().sum(dim=-1).clamp(min=1.0)
     per_anchor = -(log_prob * pos_mask.float()).sum(dim=-1) / pos_counts
-    return per_anchor[has_pos].mean() + 0.12 * l_align_cos
+    return per_anchor[has_pos].mean() + 0.20 * l_align_cos
 
 
 def pooled_qc_invariance_loss(
@@ -470,8 +493,14 @@ def within_study_assay_coral_loss(
     sample_embeddings: torch.Tensor,
     study_int_ids: torch.Tensor,
     assay_int_ids: torch.Tensor,
+    *,
+    matrix_int_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Align per-assay centroids inside each multi-assay study (eliminates within-study POS/NEG shift directly)."""
+    """Align per-assay centroids of the SAME biological matrix inside each multi-assay study.
+
+    Eliminates within-study technical POS<->NEG / RP<->HILIC shift while strictly preserving
+    true biological differences between distinct organs/biofluids (e.g. CSF vs Plasma, Serum vs Cecal).
+    """
     h = sample_embeddings.float()
     loss = h.sum() * 0.0
     n_pairs = 0
@@ -482,14 +511,27 @@ def within_study_assay_coral_loss(
         a_ids = [int(a) for a in torch.unique(assay_int_ids[s_mask]).tolist() if int(a) >= 0]
         if len(a_ids) < 2:
             continue
-        means: list[torch.Tensor] = []
+        # Group by (assay_id, matrix_id) so we only align technical assay pairs sharing a biological matrix!
+        group_means: list[tuple[int, int, torch.Tensor]] = []
         for aid in a_ids:
-            m = s_mask & (assay_int_ids == aid)
-            if int(m.sum().item()) >= 2:
-                means.append(h[m].mean(dim=0))
-        for i in range(len(means)):
-            for j in range(i + 1, len(means)):
-                loss = loss + (means[i] - means[j]).pow(2).sum()
+            am = s_mask & (assay_int_ids == aid)
+            if matrix_int_ids is not None:
+                for mid in torch.unique(matrix_int_ids[am]).tolist():
+                    m = am & (matrix_int_ids == int(mid))
+                    if int(m.sum().item()) >= 2:
+                        group_means.append((aid, int(mid), h[m].mean(dim=0)))
+            else:
+                if int(am.sum().item()) >= 2:
+                    group_means.append((aid, 0, h[am].mean(dim=0)))
+        for i in range(len(group_means)):
+            ai, mi, mu_i = group_means[i]
+            for j in range(i + 1, len(group_means)):
+                aj, mj, mu_j = group_means[j]
+                if ai == aj:
+                    continue
+                if mi != 0 and mj != 0 and mi != mj:
+                    continue
+                loss = loss + (mu_i - mu_j).pow(2).sum()
                 n_pairs += 1
     if n_pairs == 0:
         return sample_embeddings.sum() * 0.0
@@ -833,6 +875,7 @@ class ChromaFMMultiTaskLoss(nn.Module):
         dino_teacher_temp: float = 0.05,
         polarity_id: torch.Tensor | None = None,
         chrom_id: torch.Tensor | None = None,
+        matrix_int_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         l_abund = masked_abundance_loss(out.pred_abundance, target_abundance, abundance_mask, token_mask)
         l_ms2 = ms2_distillation_loss(
@@ -852,8 +895,8 @@ class ChromaFMMultiTaskLoss(nn.Module):
             mz=mz,
             temperature=self.w.temperature,
         )
-        # SimCLR / DINOv2 projection-head separation: isolate contrastive L4/L6 shaping in z_proj
-        # while anchoring h_bio directly on physics-safe within-study invariance (0.25*Twin + QC + CORAL).
+        # SimCLR / DINOv2 projection-head separation: balance L4 evenly (50/50) across z_proj and h_bio
+        # while strictly restricting technical invariance (L4 + L5c CORAL) to same-matrix assay pairs.
         h_bio = out.sample_embedding
         z_proj = out.contrastive_embedding if out.contrastive_embedding is not None else h_bio
         l_twin_proj = multi_method_twin_clip_loss(
@@ -861,6 +904,7 @@ class ChromaFMMultiTaskLoss(nn.Module):
             study_int_ids,
             assay_int_ids,
             biospecimen_int_ids,
+            matrix_int_ids=matrix_int_ids,
             temperature=self.w.temperature,
         )
         if out.contrastive_embedding is not None:
@@ -869,9 +913,10 @@ class ChromaFMMultiTaskLoss(nn.Module):
                 study_int_ids,
                 assay_int_ids,
                 biospecimen_int_ids,
+                matrix_int_ids=matrix_int_ids,
                 temperature=self.w.temperature,
             )
-            l_twin = 0.75 * l_twin_proj + 0.25 * l_twin_bio
+            l_twin = 0.50 * l_twin_proj + 0.50 * l_twin_bio
         else:
             l_twin = l_twin_proj
         l_qc = pooled_qc_invariance_loss(h_bio, study_int_ids, is_pooled_qc, assay_int_ids)
@@ -892,8 +937,10 @@ class ChromaFMMultiTaskLoss(nn.Module):
             l_adv_pol = h_bio.sum() * 0.0
             l_adv_chrom = h_bio.sum() * 0.0
             l_adv = h_bio.sum() * 0.0
-        # Strictly WITHIN-study cross-assay centroid alignment (never aligns unmatched POS vs NEG studies!)
-        l_coral = within_study_assay_coral_loss(h_bio, study_int_ids, assay_int_ids)
+        # Strictly WITHIN-study, SAME-MATRIX cross-assay centroid alignment (never pulls CSF onto Plasma!)
+        l_coral = within_study_assay_coral_loss(
+            h_bio, study_int_ids, assay_int_ids, matrix_int_ids=matrix_int_ids
+        )
         l_pheno = within_study_phenotype_loss(
             z_proj,
             study_int_ids,

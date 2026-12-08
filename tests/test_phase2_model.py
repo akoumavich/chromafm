@@ -1624,6 +1624,75 @@ def test_same_matrix_vs_cross_tissue_twin_evaluation() -> None:
     assert res_triv["cross_tissue_twin_n"] == 0
 
 
+def test_v43_same_matrix_losses_sampler_and_eval_center() -> None:
+    """Verify v4.3: L4, L5c CORAL, and StudyAwareBatchSampler never pull distinct tissues together, and eval_center centers h_bio."""
+    torch = pytest.importorskip("torch")
+    from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
+    from chromafm.model.dataset import ChromaFMDataset, StudyAwareBatchSampler
+    from chromafm.model.losses import multi_method_twin_clip_loss, within_study_assay_coral_loss
+    from chromafm.model.tokenizer import SampleFeatureTokens
+
+    # 1. Cross-tissue only batch (CSF matrix=1 vs Plasma matrix=2): L4 and L5c must BOTH be 0.0!
+    h_csf = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.98, 0.2, 0.0, 0.0]])
+    h_pla = torch.tensor([[0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.98, 0.2]])
+    h_ct = torch.nn.functional.normalize(torch.cat([h_csf, h_pla], dim=0), p=2, dim=-1)
+    sids = torch.zeros(4, dtype=torch.long)
+    aids = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+    bids = torch.tensor([10, 11, 10, 11], dtype=torch.long)
+    mats_diff = torch.tensor([1, 1, 2, 2], dtype=torch.long)
+    mats_same = torch.tensor([1, 1, 1, 1], dtype=torch.long)
+
+    assert float(multi_method_twin_clip_loss(h_ct, sids, aids, bids, matrix_int_ids=mats_diff).item()) == 0.0
+    assert float(within_study_assay_coral_loss(h_ct, sids, aids, matrix_int_ids=mats_diff).item()) == 0.0
+    # Same-matrix assays with shifted centroids must produce strictly positive L4 and L5c!
+    assert float(multi_method_twin_clip_loss(h_ct, sids, aids, bids, matrix_int_ids=mats_same).item()) > 0.5
+    assert float(within_study_assay_coral_loss(h_ct, sids, aids, matrix_int_ids=mats_same).item()) > 0.5
+
+    # 2. StudyAwareBatchSampler must only register same-matrix assay pairs (CSF<->CSF, PLASMA<->PLASMA), never CSF<->PLASMA
+    samples: list[SampleFeatureTokens] = []
+    for subj in range(4):
+        for aid in ("CSF_NEG", "CSF_POS", "PLASMA_NEG", "PLASMA_POS"):
+            samples.append(
+                SampleFeatureTokens(
+                    run_id=f"{aid}_{subj}",
+                    study_id="ST_MT",
+                    assay_id=aid,
+                    unit_id=f"ST_MT__{aid}",
+                    mz=np.array([150.1, 250.2], dtype=np.float32),
+                    relative_rt=np.array([0.2, 0.7], dtype=np.float32),
+                    normalized_abundance=np.array([0.3, -0.3], dtype=np.float32),
+                    dqs_score=np.array([0.9, 0.9], dtype=np.float32),
+                    biospecimen_id=f"S{subj}",
+                )
+            )
+    ds = ChromaFMDataset(samples)
+    sampler = StudyAwareBatchSampler(ds, studies_per_batch=1, samples_per_study=8, batches_per_epoch=4, seed=1)
+    pairs = sampler.twin_assay_pairs_by_study.get("ST_MT", [])
+    pair_names = {(a1, a2) for _, a1, a2, _ in pairs}
+    assert ("CSF_NEG", "CSF_POS") in pair_names
+    assert ("PLASMA_NEG", "PLASMA_POS") in pair_names
+    assert ("CSF_NEG", "PLASMA_NEG") not in pair_names
+    assert ("CSF_NEG", "PLASMA_POS") not in pair_names
+
+    # 3. Post-training frozen eval_center on ChromaFMModel
+    cfg = ChromaFMConfig(d_model=16, n_heads=2, n_layers=1, ms2_embed_dim=8, n_studies_adv=4, dino_prototypes=8)
+    m = ChromaFMModel(cfg).eval()
+    assert bool(m.use_eval_center.item()) is False
+    # Off-center vectors around +e_0
+    g = torch.Generator().manual_seed(3)
+    raw_u = torch.nn.functional.normalize(torch.randn(64, 16, generator=g) * 0.2 + torch.eye(1, 16), p=2, dim=-1)
+    mu = raw_u.mean(dim=0, keepdim=True)
+    assert float((mu @ mu.T).item()) > 0.5
+    m.set_eval_center(mu)
+    assert bool(m.use_eval_center.item()) is True
+    centered_u = m._apply_eval_center(raw_u)
+    mu_c = centered_u.mean(dim=0, keepdim=True)
+    assert float((mu_c @ mu_c.T).item()) < 0.05
+    # Single-sample deterministic check
+    assert torch.allclose(m._apply_eval_center(raw_u[:1]), centered_u[:1], atol=1e-6)
+
+
+
 
 
 
