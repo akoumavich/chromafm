@@ -298,7 +298,8 @@ def evaluate_multi_method_twins(
                 if not partners:
                     continue
                 cand_loc = [p for p in range(len(s_runs)) if s_assays[p] != ai]
-                if len(cand_loc) < 2:
+                # Require at least 1 negative candidate (skips trivial 1-biospecimen studies where random_r1 == 1.0)
+                if len(cand_loc) < 2 or len(partners) >= len(cand_loc):
                     continue
 
                 st = twin_study_stats[sid]
@@ -321,7 +322,7 @@ def evaluate_multi_method_twins(
                 if pol_i > 0:
                     xpol_partners = [p for p in partners if s_pols[p] > 0 and s_pols[p] != pol_i]
                     xpol_cand = [p for p in cand_loc if s_pols[p] > 0 and s_pols[p] != pol_i]
-                    if xpol_partners and len(xpol_cand) >= 2:
+                    if xpol_partners and len(xpol_cand) >= 2 and len(xpol_partners) < len(xpol_cand):
                         x_sims = s_sim[pi, xpol_cand]
                         x_rank = _best_partner_rank(x_sims, xpol_cand, set(xpol_partners))
                         xpol_n += 1
@@ -336,7 +337,7 @@ def evaluate_multi_method_twins(
 
                     spol_partners = [p for p in partners if s_pols[p] == pol_i]
                     spol_cand = [p for p in cand_loc if s_pols[p] == pol_i]
-                    if spol_partners and len(spol_cand) >= 2:
+                    if spol_partners and len(spol_cand) >= 2 and len(spol_partners) < len(spol_cand):
                         sp_sims = s_sim[pi, spol_cand]
                         s_rank = _best_partner_rank(sp_sims, spol_cand, set(spol_partners))
                         spol_n += 1
@@ -346,7 +347,7 @@ def evaluate_multi_method_twins(
                 # 2. Same-Matrix Twins (same biofluid/tissue, different assay/method)
                 sm_partners = [p for p in partners if is_same_matrix_pair(mi, s_mats[p])]
                 sm_cand = [p for p in cand_loc if is_same_matrix_pair(mi, s_mats[p])]
-                if sm_partners and len(sm_cand) >= 2:
+                if sm_partners and len(sm_cand) >= 2 and len(sm_partners) < len(sm_cand):
                     sm_sims = s_sim[pi, sm_cand]
                     sm_rank = _best_partner_rank(sm_sims, sm_cand, set(sm_partners))
                     sm_rp = min(1.0, len(sm_partners) / float(len(sm_cand)))
@@ -364,7 +365,7 @@ def evaluate_multi_method_twins(
                     if pol_i > 0:
                         sm_xp_partners = [p for p in sm_partners if s_pols[p] > 0 and s_pols[p] != pol_i]
                         sm_xp_cand = [p for p in sm_cand if s_pols[p] > 0 and s_pols[p] != pol_i]
-                        if sm_xp_partners and len(sm_xp_cand) >= 2:
+                        if sm_xp_partners and len(sm_xp_cand) >= 2 and len(sm_xp_partners) < len(sm_xp_cand):
                             smx_sims = s_sim[pi, sm_xp_cand]
                             smx_rank = _best_partner_rank(smx_sims, sm_xp_cand, set(sm_xp_partners))
                             smx_rp = min(1.0, len(sm_xp_partners) / float(len(sm_xp_cand)))
@@ -381,7 +382,7 @@ def evaluate_multi_method_twins(
 
                         sm_sp_partners = [p for p in sm_partners if s_pols[p] == pol_i]
                         sm_sp_cand = [p for p in sm_cand if s_pols[p] == pol_i]
-                        if sm_sp_partners and len(sm_sp_cand) >= 2:
+                        if sm_sp_partners and len(sm_sp_cand) >= 2 and len(sm_sp_partners) < len(sm_sp_cand):
                             sms_sims = s_sim[pi, sm_sp_cand]
                             sms_rank = _best_partner_rank(sms_sims, sm_sp_cand, set(sm_sp_partners))
                             sm_spol_n += 1
@@ -391,7 +392,7 @@ def evaluate_multi_method_twins(
                 # 3. Cross-Tissue Twins (distinct annotated organs/biofluids of the same subject)
                 ct_partners = [p for p in partners if is_cross_tissue_pair(mi, s_mats[p])]
                 ct_cand = [p for p in cand_loc if is_cross_tissue_pair(mi, s_mats[p])]
-                if ct_partners and len(ct_cand) >= 2:
+                if ct_partners and len(ct_cand) >= 2 and len(ct_partners) < len(ct_cand):
                     ct_sims = s_sim[pi, ct_cand]
                     ct_rank = _best_partner_rank(ct_sims, ct_cand, set(ct_partners))
                     ct_rp = min(1.0, len(ct_partners) / float(len(ct_cand)))

@@ -1512,9 +1512,15 @@ def test_v4_five_pillar_architecture_intensity_rank_and_mass_tie_honesty() -> No
     s_ac = torch.arange(32) // 8
     b_ac = torch.full((32,), -1, dtype=torch.long)
     q_ac = torch.zeros(32, dtype=torch.bool)
-    loss_iso = sample_embedding_anticollapse_loss(h_iso, s_ac, b_ac, q_ac, sample_repr=h_iso * (32**0.5))
-    loss_r1 = sample_embedding_anticollapse_loss(h_rank1, s_ac, b_ac, q_ac, sample_repr=h_rank1 * (32**0.5))
-    loss_off = sample_embedding_anticollapse_loss(h_iso, s_ac, b_ac, q_ac, sample_repr=h_iso * (32**0.5) + 2.0)
+    loss_iso = sample_embedding_anticollapse_loss(
+        h_iso, s_ac, b_ac, q_ac, sample_repr=h_iso * (32**0.5), var_weight=0.5, repr_center_weight=1.5
+    )
+    loss_r1 = sample_embedding_anticollapse_loss(
+        h_rank1, s_ac, b_ac, q_ac, sample_repr=h_rank1 * (32**0.5), var_weight=0.5, repr_center_weight=1.5
+    )
+    loss_off = sample_embedding_anticollapse_loss(
+        h_iso, s_ac, b_ac, q_ac, sample_repr=h_iso * (32**0.5) + 2.0, var_weight=0.5, repr_center_weight=1.5
+    )
     assert float(loss_r1.item()) > float(loss_iso.item()) + 0.15
     assert float(loss_off.item()) > float(loss_iso.item()) + 3.0
 
@@ -1603,6 +1609,19 @@ def test_same_matrix_vs_cross_tissue_twin_evaluation() -> None:
     assert isinstance(by_s, dict) and "MTBLS_SYNTH" in by_s
     assert by_s["MTBLS_SYNTH"]["same_matrix_r1"] == 1.0
     assert by_s["MTBLS_SYNTH"]["matrices"] == ["csf", "plasma"]
+
+    # Trivial 1-biospecimen study (all runs share the same biospecimen_id -> random_r1 == 1.0) must be excluded!
+    res_triv = evaluate_multi_method_twins(
+        embs[:4],
+        ["ST_TRIV"] * 4,
+        ["A_NEG", "A_POS", "B_NEG", "B_POS"],
+        ["SAME_POOL"] * 4,
+        [2, 1, 2, 1],
+        ["plasma", "plasma", "serum", "serum"],
+    )
+    assert res_triv["multi_method_twin_n"] == 0
+    assert res_triv["same_matrix_twin_n"] == 0
+    assert res_triv["cross_tissue_twin_n"] == 0
 
 
 

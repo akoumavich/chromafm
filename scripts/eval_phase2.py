@@ -37,6 +37,7 @@ from chromafm.model.dataset import DiskBackedChromaFMDataset, make_collate_fn, s
 from chromafm.model.twin_eval import (
     canonicalize_tissue_matrix,
     evaluate_multi_method_twins,
+    is_same_matrix_pair,
     load_run_tissue_map,
 )
 
@@ -627,10 +628,17 @@ def _eval_cross_polarity_zero_shot_transfer(
         ]
         if not pos_assays or not neg_assays:
             continue
-        pos_assays.sort(reverse=True)
-        neg_assays.sort(reverse=True)
-        _, pos_aid, pos_idxs = pos_assays[0]
-        _, neg_aid, neg_idxs = neg_assays[0]
+        # Prefer the largest SAME-MATRIX (NEG, POS) pair so multi-tissue studies like MTBLS138
+        # pair Serum<->Serum or Cecal<->Cecal instead of testing a Serum classifier on Cecal gut!
+        cand_pairs: list[tuple[int, int, str, list[int], str, list[int]]] = []
+        for n_len, n_aid, n_idxs in neg_assays:
+            n_mat = canonicalize_tissue_matrix(None, n_aid)
+            for p_len, p_aid, p_idxs in pos_assays:
+                p_mat = canonicalize_tissue_matrix(None, p_aid)
+                same_m = 1 if is_same_matrix_pair(n_mat, p_mat) else 0
+                cand_pairs.append((same_m, min(n_len, p_len), n_aid, n_idxs, p_aid, p_idxs))
+        cand_pairs.sort(key=lambda t: (t[0], t[1], t[2], t[4]), reverse=True)
+        _, _, neg_aid, neg_idxs, pos_aid, pos_idxs = cand_pairs[0]
 
         pos_cnt = Counter(str(ds.index_entries[i].phenotype_label) for i in pos_idxs)
         neg_cnt = Counter(str(ds.index_entries[i].phenotype_label) for i in neg_idxs)

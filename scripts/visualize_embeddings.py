@@ -1294,6 +1294,7 @@ def generate_visualizations(
     plt.close(fig)
     saved_files.append(str(f4))
 
+    all_twin_cos = same_matrix_twin_cos + cross_tissue_twin_cos
     summary = {
         "n_runs": len(ds),
         "n_studies": len(set(study_ids)),
@@ -1305,7 +1306,9 @@ def generate_visualizations(
         "dims_for_90pct_var": d90,
         "mean_cos_diff_study": round(float(np.mean(diff_study_cos)), 4) if diff_study_cos else None,
         "mean_cos_same_study": round(float(np.mean(same_study_diff_subj_cos)), 4) if same_study_diff_subj_cos else None,
-        "mean_cos_twins": round(float(np.mean(twin_cos)), 4) if twin_cos else None,
+        "mean_cos_twins": round(float(np.mean(all_twin_cos)), 4) if all_twin_cos else None,
+        "mean_cos_same_matrix_twins": round(float(np.mean(same_matrix_twin_cos)), 4) if same_matrix_twin_cos else None,
+        "mean_cos_cross_tissue_twins": round(float(np.mean(cross_tissue_twin_cos)), 4) if cross_tissue_twin_cos else None,
         "mean_cos_qc": round(float(np.mean(qc_cos)), 4) if qc_cos else None,
         "macro_cos_qc": round(float(np.mean(qc_assay_means)), 4) if qc_assay_means else None,
         "n_clean_qc_assays": len(qc_assay_means),
