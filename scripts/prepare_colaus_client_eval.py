@@ -15,7 +15,7 @@ import re
 import shutil
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -23,6 +23,9 @@ import pandas as pd
 
 from chromafm.corpus.schema import InjectionRole, ModalityTag, RunMetadata
 from chromafm.corpus.worker import _parse_s3_uri, s3_download_file, s3_upload_dir
+from chromafm.extractor.diagnostics import export_feature_outputs
+from chromafm.extractor.io import MS1Run, read_mzml
+from chromafm.extractor.pipeline import _build_enriched_run_metadata, extract_study
 
 DEFAULT_S3_MZML_PREFIX = (
     "s3://dev-isospec-dl-cdk-e2e-302263068870-eu-central-2-dropzone/"
@@ -211,6 +214,20 @@ def _index_s3_mzml_prefix(s3_prefix: str) -> dict[str, str]:
     return index
 
 
+def _stream_download_and_parse(args: tuple[str, str, str, bool]) -> tuple[MS1Run, int]:
+    """Download one mzML from S3 into tmp_dir, parse to compact MS1Run, and delete raw file immediately."""
+    fname, uri, tmp_dir_s, keep_raw = args
+    dst = Path(tmp_dir_s) / Path(uri).name
+    try:
+        s3_download_file(uri, dst)
+        sz = int(dst.stat().st_size) if dst.exists() else 0
+        run = read_mzml(dst, load_ms2=False)
+        return run, sz
+    finally:
+        if not keep_raw:
+            dst.unlink(missing_ok=True)
+
+
 def _extract_one_polarity(
     *,
     polarity: str,
@@ -218,14 +235,12 @@ def _extract_one_polarity(
     s3_index: dict[str, str],
     output_dir: Path,
     s3_output_prefix: str | None,
+    tmp_root: Path | None,
     workers: int,
-    download_workers: int,
     min_dqs: float,
     keep_raw: bool,
     force: bool,
 ) -> dict[str, object]:
-    from chromafm.extractor.pipeline import extract_directory
-
     pol_short = "neg" if polarity.lower().startswith("neg") else "pos"
     assay_id = f"polar_{pol_short}"
     unit_id = f"{STUDY_ID}__{assay_id}"
@@ -261,37 +276,95 @@ def _extract_one_polarity(
     if len(matched) < 4:
         raise RuntimeError(f"Too few matched mzML files for {unit_id}: {len(matched)}")
 
-    raw_dir = Path(tempfile.mkdtemp(prefix=f"colaus_raw_{pol_short}_"))
+    base_tmp = tmp_root if tmp_root is not None else (output_dir / "_tmp_stream")
+    base_tmp.mkdir(parents=True, exist_ok=True)
+    raw_dir = Path(tempfile.mkdtemp(prefix=f"colaus_{pol_short}_", dir=str(base_tmp)))
     t0 = time.perf_counter()
     try:
-        def _dl_one(item: tuple[str, str]) -> Path:
-            fname, uri = item
-            out_name = Path(uri).name
-            dst = raw_dir / out_name
-            if not dst.exists() or dst.stat().st_size == 0:
-                s3_download_file(uri, dst)
-            return dst
+        n_w = max(1, min(workers, len(matched)))
+        print(
+            f"[{unit_id}] Streaming S3 -> parse MS1Run -> delete raw mzML ({len(matched)} files, {n_w} workers, <2 GB disk)...",
+            flush=True,
+        )
+        tasks = [(fname, uri, str(raw_dir), keep_raw) for fname, uri in matched]
+        runs: list[MS1Run] = []
+        tot_bytes = 0
+        if n_w == 1:
+            for idx_f, t_item in enumerate(tasks, start=1):
+                r_obj, sz = _stream_download_and_parse(t_item)
+                runs.append(r_obj)
+                tot_bytes += sz
+                if idx_f % 50 == 0 or idx_f == len(tasks):
+                    print(
+                        f"  [{unit_id}] streamed {idx_f}/{len(tasks)} runs ({tot_bytes / (1024**3):.2f} GB read, "
+                        f"{time.perf_counter() - t0:.1f}s)",
+                        flush=True,
+                    )
+        else:
+            with ProcessPoolExecutor(max_workers=n_w) as pool:
+                for idx_f, (r_obj, sz) in enumerate(pool.map(_stream_download_and_parse, tasks), start=1):
+                    runs.append(r_obj)
+                    tot_bytes += sz
+                    if idx_f % 50 == 0 or idx_f == len(tasks):
+                        print(
+                            f"  [{unit_id}] streamed {idx_f}/{len(tasks)} runs ({tot_bytes / (1024**3):.2f} GB read, "
+                            f"{time.perf_counter() - t0:.1f}s)",
+                            flush=True,
+                        )
 
-        print(f"[{unit_id}] Downloading {len(matched)} mzML files ({download_workers} threads)...", flush=True)
-        with ThreadPoolExecutor(max_workers=max(1, download_workers)) as pool:
-            dl_paths = list(pool.map(_dl_one, matched))
-        dl_sec = time.perf_counter() - t0
-        tot_mb = sum(p.stat().st_size for p in dl_paths) / (1024 * 1024)
-        print(f"[{unit_id}] Downloaded {len(dl_paths)} files ({tot_mb:.1f} MB) in {dl_sec:.1f}s", flush=True)
+        io_sec = time.perf_counter() - t0
+        n_prof = sum(1 for r in runs if r.was_profile)
+        tot_c = sum(r.n_centroids for r in runs)
+        print(
+            f"[{unit_id}] Streamed & parsed {len(runs)} runs ({tot_bytes / (1024**3):.2f} GB raw, "
+            f"{tot_c:,} centroids, profile={n_prof}) in {io_sec:.1f}s",
+            flush=True,
+        )
 
-        unit_dir.mkdir(parents=True, exist_ok=True)
-        print(f"[{unit_id}] Running Phase 1 consensus extraction ({workers} workers)...", flush=True)
-        ext, paths = extract_directory(
-            raw_dir,
-            unit_dir,
+        # Preserve authoritative acquisition order & roles from CoLaus metadata CSV
+        order_lookup = {str(r): int(o) for r, o in zip(meta_df["run_id"], meta_df["batch_order"], strict=True)}
+        runs.sort(key=lambda r: (order_lookup.get(r.run_id, 10**9), r.run_id))
+        for ord_i, r in enumerate(runs):
+            r.injection_order = ord_i
+            fname_r = r.filepath.name if r.filepath is not None else f"{r.run_id}.mzML"
+            cm = meta_lookup.get(fname_r) or meta_lookup.get(r.run_id)
+            if cm is not None:
+                if cm.role != InjectionRole.UNKNOWN:
+                    r.role = cm.role
+                if cm.dilution_factor is not None:
+                    r.dilution_factor = cm.dilution_factor
+
+        enriched_meta = _build_enriched_run_metadata(
+            runs,
             study_id=STUDY_ID,
             assay_id=assay_id,
             repository="client_colaus",
             catalog_metadata=meta_lookup,
+        )
+        dilution_factors = [r.dilution_factor for r in runs]
+
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        print(f"[{unit_id}] Running Phase 1 consensus extraction ({workers} workers)...", flush=True)
+        ext = extract_study(
+            runs,
+            study_id=STUDY_ID,
             min_dqs=min_dqs,
             max_workers=workers,
+            keep_audit_overlays=False,
+            release_raw_arrays=True,
+        )
+        ext.timings_sec["io_stream"] = round(io_sec, 3)
+        ext.timings_sec["wall_total"] = round(io_sec + ext.timings_sec["total"], 3)
+        paths = export_feature_outputs(
+            ext.result,
+            unit_dir,
+            groups=ext.groups,
+            paired_ms2_ids=set(ext.paired_ms2.keys()),
+            paired_ms2=ext.paired_ms2,
+            run_metadata=enriched_meta,
+            timings_sec=ext.timings_sec,
+            dilution_factors=dilution_factors,
             write_csv=False,
-            write_html=False,
             patch_float16=True,
         )
 
@@ -320,7 +393,7 @@ def _extract_one_polarity(
         summary_data["unit_id"] = unit_id
         summary_data["assay_id"] = assay_id
         summary_data["repository"] = "client_colaus"
-        summary_data["timings_sec"]["download"] = round(dl_sec, 2)
+        summary_data["timings_sec"]["io_stream"] = round(io_sec, 2)
         paths["summary"].write_text(json.dumps(summary_data, indent=2), encoding="utf-8")
 
         s3_dst = None
@@ -333,7 +406,7 @@ def _extract_one_polarity(
             "status": "ok",
             "n_runs": len(ext.result.sample_ids),
             "n_features": len(ext.result.features),
-            "download_sec": round(dl_sec, 1),
+            "io_stream_sec": round(io_sec, 1),
             "extract_sec": round(float(ext.timings_sec.get("wall_total", ext.timings_sec["total"])), 1),
             "output_dir": str(unit_dir),
             "s3_prefix": s3_dst,
@@ -362,8 +435,13 @@ def main() -> None:
         default=None,
         help="Optional S3 prefix to upload extracted units (e.g. s3://.../chromafm/client_eval/colaus).",
     )
-    parser.add_argument("--workers", type=int, default=8, help="Phase 1 parallel extraction workers.")
-    parser.add_argument("--download-workers", type=int, default=16, help="Parallel S3 download threads.")
+    parser.add_argument("--workers", type=int, default=8, help="Phase 1 parallel stream/extraction workers.")
+    parser.add_argument(
+        "--tmp-dir",
+        default=None,
+        help="Optional scratch dir for transient single-file streaming (defaults to <output-dir>/_tmp_stream, <2 GB peak).",
+    )
+    parser.add_argument("--download-workers", type=int, default=16, help="(Deprecated alias; streaming uses --workers.)")
     parser.add_argument("--min-dqs", type=float, default=0.35, help="Phase 1 minimum DQS threshold.")
     parser.add_argument("--keep-raw", action="store_true", help="Keep temporary downloaded raw .mzML files.")
     parser.add_argument("--force", action="store_true", help="Re-extract even if already present in --output-dir.")
@@ -371,6 +449,7 @@ def main() -> None:
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    tmp_root = Path(args.tmp_dir) if args.tmp_dir else (out_dir / "_tmp_stream")
     neg_csv = _resolve_meta_path(args.neg_meta, out_dir)
     pos_csv = _resolve_meta_path(args.pos_meta, out_dir)
 
@@ -383,8 +462,8 @@ def main() -> None:
             s3_index=s3_index,
             output_dir=out_dir,
             s3_output_prefix=args.s3_output_prefix,
+            tmp_root=tmp_root,
             workers=args.workers,
-            download_workers=args.download_workers,
             min_dqs=args.min_dqs,
             keep_raw=args.keep_raw,
             force=args.force,
