@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import time
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -204,9 +204,20 @@ def extract_study(
             for i in range(0, len(grid), chunk_size)
         ]
         with ProcessPoolExecutor(max_workers=n_workers) as pool:
-            for c_feats, c_overlays in pool.map(_process_track_chunk, tasks):
+            futs = [pool.submit(_process_track_chunk, t_item) for t_item in tasks]
+            done_chunks = 0
+            log_every = max(1, len(futs) // 8)
+            for fut in as_completed(futs):
+                c_feats, c_overlays = fut.result()
                 all_features.extend(c_feats)
                 temp_overlays.update(c_overlays)
+                done_chunks += 1
+                if len(grid) >= 1000 and (done_chunks % log_every == 0 or done_chunks == len(futs)):
+                    print(
+                        f"  [consensus] {study_id}: {done_chunks}/{len(futs)} chunks "
+                        f"({len(all_features):,} features, {time.perf_counter() - t0:.1f}s)",
+                        flush=True,
+                    )
     else:
         c_feats, c_overlays = _process_track_chunk(
             (

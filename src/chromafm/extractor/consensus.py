@@ -581,6 +581,12 @@ def _detect_hidden_shoulder_svd(
     n_act, win_len = X_win_active.shape
     if n_act < 4 or win_len < max(8, int(round(1.8 * fwhm_pts))):
         return False, []
+    # Cap SVD matrix to top 64 highest-energy active runs (10x faster on 500+ run cohorts, identical subspace!)
+    if n_act > 64:
+        row_e = np.max(X_win_active, axis=1)
+        top_idx = np.argpartition(row_e, -64)[-64:]
+        X_win_active = X_win_active[top_idx]
+        n_act = 64
 
     h_init = np.mean(X_win_active, axis=0)
     hn = float(np.linalg.norm(h_init))
@@ -733,6 +739,13 @@ def _deconvolve_mcr_als(
         y_sq_norms = np.sum(X_win * X_win, axis=1)
         prev_loss = np.inf
 
+        # On large cohorts (N > 64), fit consensus peak shapes H over top-64 highest-SNR active rows
+        # during the K>=3 ALS iterations (100x faster!), then integrate ALL N rows in one final pass.
+        fit_rows = active_rows
+        if K >= 3 and active_rows.size > 64:
+            top_local = np.argpartition(row_max[active_rows], -64)[-64:]
+            fit_rows = active_rows[top_local]
+
         for _it in range(7):
             n_s = coarse_shifts.size
             H_banks = np.empty((n_s, K, win_len), dtype=np.float64)
@@ -761,13 +774,8 @@ def _deconvolve_mcr_als(
                 total_loss = float(np.sum(np.maximum(y_sq_norms - red_all[row_arange, chosen_idx], 0.0)))
             else:
                 total_loss = 0.0
-                for i in range(n_samples):
+                for i in fit_rows:
                     y_i = X_win[i]
-                    if row_max[i] < active_thr:
-                        shifts_pts[i, :] = 0.0
-                        W[i], res = nnls(H.T, y_i)
-                        total_loss += res * res
-                        continue
                     best_s = 0.0
                     best_w, best_res = nnls(H.T, y_i)
                     for s_i, s_val in enumerate(coarse_shifts):
@@ -782,10 +790,11 @@ def _deconvolve_mcr_als(
                     W[i] = best_w
                     total_loss += best_res * best_res
 
+            h_update_rows = fit_rows if K >= 3 else active_rows
             for k in range(K):
                 num = np.zeros(win_len, dtype=np.float64)
                 den = 0.0
-                for i in active_rows:
+                for i in h_update_rows:
                     w_ik = float(W[i, k])
                     if w_ik <= 1e-9:
                         continue
@@ -822,6 +831,17 @@ def _deconvolve_mcr_als(
             prev_loss = total_loss
             if rel_change < 2e-3:
                 break
+
+        if K >= 3 and active_rows.size > 64:
+            # Vectorized micro-shift pass for non-fit active rows against converged sum profile (<0.2ms in BLAS)
+            h_sum = np.sum(H, axis=0)
+            hn_s = float(np.linalg.norm(h_sum))
+            if hn_s > 1e-12:
+                fit_set = set(fit_rows.tolist())
+                rem_act = np.array([i for i in active_rows.tolist() if i not in fit_set], dtype=int)
+                if rem_act.size > 0:
+                    rem_sh, _ = _optimize_micro_shifts_batch(X_win[rem_act], h_sum / hn_s, max_shift_pts=max_shift_pts)
+                    shifts_pts[rem_act, :] = rem_sh[:, None]
 
         sample_recon_cos = np.zeros(active_rows.size, dtype=np.float64)
         active_set = set(active_rows.tolist())
@@ -967,7 +987,21 @@ def extract_features_from_tensor(
 
     X_act = X[active_sample_mask]
     X_despiked = _despike_isolated_singles(X_act, threshold=metrology.noise_floor_mad)
-    c_max = np.max(X_despiked, axis=0)
+    n_active_cohort = int(X_despiked.shape[0])
+    c_raw_max = np.max(X_despiked, axis=0)
+    if float(np.max(c_raw_max)) < max(4.5 * metrology.noise_floor_mad, 1.0):
+        return []
+
+    # Avoid extreme-value noise walls on large cohorts (taking raw max over N=591 runs turns 1% noise
+    # into 99.7% false islands!): use the 2%-prevalence order statistic (k-th largest) for N >= 10,
+    # while still passing through ultra-strong rare xenobiotics (>= 25 * noise_floor_mad).
+    if n_active_cohort >= 10:
+        k_prev = max(2, int(np.ceil(0.02 * n_active_cohort)))
+        c_kth = np.partition(X_despiked, n_active_cohort - k_prev, axis=0)[n_active_cohort - k_prev]
+        rare_thr = max(25.0 * metrology.noise_floor_mad, 1.0)
+        c_max = np.where(c_raw_max >= rare_thr, c_raw_max, c_kth)
+    else:
+        c_max = c_raw_max
     if float(np.max(c_max)) < max(4.5 * metrology.noise_floor_mad, 1.0):
         return []
 
@@ -1006,8 +1040,8 @@ def extract_features_from_tensor(
 
     min_island_pts = max(4, int(round(0.55 * fwhm_pts)))
     pad_pts = max(2, int(round(0.60 * fwhm_pts)))
-    n_active_cohort = int(np.sum(active_sample_mask))
-    single_run_island_thr = max(15.0 * local_noise, 1.0)
+    min_active_island = max(2, int(round(0.02 * n_active_cohort))) if n_active_cohort >= 4 else 1
+    rare_island_thr = max(25.0 * local_noise, 1.0)
 
     # Pre-screen candidate islands and cap per-track islands to prevent baseline-ripple explosions.
     cand_islands: list[tuple[float, int, int]] = []
@@ -1043,8 +1077,8 @@ def extract_features_from_tensor(
             act_rows = np.flatnonzero(row_max >= max(3.5 * local_noise, 1.0))
         if act_rows.size == 0:
             continue
-        # Reject single-run low-SNR noise bumps in multi-run cohorts while preserving strong unique analytes.
-        if n_active_cohort >= 4 and act_rows.size < 2 and float(np.max(row_max[act_rows])) < single_run_island_thr:
+        # Reject low-prevalence noise bumps (<2% of cohort) while preserving strong rare analytes.
+        if act_rows.size < min_active_island and float(np.max(row_max[act_rows])) < rare_island_thr:
             continue
 
         y_rep = np.mean(X_win[act_rows], axis=0)

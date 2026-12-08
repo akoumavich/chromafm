@@ -305,7 +305,7 @@ def build_mass_grid(
     n_sigma_within: float = 3.5,
     n_sigma_cohort: float = 4.5,
     max_workers: int = 4,
-    max_tracks: int = 60_000,
+    max_tracks: int = 15_000,
     precomputed_run_tracks: list[list[RunMassTrack]] | None = None,
 ) -> list[MassGridRow]:
     """Perform m/z-first cohort alignment across all runs to create the MassGrid."""
@@ -405,8 +405,8 @@ def build_mass_grid(
         else:
             groups = [np.arange(c_mz.size)]
 
-        single_run_floor = max(12.0 * metrology.noise_floor_mad, 1.0)
-        require_recurrence = len(runs) >= 4
+        rare_xenobiotic_floor = max(25.0 * metrology.noise_floor_mad, 1.0)
+        min_runs_present = max(2, int(round(0.02 * len(runs)))) if len(runs) >= 4 else 1
         for grp in groups:
             run_map: dict[int, RunMassTrack] = {}
             w_sum = 0.0
@@ -424,8 +424,8 @@ def build_mass_grid(
                     run_map[r_i] = _merge_two_tracks(run_map[r_i], tr)
                 else:
                     run_map[r_i] = tr
-            # Drop single-run low-SNR electronic grass while retaining strong single-sample xenobiotics.
-            if require_recurrence and len(run_map) < 2 and peak_max < single_run_floor:
+            # Require cohort-scaled prevalence (2% of runs, min 2) unless peak is a strong rare xenobiotic.
+            if len(run_map) < min_runs_present and peak_max < rare_xenobiotic_floor:
                 continue
             consensus_mz = mz_w_sum / max(w_sum, 1e-12)
             rows.append(

@@ -100,19 +100,24 @@ def _estimate_scan_rate_hz(runs: list[MS1Run]) -> float:
 
 
 def _estimate_noise_floor_mad(runs: list[MS1Run]) -> float:
-    """Estimate robust 1-sigma baseline noise scale from lower-tail centroid intensities."""
+    """Estimate robust baseline+spread noise scale from lower-tail centroid intensities.
+
+    Uses `med + 1.4826 * MAD` on the lower 60% of centroids so truncated detector baselines
+    (e.g. Agilent Q-TOF electronic grass cut off around 250-400 counts) are never underestimated
+    by 3x as `0.5 * med`.
+    """
     estimates: list[float] = []
     for run in runs:
         if run.n_centroids < 10:
             continue
         ints = run.intensity.astype(np.float64)
-        q40 = float(np.percentile(ints, 40.0))
-        low = ints[ints <= q40]
+        q60 = float(np.percentile(ints, 60.0))
+        low = ints[ints <= q60]
         if low.size < 5:
             low = ints
         med = float(np.median(low))
         mad = float(1.4826 * np.median(np.abs(low - med)))
-        estimates.append(max(mad, 0.5 * med, 1.0))
+        estimates.append(max(med + mad, 1.0))
     return float(np.median(estimates)) if estimates else 1.0
 
 
