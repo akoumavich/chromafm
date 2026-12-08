@@ -855,6 +855,7 @@ def main() -> None:
                             grl_lambda=0.0,
                             all_valid=v_all_valid,
                             compute_ms2=False,
+                            update_center=False,
                         )
                         h_view_a, h_view_b = v_out.sample_embedding.chunk(2, dim=0)
                         if l7_mode == "dino" and v_out.dino_logits is not None:
@@ -898,6 +899,18 @@ def main() -> None:
                     ema_m = 0.992 + (0.999 - 0.992) * 0.5 * (1.0 - math.cos(math.pi * prog_ema))
                     with torch.no_grad():
                         torch._foreach_lerp_(teacher_params, student_params, 1.0 - ema_m)
+                        if (
+                            teacher_model.sample_center is not None
+                            and raw_model.sample_center is not None
+                            and bool(raw_model.sample_center.initialized.item())
+                        ):
+                            if not bool(teacher_model.sample_center.initialized.item()):
+                                teacher_model.sample_center.running_mean.copy_(raw_model.sample_center.running_mean)
+                                teacher_model.sample_center.initialized.fill_(True)
+                            else:
+                                teacher_model.sample_center.running_mean.lerp_(
+                                    raw_model.sample_center.running_mean, 1.0 - ema_m
+                                )
 
             for k, v in m_dict.items():
                 ep_metrics.setdefault(k, []).append(v)

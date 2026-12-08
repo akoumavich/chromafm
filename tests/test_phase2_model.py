@@ -1499,6 +1499,23 @@ def test_v4_five_pillar_architecture_intensity_rank_and_mass_tie_honesty() -> No
     assert model.contrastive_proj is not None
     assert any(p.grad is not None and torch.isfinite(p.grad).all() for p in model.contrastive_proj.parameters())
 
+    # 4. RunningMeanCenter: zeroes training batch mean, respects update=False, and stays single-sample deterministic in eval()
+    from chromafm.model.architecture import RunningMeanCenter
+
+    rc = RunningMeanCenter(8, momentum=0.1).train()
+    x1 = torch.randn(16, 8) + 5.0
+    y1 = rc(x1, update=True)
+    assert torch.allclose(y1.mean(dim=0), torch.zeros(8), atol=1e-5)
+    assert bool(rc.initialized.item()) is True
+    saved_mean = rc.running_mean.clone()
+    _ = rc(x1 + 10.0, update=False)
+    assert torch.allclose(rc.running_mean, saved_mean)
+    rc.eval()
+    y_batch = rc(x1)
+    y_single = rc(x1[:1])
+    assert torch.allclose(y_batch[:1], y_single, atol=1e-6)
+
+
 
 
 

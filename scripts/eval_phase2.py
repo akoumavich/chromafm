@@ -277,6 +277,11 @@ def _finetune_single_split(
     pool_gate = copy.deepcopy(model.pool_gate).to(device).train()
     sample_proj = copy.deepcopy(model.sample_proj).to(device).train()
     sample_norm = copy.deepcopy(model.sample_norm).to(device).train() if hasattr(model, "sample_norm") else None
+    sample_center = (
+        copy.deepcopy(model.sample_center).to(device).eval()
+        if getattr(model, "sample_center", None) is not None
+        else None
+    )
     use_repr_norm = bool(getattr(model.cfg, "use_contrastive_proj", False)) and sample_norm is not None
     n_q = int(getattr(model, "n_pool_queries", 1))
     q_proj_w = nn.Parameter(model.query_proj_w.detach().clone().to(device)) if model.query_proj_w is not None else None
@@ -347,7 +352,12 @@ def _finetune_single_split(
             assert q_proj_w is not None and q_proj_b is not None
             q_flat = F.silu(torch.einsum("bkc,kco->bko", q_in, q_proj_w) + q_proj_b).reshape(h_cls.shape[0], -1)
             raw_s = sample_proj(torch.cat([h_cls, q_flat], dim=-1))
-        h_bio = sample_norm(raw_s) if (use_repr_norm and sample_norm is not None) else F.normalize(raw_s, p=2, dim=-1)
+        if use_repr_norm and sample_norm is not None:
+            h_bio = sample_norm(raw_s)
+            if sample_center is not None:
+                h_bio = sample_center(h_bio, update=False)
+        else:
+            h_bio = F.normalize(raw_s, p=2, dim=-1)
 
         # Unnormalized signed-token residual readout (preserves fold-change magnitude of sparse biomarkers)
         tg = tok_gate(z_feat).masked_fill(~tmask_sub.unsqueeze(-1), -1e4)
@@ -726,6 +736,7 @@ def evaluate_checkpoint(
     cfg_dict.setdefault("dino_prototypes", 0)
     cfg_dict.setdefault("use_intensity_rank", False)
     cfg_dict.setdefault("use_contrastive_proj", False)
+    cfg_dict.setdefault("use_sample_center", False)
     cfg = ChromaFMConfig(**cfg_dict)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()

@@ -636,7 +636,7 @@ def sample_embedding_anticollapse_loss(
     *,
     koleo_weight: float = 0.20,
     cov_weight: float = 0.25,
-    cone_hinge_weight: float = 1.5,
+    cone_hinge_weight: float = 0.5,
 ) -> torch.Tensor:
     """Clean DINOv2 sample-space regularizer: VICReg covariance + 1-NN KoLeo + one-sided cone hinge.
 

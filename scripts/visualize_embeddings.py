@@ -533,6 +533,7 @@ def generate_visualizations(
     cfg_dict.setdefault("dino_prototypes", 0)
     cfg_dict.setdefault("use_intensity_rank", False)
     cfg_dict.setdefault("use_contrastive_proj", False)
+    cfg_dict.setdefault("use_sample_center", False)
     cfg = ChromaFMConfig(**cfg_dict)
 
     splits = ckpt.get("splits", {})
