@@ -602,14 +602,7 @@ def _eval_task_on_unit(
         from sklearn.model_selection import StratifiedKFold  # type: ignore[import-not-found]
 
         keep_t = torch.tensor(keep, dtype=torch.long, device=device)
-        sub_cached = {
-            "h_prev": cached_penult["h_prev"][keep_t],
-            "full_mask": cached_penult["full_mask"][keep_t],
-            "token_mask": cached_penult["token_mask"][keep_t],
-            "dqs": cached_penult["dqs"][keep_t],
-            "abundance": cached_penult["abundance"][keep_t],
-            "all_valid": cached_penult["all_valid"],
-        }
+        sub_cached = {k: (v if k == "all_valid" else v[keep_t]) for k, v in cached_penult.items()}
         n_folds = min(5, int(np.bincount(y, minlength=n_cls).min()))
         skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed)
         ft_lr = 3e-4 if ft_epochs <= 18 else 2e-4
