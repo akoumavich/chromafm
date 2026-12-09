@@ -505,6 +505,18 @@ def main() -> None:
     parser.add_argument("--output-dir", default="/tmp/chromafm_phase2_run", help="Local checkpoint & log directory.")
     parser.add_argument("--s3-checkpoint-prefix", default=None, help=f"Optional S3 prefix (e.g. {DEFAULT_S3_CKPT}/run1).")
     parser.add_argument("--preset", default="small", choices=["tiny", "small", "base", "large"])
+    parser.add_argument(
+        "--backbone",
+        default="sab",
+        choices=["sab", "hybrid_isab"],
+        help="Set Transformer backbone: 'sab' (full O(M^2) self-attention) or 'hybrid_isab' (linear O(K*M) induced set attention).",
+    )
+    parser.add_argument(
+        "--n-inducing",
+        type=int,
+        default=64,
+        help="Number of learned chemical-pathway inducing points K when --backbone=hybrid_isab.",
+    )
     parser.add_argument("--max-tokens", type=int, default=1024, help="Max compound/feature tokens stored in shards.")
     parser.add_argument(
         "--train-max-tokens",
@@ -704,6 +716,8 @@ def main() -> None:
     l7_mode = "off" if (args.no_disjoint_views or args.l7_every <= 0) else str(args.l7_mode)
     cfg.n_pool_queries = max(1, int(args.n_pool_queries))
     cfg.dino_prototypes = max(16, int(args.dino_prototypes)) if l7_mode == "dino" else 0
+    cfg.backbone_type = str(args.backbone)
+    cfg.n_inducing = max(8, int(args.n_inducing))
     raw_model = ChromaFMModel(cfg).to(device)
     if args.init_from:
         init_src = Path(args.cache_dir) / "_init_from.pt" if str(args.init_from).startswith("s3://") else Path(args.init_from)
@@ -724,8 +738,9 @@ def main() -> None:
 
     n_params = sum(p.numel() for p in raw_model.parameters() if p.requires_grad)
     if is_main:
+        bb_desc = f"{cfg.backbone_type}(K={cfg.n_inducing})" if cfg.backbone_type == "hybrid_isab" else cfg.backbone_type
         print(
-            f"ChromaFMModel ({args.preset}): {n_params / 1e6:.2f}M trainable parameters | "
+            f"ChromaFMModel ({args.preset}, {bb_desc}): {n_params / 1e6:.2f}M trainable parameters | "
             f"ms2_dim={ms2_dim} | iso_dim={iso_dim} | pool_queries={cfg.n_pool_queries} | "
             f"l7_mode={l7_mode} | dino_K={cfg.dino_prototypes}",
             flush=True,

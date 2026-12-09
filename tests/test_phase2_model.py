@@ -1808,6 +1808,74 @@ def test_v45_clean_loss_defaults_no_invar_collapse() -> None:
     assert not hasattr(crit, "_ema_h_mean")
 
 
+def test_hybrid_isab_permutation_equivariance_params_and_grads() -> None:
+    """Verify HybridISAB is strictly permutation-equivariant/invariant, leaner than SAB, and trains cleanly."""
+    torch = pytest.importorskip("torch")
+    from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
+
+    torch.manual_seed(99)
+    cfg_sab = ChromaFMConfig.preset("small")
+    cfg_isab = ChromaFMConfig.preset("small")
+    cfg_isab.backbone_type = "hybrid_isab"
+    cfg_isab.n_inducing = 64
+
+    n_sab = sum(p.numel() for p in ChromaFMModel(cfg_sab).parameters())
+    n_isab = sum(p.numel() for p in ChromaFMModel(cfg_isab).parameters())
+    assert n_isab < n_sab
+
+    cfg_tiny = ChromaFMConfig.preset("tiny", ms2_embed_dim=16, n_studies_adv=8, iso_dim=12)
+    cfg_tiny.backbone_type = "hybrid_isab"
+    cfg_tiny.n_inducing = 16
+    model = ChromaFMModel(cfg_tiny).eval()
+
+    b, m = 2, 24
+    mz = torch.linspace(120.0, 900.0, m).unsqueeze(0).expand(b, -1).clone()
+    kmd = torch.randn(b, m) * 0.05
+    rt = torch.linspace(0.05, 0.95, m).unsqueeze(0).expand(b, -1).clone()
+    ab = torch.randn(b, m)
+    ir = torch.rand(b, m)
+    dqs = torch.full((b, m), 0.85)
+    eic = torch.ones(b, m, 32) / 32.0
+    iso = torch.randn(b, m, 12) * 0.1
+    tmask = torch.ones(b, m, dtype=torch.bool)
+    tmask[1, -4:] = False
+    amask = torch.zeros(b, m, dtype=torch.bool)
+    amask[:, :3] = True
+    aid = torch.ones(b, dtype=torch.long)
+
+    perm = torch.randperm(m)
+    with torch.no_grad():
+        out1 = model(
+            mz=mz, kmd=kmd, relative_rt=rt, abundance=ab, intensity_rank=ir, dqs=dqs,
+            eic_patches=eic, iso_features=iso, token_mask=tmask, analyzer_id=aid,
+            polarity_id=aid, chrom_id=aid, abundance_mask=amask, compute_ms2=False,
+        )
+        out2 = model(
+            mz=mz[:, perm], kmd=kmd[:, perm], relative_rt=rt[:, perm], abundance=ab[:, perm],
+            intensity_rank=ir[:, perm], dqs=dqs[:, perm], eic_patches=eic[:, perm],
+            iso_features=iso[:, perm], token_mask=tmask[:, perm], analyzer_id=aid,
+            polarity_id=aid, chrom_id=aid, abundance_mask=amask[:, perm], compute_ms2=False,
+        )
+
+    assert torch.allclose(out1.sample_embedding, out2.sample_embedding, atol=1e-5)
+    assert torch.allclose(out1.feature_embeddings[:, perm], out2.feature_embeddings, atol=1e-5)
+
+    # Full backward check across inducing_points, stages, and MVC decoder
+    model.train()
+    out_tr = model(
+        mz=mz, kmd=kmd, relative_rt=rt, abundance=ab, intensity_rank=ir, dqs=dqs,
+        eic_patches=eic, iso_features=iso, token_mask=tmask, analyzer_id=aid,
+        polarity_id=aid, chrom_id=aid, abundance_mask=amask, compute_ms2=False,
+    )
+    loss = out_tr.sample_embedding.pow(2).sum() + out_tr.pred_abundance.pow(2).sum()
+    assert out_tr.pred_mvc_abundance is not None
+    loss = loss + out_tr.pred_mvc_abundance.pow(2).sum()
+    loss.backward()
+    assert model.inducing_points is not None and model.inducing_points.grad is not None
+    assert model.inducing_points.grad.abs().sum() > 0
+
+
+
 
 
 

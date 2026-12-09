@@ -40,6 +40,8 @@ class ChromaFMConfig:
     use_contrastive_proj: bool = True
     use_sample_center: bool = False
     use_mvc_decoder: bool = True
+    backbone_type: str = "sab"
+    n_inducing: int = 64
 
     @classmethod
     def preset(
@@ -383,6 +385,73 @@ class SetTransformerBlock(nn.Module):
         return x
 
 
+class CrossAttentionBlock(nn.Module):
+    """Pre-RMSNorm multi-head cross-attention using PyTorch SDPA / FlashAttention."""
+
+    def __init__(self, d_model: int, n_heads: int, dropout: float) -> None:
+        super().__init__()
+        if d_model % n_heads != 0:
+            raise ValueError(f"d_model ({d_model}) must be divisible by n_heads ({n_heads})")
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.q_norm = RMSNorm(d_model)
+        self.kv_norm = RMSNorm(d_model)
+        self.q_proj = nn.Linear(d_model, d_model, bias=False)
+        self.kv_proj = nn.Linear(d_model, 2 * d_model, bias=False)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.resid_drop = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        q_in: torch.Tensor,
+        kv_in: torch.Tensor,
+        key_valid_mask: torch.Tensor | None = None,
+        *,
+        all_valid: bool = False,
+    ) -> torch.Tensor:
+        """q_in: (B, Lq, D), kv_in: (B, Lkv, D), key_valid_mask: optional (B, Lkv) bool."""
+        b, lq, d = q_in.shape
+        lkv = kv_in.shape[1]
+        q = self.q_proj(self.q_norm(q_in)).reshape(b, lq, self.n_heads, self.head_dim).transpose(1, 2)
+        kv = self.kv_proj(self.kv_norm(kv_in)).reshape(b, lkv, 2, self.n_heads, self.head_dim)
+        k, v = kv.unbind(dim=2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+
+        attn_mask = None if (all_valid or key_valid_mask is None) else key_valid_mask[:, None, None, :]
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=0.0)
+        out = out.transpose(1, 2).reshape(b, lq, d)
+        return q_in + self.resid_drop(self.out_proj(out))
+
+
+class HybridISABStage(nn.Module):
+    """Linear-time O(K*M*D) Hybrid Induced Set Attention stage: Gather(L<-X) -> LatentSAB(L) -> Scatter(X<-L) -> TokenFFN."""
+
+    def __init__(self, d_model: int, n_heads: int, dropout: float) -> None:
+        super().__init__()
+        self.gather = CrossAttentionBlock(d_model, n_heads, dropout)
+        self.latent_block = SetTransformerBlock(d_model, n_heads, ffn_mult=2.0, dropout=dropout)
+        self.scatter = CrossAttentionBlock(d_model, n_heads, dropout)
+        self.tok_norm = RMSNorm(d_model)
+        self.tok_ffn = SwiGLUFFN(d_model, ffn_mult=1.0, dropout=dropout)
+        self.tok_drop = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        latents: torch.Tensor,
+        tokens: torch.Tensor,
+        token_mask: torch.Tensor,
+        latent_mask: torch.Tensor,
+        *,
+        all_valid: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        latents = self.gather(latents, tokens, key_valid_mask=token_mask, all_valid=all_valid)
+        latents = self.latent_block(latents, latent_mask, all_valid=True)
+        tokens = self.scatter(tokens, latents, key_valid_mask=None, all_valid=True)
+        tokens = tokens + self.tok_drop(self.tok_ffn(self.tok_norm(tokens)))
+        return latents, tokens
+
+
 class DINOHead(nn.Module):
     """DINOv2/dIon unit-norm cosine prototype projection head (pretraining only; zero inference cost)."""
 
@@ -414,9 +483,26 @@ class ChromaFMModel(nn.Module):
         self.cls_bio = nn.Parameter(torch.zeros(1, 1, d))
         nn.init.normal_(self.cls_bio, std=0.02)
 
-        self.blocks = nn.ModuleList(
-            [SetTransformerBlock(d, cfg.n_heads, cfg.ffn_mult, cfg.dropout) for _ in range(cfg.n_layers)]
-        )
+        self.backbone_type = str(cfg.backbone_type).lower()
+        if self.backbone_type == "hybrid_isab":
+            n_stages = max(2, int(cfg.n_layers) // 2)
+            k_ind = max(8, int(cfg.n_inducing))
+            self.inducing_points: nn.Parameter | None = nn.Parameter(torch.empty(1, k_ind, d))
+            nn.init.normal_(self.inducing_points, std=0.02)
+            self.blocks = nn.ModuleList()
+            self.isab_stages = nn.ModuleList(
+                [HybridISABStage(d, cfg.n_heads, cfg.dropout) for _ in range(n_stages)]
+            )
+            self.latent_final_norm: nn.Module | None = RMSNorm(d)
+        elif self.backbone_type == "sab":
+            self.inducing_points = None
+            self.blocks = nn.ModuleList(
+                [SetTransformerBlock(d, cfg.n_heads, cfg.ffn_mult, cfg.dropout) for _ in range(cfg.n_layers)]
+            )
+            self.isab_stages = nn.ModuleList()
+            self.latent_final_norm = None
+        else:
+            raise ValueError(f"Unknown backbone_type: {cfg.backbone_type!r} (expected 'sab' or 'hybrid_isab')")
         self.final_norm = RMSNorm(d)
 
         # Learned multi-query pathway attention pooling + signed abundance-modulated readout for h_bio
@@ -535,6 +621,17 @@ class ChromaFMModel(nn.Module):
             intensity_rank=intensity_rank,
         )
         cls_tok = self.cls_bio.expand(b, -1, -1)
+        if self.backbone_type == "hybrid_isab":
+            assert self.inducing_points is not None and self.latent_final_norm is not None
+            latents = torch.cat([cls_tok, mod_tok, self.inducing_points.expand(b, -1, -1)], dim=1)
+            latent_mask = torch.ones((b, latents.shape[1]), dtype=torch.bool, device=token_mask.device)
+            toks = feat_toks
+            for stage in self.isab_stages:
+                latents, toks = stage(latents, toks, token_mask, latent_mask, all_valid=all_valid_flag)
+            latents = self.latent_final_norm(latents)
+            toks = self.final_norm(toks)
+            return latents[:, 0, :], toks, feat_toks, mod_tok
+
         seq = torch.cat([cls_tok, mod_tok, feat_toks], dim=1)  # (B, M + 2, D)
 
         prefix_valid = torch.ones((b, 2), dtype=torch.bool, device=token_mask.device)
