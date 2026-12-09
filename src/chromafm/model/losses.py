@@ -31,9 +31,9 @@ class LossWeights:
     ms2_distillation: float = 1.0
     cross_study_feature: float = 1.0
     twin_clip: float = 1.5
-    qc_invariance: float = 1.8
+    qc_invariance: float = 1.0
     study_adversary: float = 0.0
-    method_coral: float = 1.0
+    method_coral: float = 0.70
     within_study_phenotype: float = 1.0
     disjoint_view: float = 0.80
     anticollapse: float = 0.65
@@ -1042,12 +1042,30 @@ class ChromaFMMultiTaskLoss(nn.Module):
             run_ids = torch.arange(out.sample_embedding.shape[0], device=h_reg.device, dtype=torch.long)
             fallback_bio = torch.where(biospecimen_int_ids >= 0, biospecimen_int_ids, run_ids + 1_000_000)
             b_reg = torch.cat([fallback_bio, fallback_bio, fallback_bio], dim=0)
-            l_reg = sample_embedding_anticollapse_loss(h_reg, s_reg, b_reg, q_reg, sample_repr=r_reg)
+            l_reg_raw = sample_embedding_anticollapse_loss(h_reg, s_reg, b_reg, q_reg, sample_repr=r_reg)
+            if invar_center_alpha > 0.0 and self._ema_h_mean is not None:
+                c_det = self._ema_h_mean.to(device=h_reg.device, dtype=torch.float32)
+                h_reg_invar = F.normalize(h_reg.float() - float(invar_center_alpha) * c_det, p=2, dim=-1).to(
+                    dtype=h_reg.dtype
+                )
+                l_reg_invar = sample_embedding_anticollapse_loss(
+                    h_reg_invar, s_reg, b_reg, q_reg, cone_hinge_weight=0.0
+                )
+                l_reg = l_reg_raw + 0.50 * l_reg_invar
+            else:
+                l_reg = l_reg_raw
         else:
             l_view = out.sample_embedding.sum() * 0.0
-            l_reg = sample_embedding_anticollapse_loss(
+            l_reg_raw = sample_embedding_anticollapse_loss(
                 out.sample_embedding, study_int_ids, biospecimen_int_ids, is_pooled_qc, sample_repr=out.sample_repr
             )
+            if invar_center_alpha > 0.0 and self._ema_h_mean is not None:
+                l_reg_invar = sample_embedding_anticollapse_loss(
+                    h_invar, study_int_ids, biospecimen_int_ids, is_pooled_qc, cone_hinge_weight=0.0
+                )
+                l_reg = l_reg_raw + 0.50 * l_reg_invar
+            else:
+                l_reg = l_reg_raw
         if out.dino_logits is not None:
             l_view = l_view + out.dino_logits.sum() * 0.0
 

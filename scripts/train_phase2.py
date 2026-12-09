@@ -195,8 +195,14 @@ def evaluate_heldout_studies(
         metrics["val_masked_mae"] = round(float(np.mean(np.abs(y_true - y_pred))), 4)
 
     embs = np.concatenate(embs_all, axis=0)
-    # 1. Held-out Pooled-QC pairwise cosine stability (strictly within same study & assay/matrix)
+    # 1. Held-out Pooled-QC pairwise cosine stability (raw + mean-centered, strictly within same study & assay/matrix)
     qc_cos: list[float] = []
+    qc_cos_c: list[float] = []
+    embs_c = embs
+    if len(embs) >= 4:
+        e_shift = embs.astype(np.float64) - np.mean(embs.astype(np.float64), axis=0, keepdims=True)
+        e_norm = np.linalg.norm(e_shift, axis=1, keepdims=True)
+        embs_c = (e_shift / np.clip(e_norm, 1e-12, None)).astype(np.float32)
     for uid_pair in sorted(set(zip(meta_studies, meta_assays, strict=True))):
         q_idx = [
             i
@@ -208,8 +214,12 @@ def evaluate_heldout_studies(
             cmat = sub @ sub.T
             triu = cmat[np.triu_indices(len(q_idx), k=1)]
             qc_cos.extend(triu.tolist())
+            sub_c = embs_c[q_idx]
+            cmat_c = sub_c @ sub_c.T
+            qc_cos_c.extend(cmat_c[np.triu_indices(len(q_idx), k=1)].tolist())
     if qc_cos:
         metrics["val_qc_cosine"] = round(float(np.mean(qc_cos)), 4)
+        metrics["val_c_qc_cos"] = round(float(np.mean(qc_cos_c)), 4)
 
     # 2. Held-out SAME-MATRIX Technical-Twin Retrieval Recall@1 (excludes cross-tissue & trivial 1-bio studies)
     twin_res = evaluate_multi_method_twins(
@@ -552,15 +562,19 @@ def main() -> None:
         if torch.cuda.is_available():
             torch.cuda.set_device(local_rank)
             device = torch.device("cuda", local_rank)
-            dist.init_process_group(backend="nccl", timeout=timedelta(minutes=45))
+            try:
+                dist.init_process_group(backend="nccl", timeout=timedelta(minutes=45), device_id=device)
+            except TypeError:
+                dist.init_process_group(backend="nccl", timeout=timedelta(minutes=45))
         else:
             device = torch.device("cpu")
             dist.init_process_group(backend="gloo", timeout=timedelta(minutes=45))
     else:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    torch.manual_seed(args.seed + rank)
-    np.random.seed(args.seed + rank)
+    # Identical model-init seed across all DDP ranks so student & EMA teacher start bit-identical!
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
 
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     if device.type == "cuda":
@@ -708,17 +722,6 @@ def main() -> None:
                 flush=True,
             )
 
-    teacher_model: ChromaFMModel | None = None
-    teacher_params: list[torch.Tensor] = []
-    student_params: list[torch.Tensor] = []
-    if l7_mode == "dino":
-        teacher_model = copy.deepcopy(raw_model).to(device)
-        teacher_model.eval()
-        for p in teacher_model.parameters():
-            p.requires_grad_(False)
-        teacher_params = list(teacher_model.parameters())
-        student_params = list(raw_model.parameters())
-
     n_params = sum(p.numel() for p in raw_model.parameters() if p.requires_grad)
     if is_main:
         print(
@@ -765,6 +768,26 @@ def main() -> None:
         if is_ddp
         else raw_model
     )
+
+    # IMPORTANT: clone EMA teacher AFTER DDP broadcasts rank-0 weights so all ranks share the exact same
+    # teacher prototype space from step 0 (before switching to per-rank RNG seeds for data/augmentations).
+    teacher_model: ChromaFMModel | None = None
+    teacher_params: list[torch.Tensor] = []
+    student_params: list[torch.Tensor] = []
+    if l7_mode == "dino":
+        teacher_model = ChromaFMModel(cfg).to(device)
+        teacher_model.load_state_dict(raw_model.state_dict())
+        teacher_model.eval()
+        for p in teacher_model.parameters():
+            p.requires_grad_(False)
+            if is_ddp:
+                dist.broadcast(p.data, src=0)
+        teacher_params = list(teacher_model.parameters())
+        student_params = list(raw_model.parameters())
+
+    # Switch to distinct per-rank RNG seeds now that model & teacher weights are bit-identical across ranks.
+    torch.manual_seed(args.seed + rank)
+    np.random.seed(args.seed + rank)
 
     loss_weights = LossWeights(study_adversary=0.12 if args.grl_max > 0.0 else 0.0)
     criterion = ChromaFMMultiTaskLoss(loss_weights)
