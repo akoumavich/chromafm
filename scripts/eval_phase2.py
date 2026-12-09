@@ -212,7 +212,10 @@ def _extract_penultimate_states(
     collate = make_collate_fn(
         ds, mask_ratio=0.0, ms2_embed_dim=model.cfg.ms2_embed_dim, training=False, fixed_max_m=raw_max_m
     )
+    is_isab = getattr(model, "backbone_type", "sab") == "hybrid_isab"
     h_parts: list[torch.Tensor] = []
+    lat_parts: list[torch.Tensor] = []
+    lmask_parts: list[torch.Tensor] = []
     fmask_parts: list[torch.Tensor] = []
     tmask_parts: list[torch.Tensor] = []
     dqs_parts: list[torch.Tensor] = []
@@ -241,25 +244,41 @@ def _extract_penultimate_states(
                 abundance_mask=None,
             )
             cls_tok = model.cls_bio.expand(b, -1, -1)
-            h = torch.cat([cls_tok, mod_tok, feat_toks], dim=1)
-            prefix_valid = torch.ones((b, 2), dtype=torch.bool, device=device)
-            full_mask = torch.cat([prefix_valid, bdev["token_mask"]], dim=1)
-            for blk in model.blocks[:-1]:
-                h = blk(h, full_mask, all_valid=av)
-        h_parts.append(h.detach())
-        fmask_parts.append(full_mask.detach())
+            if is_isab:
+                assert model.inducing_points is not None
+                lat = torch.cat([cls_tok, mod_tok, model.inducing_points.expand(b, -1, -1)], dim=1)
+                lat_mask = torch.ones((b, lat.shape[1]), dtype=torch.bool, device=device)
+                toks = feat_toks
+                for stage in model.isab_stages[:-1]:
+                    lat, toks = stage(lat, toks, bdev["token_mask"], lat_mask, all_valid=av)
+                lat_parts.append(lat.detach())
+                h_parts.append(toks.detach())
+                lmask_parts.append(lat_mask.detach())
+            else:
+                h = torch.cat([cls_tok, mod_tok, feat_toks], dim=1)
+                prefix_valid = torch.ones((b, 2), dtype=torch.bool, device=device)
+                full_mask = torch.cat([prefix_valid, bdev["token_mask"]], dim=1)
+                for blk in model.blocks[:-1]:
+                    h = blk(h, full_mask, all_valid=av)
+                h_parts.append(h.detach())
+                fmask_parts.append(full_mask.detach())
         tmask_parts.append(bdev["token_mask"].detach())
         dqs_parts.append(bdev["dqs"].detach())
         abund_parts.append(bdev["abundance"].detach())
 
-    return {
+    out_cache: dict[str, torch.Tensor] = {
         "h_prev": torch.cat(h_parts, dim=0),
-        "full_mask": torch.cat(fmask_parts, dim=0),
         "token_mask": torch.cat(tmask_parts, dim=0),
         "dqs": torch.cat(dqs_parts, dim=0),
         "abundance": torch.cat(abund_parts, dim=0),
         "all_valid": torch.tensor(all_valid_global),
     }
+    if is_isab:
+        out_cache["lat_prev"] = torch.cat(lat_parts, dim=0)
+        out_cache["lat_mask"] = torch.cat(lmask_parts, dim=0)
+    else:
+        out_cache["full_mask"] = torch.cat(fmask_parts, dim=0)
+    return out_cache
 
 
 def _finetune_single_split(
@@ -278,7 +297,13 @@ def _finetune_single_split(
 ) -> tuple[float, float]:
     """Fine-tune last Transformer block + pooling readout + linear head strictly on training fold."""
     torch.manual_seed(seed)
-    last_blk = copy.deepcopy(model.blocks[-1]).to(device).train()
+    is_isab = getattr(model, "backbone_type", "sab") == "hybrid_isab"
+    last_blk = copy.deepcopy(model.isab_stages[-1] if is_isab else model.blocks[-1]).to(device).train()
+    lat_final_norm = (
+        copy.deepcopy(model.latent_final_norm).to(device).train()
+        if (is_isab and getattr(model, "latent_final_norm", None) is not None)
+        else None
+    )
     final_norm = copy.deepcopy(model.final_norm).to(device).train()
     pool_gate = copy.deepcopy(model.pool_gate).to(device).train()
     sample_proj = copy.deepcopy(model.sample_proj).to(device).train()
@@ -307,6 +332,7 @@ def _finetune_single_split(
 
     bb_params = (
         list(last_blk.parameters())
+        + (list(lat_final_norm.parameters()) if lat_final_norm is not None else [])
         + list(final_norm.parameters())
         + list(pool_gate.parameters())
         + list(sample_proj.parameters())
@@ -330,10 +356,22 @@ def _finetune_single_split(
     cls_w = torch.tensor(len(tr) / np.maximum(cls_counts * n_classes, 1.0), dtype=torch.float32, device=device)
 
     def _forward_sub(idx_t: torch.Tensor) -> torch.Tensor:
-        h = last_blk(cached["h_prev"][idx_t], cached["full_mask"][idx_t], all_valid=all_valid)
-        h = final_norm(h)
-        h_cls = h[:, 0, :]
-        z_feat = h[:, 2:, :]
+        if is_isab:
+            lat, toks = last_blk(
+                cached["lat_prev"][idx_t],
+                cached["h_prev"][idx_t],
+                cached["token_mask"][idx_t],
+                cached["lat_mask"][idx_t],
+                all_valid=all_valid,
+            )
+            assert lat_final_norm is not None
+            h_cls = lat_final_norm(lat)[:, 0, :]
+            z_feat = final_norm(toks)
+        else:
+            h = last_blk(cached["h_prev"][idx_t], cached["full_mask"][idx_t], all_valid=all_valid)
+            h = final_norm(h)
+            h_cls = h[:, 0, :]
+            z_feat = h[:, 2:, :]
         dqs_sub = cached["dqs"][idx_t]
         tmask_sub = cached["token_mask"][idx_t]
         abund_eff = torch.clamp(cached["abundance"][idx_t], -6.0, 6.0) / 3.0
