@@ -1795,7 +1795,7 @@ def test_v44_mvc_zero_leakage_and_hbio_gradients() -> None:
 
 
 def test_v45_clean_loss_defaults_no_invar_collapse() -> None:
-    """Verify v4.5 restores v4.3 uncentered invariance weights (no h_invar collapse) alongside MVC."""
+    """Verify v4.5 restores v4.3 uncentered invariance weights (no h_invar collapse) alongside MVC and l7-every=1 balance."""
     torch = pytest.importorskip("torch")
     from chromafm.model.losses import ChromaFMMultiTaskLoss, LossWeights
 
@@ -1803,6 +1803,7 @@ def test_v45_clean_loss_defaults_no_invar_collapse() -> None:
     assert w.mvc_abundance == pytest.approx(0.50)
     assert w.qc_invariance == pytest.approx(1.8)
     assert w.method_coral == pytest.approx(1.0)
+    assert w.disjoint_view == pytest.approx(0.40)
     crit = ChromaFMMultiTaskLoss(w)
     assert not hasattr(crit, "_ema_h_mean")
 

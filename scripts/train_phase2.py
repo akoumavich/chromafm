@@ -789,7 +789,12 @@ def main() -> None:
     torch.manual_seed(args.seed + rank)
     np.random.seed(args.seed + rank)
 
-    loss_weights = LossWeights(study_adversary=0.12 if args.grl_max > 0.0 else 0.0)
+    # Keep effective per-step DINO weight constant at 0.40 regardless of --l7-every (1 -> 0.40, 2 -> 0.80)
+    eff_l7_weight = min(1.20, 0.40 * float(max(1, args.l7_every))) if l7_mode != "off" else 0.0
+    loss_weights = LossWeights(
+        study_adversary=0.12 if args.grl_max > 0.0 else 0.0,
+        disjoint_view=eff_l7_weight,
+    )
     criterion = ChromaFMMultiTaskLoss(loss_weights)
     adam_kwargs: dict[str, object] = {"lr": args.lr, "weight_decay": args.weight_decay, "betas": (0.9, 0.95)}
     if device.type == "cuda":

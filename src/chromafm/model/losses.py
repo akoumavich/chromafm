@@ -35,7 +35,7 @@ class LossWeights:
     study_adversary: float = 0.0
     method_coral: float = 1.0
     within_study_phenotype: float = 1.0
-    disjoint_view: float = 0.80
+    disjoint_view: float = 0.40
     anticollapse: float = 0.65
     temperature: float = 0.10
 
@@ -1001,25 +1001,13 @@ class ChromaFMMultiTaskLoss(nn.Module):
                     phenotype_int_ids=phenotype_int_ids,
                     temperature=self.w.temperature,
                 )
-            # Combine main + crop views (3B samples!) for rock-solid covariance & centering estimation
-            h_reg = torch.cat([out.sample_embedding, h_view_a, h_view_b], dim=0)
-            r_reg = (
-                torch.cat([out.sample_repr, r_view_a, r_view_b], dim=0)
-                if (out.sample_repr is not None and r_view_a is not None and r_view_b is not None)
-                else out.sample_repr
-            )
-            s_reg = torch.cat([study_int_ids, study_int_ids, study_int_ids], dim=0)
-            q_reg = torch.cat([is_pooled_qc, is_pooled_qc, is_pooled_qc], dim=0)
-            # Tag distinct runs uniquely when biospecimen_id == -1 so (h_bio_i, h_a_i, h_b_i) don't repel each other!
-            run_ids = torch.arange(out.sample_embedding.shape[0], device=h_reg.device, dtype=torch.long)
-            fallback_bio = torch.where(biospecimen_int_ids >= 0, biospecimen_int_ids, run_ids + 1_000_000)
-            b_reg = torch.cat([fallback_bio, fallback_bio, fallback_bio], dim=0)
-            l_reg = sample_embedding_anticollapse_loss(h_reg, s_reg, b_reg, q_reg, sample_repr=r_reg)
         else:
             l_view = out.sample_embedding.sum() * 0.0
-            l_reg = sample_embedding_anticollapse_loss(
-                out.sample_embedding, study_int_ids, biospecimen_int_ids, is_pooled_qc, sample_repr=out.sample_repr
-            )
+        # Always compute anticollapse on the B genuinely distinct runs (never dilute cov_loss by
+        # concatenating 3x near-duplicate crop copies [h_bio, h_view_a, h_view_b] on L7 steps!).
+        l_reg = sample_embedding_anticollapse_loss(
+            out.sample_embedding, study_int_ids, biospecimen_int_ids, is_pooled_qc, sample_repr=out.sample_repr
+        )
         if out.dino_logits is not None:
             l_view = l_view + out.dino_logits.sum() * 0.0
 
