@@ -845,9 +845,6 @@ def main() -> None:
         t_warm_epochs = min(6, max(1, args.epochs // 4))
         t_prog = min(1.0, float(epoch - 1) / float(max(1, t_warm_epochs)))
         dino_t_temp = 0.04 + 0.015 * t_prog
-        # Smoothly ramp EMA-detach centering inside L4_bio / L5a (QC) / L5c (CORAL) over Epochs 3..5
-        # (0.0 during Epochs 1..2 for zero Epoch-1 shock -> 1.0 by Epoch 5 so QC & CORAL optimize true centered space!)
-        invar_center_alpha = min(1.0, max(0.0, float(epoch - 2) / 3.0))
 
         for b_idx, batch in enumerate(train_loader, start=1):
             micro_step += 1
@@ -994,7 +991,6 @@ def main() -> None:
                         polarity_id=batch_dev["polarity_id"],
                         chrom_id=batch_dev["chrom_id"],
                         matrix_int_ids=batch_dev.get("matrix_int_ids"),
-                        invar_center_alpha=invar_center_alpha,
                     )
 
                 (loss / accum_div).backward()

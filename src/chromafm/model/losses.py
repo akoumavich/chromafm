@@ -31,9 +31,9 @@ class LossWeights:
     ms2_distillation: float = 1.0
     cross_study_feature: float = 1.0
     twin_clip: float = 1.5
-    qc_invariance: float = 1.0
+    qc_invariance: float = 1.8
     study_adversary: float = 0.0
-    method_coral: float = 0.70
+    method_coral: float = 1.0
     within_study_phenotype: float = 1.0
     disjoint_view: float = 0.80
     anticollapse: float = 0.65
@@ -832,31 +832,11 @@ class ChromaFMMultiTaskLoss(nn.Module):
         weights: LossWeights | None = None,
         *,
         dino_center_momentum: float = 0.90,
-        invar_center_momentum: float = 0.95,
     ) -> None:
         super().__init__()
         self.w = weights or LossWeights()
         self.dino_center_momentum = float(dino_center_momentum)
-        self.invar_center_momentum = float(invar_center_momentum)
         self._dino_center: torch.Tensor | None = None
-        self._ema_h_mean: torch.Tensor | None = None
-
-    @torch.no_grad()
-    def _update_invar_center(self, h_bio: torch.Tensor) -> torch.Tensor:
-        batch_mean = h_bio.detach().float().mean(dim=0, keepdim=True)
-        if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
-            dist.all_reduce(batch_mean)
-            batch_mean = batch_mean / float(dist.get_world_size())
-        if (
-            self._ema_h_mean is None
-            or self._ema_h_mean.shape != batch_mean.shape
-            or self._ema_h_mean.device != batch_mean.device
-        ):
-            self._ema_h_mean = batch_mean.clone()
-        else:
-            m = self.invar_center_momentum
-            self._ema_h_mean.mul_(m).add_(batch_mean, alpha=1.0 - m)
-        return self._ema_h_mean
 
     @torch.no_grad()
     def _update_dino_center(self, teacher_logits: torch.Tensor) -> torch.Tensor:
@@ -902,7 +882,6 @@ class ChromaFMMultiTaskLoss(nn.Module):
         polarity_id: torch.Tensor | None = None,
         chrom_id: torch.Tensor | None = None,
         matrix_int_ids: torch.Tensor | None = None,
-        invar_center_alpha: float = 0.0,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         l_abund = masked_abundance_loss(out.pred_abundance, target_abundance, abundance_mask, token_mask)
         if (
@@ -939,17 +918,10 @@ class ChromaFMMultiTaskLoss(nn.Module):
         )
         # SimCLR / DINOv2 projection-head separation: balance L4 evenly (50/50) across z_proj and h_bio
         # while strictly restricting technical invariance (L4 + L5c CORAL) to same-matrix assay pairs.
-        # For L4_bio, L5a (QC), and L5c (CORAL), evaluate on EMA-detach-centered h_invar (ramped smoothly
-        # via invar_center_alpha) so the +0.71 cone never dampens QC/CORAL gradients by 3.5x!
+        # Keep h_bio free of in-training subtract-and-renormalize (proven to cause bipolar rank collapse);
+        # post-training frozen eval_center removes the cone cleanly at inference with zero rank drop.
         h_bio = out.sample_embedding
         z_proj = out.contrastive_embedding if out.contrastive_embedding is not None else h_bio
-        if self.training and h_bio.shape[0] >= 1:
-            self._update_invar_center(h_bio)
-        if invar_center_alpha > 0.0 and self._ema_h_mean is not None:
-            c_det = self._ema_h_mean.to(device=h_bio.device, dtype=torch.float32)
-            h_invar = F.normalize(h_bio.float() - float(invar_center_alpha) * c_det, p=2, dim=-1).to(dtype=h_bio.dtype)
-        else:
-            h_invar = h_bio
 
         l_twin_proj = multi_method_twin_clip_loss(
             z_proj,
@@ -961,7 +933,7 @@ class ChromaFMMultiTaskLoss(nn.Module):
         )
         if out.contrastive_embedding is not None:
             l_twin_bio = multi_method_twin_clip_loss(
-                h_invar,
+                h_bio,
                 study_int_ids,
                 assay_int_ids,
                 biospecimen_int_ids,
@@ -971,7 +943,7 @@ class ChromaFMMultiTaskLoss(nn.Module):
             l_twin = 0.50 * l_twin_proj + 0.50 * l_twin_bio
         else:
             l_twin = l_twin_proj
-        l_qc = pooled_qc_invariance_loss(h_invar, study_int_ids, is_pooled_qc, assay_int_ids)
+        l_qc = pooled_qc_invariance_loss(h_bio, study_int_ids, is_pooled_qc, assay_int_ids)
         if self.w.study_adversary > 0.0:
             l_adv_study = adversarial_study_erasure_loss(out.study_logits, study_int_ids)
             l_adv_pol = (
@@ -989,9 +961,9 @@ class ChromaFMMultiTaskLoss(nn.Module):
             l_adv_pol = h_bio.sum() * 0.0
             l_adv_chrom = h_bio.sum() * 0.0
             l_adv = h_bio.sum() * 0.0
-        # Strictly WITHIN-study, SAME-MATRIX cross-assay centroid alignment on detach-centered h_invar
+        # Strictly WITHIN-study, SAME-MATRIX cross-assay centroid alignment (never pulls CSF onto Plasma!)
         l_coral = within_study_assay_coral_loss(
-            h_invar, study_int_ids, assay_int_ids, matrix_int_ids=matrix_int_ids
+            h_bio, study_int_ids, assay_int_ids, matrix_int_ids=matrix_int_ids
         )
         l_pheno = within_study_phenotype_loss(
             z_proj,
@@ -1042,30 +1014,12 @@ class ChromaFMMultiTaskLoss(nn.Module):
             run_ids = torch.arange(out.sample_embedding.shape[0], device=h_reg.device, dtype=torch.long)
             fallback_bio = torch.where(biospecimen_int_ids >= 0, biospecimen_int_ids, run_ids + 1_000_000)
             b_reg = torch.cat([fallback_bio, fallback_bio, fallback_bio], dim=0)
-            l_reg_raw = sample_embedding_anticollapse_loss(h_reg, s_reg, b_reg, q_reg, sample_repr=r_reg)
-            if invar_center_alpha > 0.0 and self._ema_h_mean is not None:
-                c_det = self._ema_h_mean.to(device=h_reg.device, dtype=torch.float32)
-                h_reg_invar = F.normalize(h_reg.float() - float(invar_center_alpha) * c_det, p=2, dim=-1).to(
-                    dtype=h_reg.dtype
-                )
-                l_reg_invar = sample_embedding_anticollapse_loss(
-                    h_reg_invar, s_reg, b_reg, q_reg, cone_hinge_weight=0.0
-                )
-                l_reg = l_reg_raw + 0.50 * l_reg_invar
-            else:
-                l_reg = l_reg_raw
+            l_reg = sample_embedding_anticollapse_loss(h_reg, s_reg, b_reg, q_reg, sample_repr=r_reg)
         else:
             l_view = out.sample_embedding.sum() * 0.0
-            l_reg_raw = sample_embedding_anticollapse_loss(
+            l_reg = sample_embedding_anticollapse_loss(
                 out.sample_embedding, study_int_ids, biospecimen_int_ids, is_pooled_qc, sample_repr=out.sample_repr
             )
-            if invar_center_alpha > 0.0 and self._ema_h_mean is not None:
-                l_reg_invar = sample_embedding_anticollapse_loss(
-                    h_invar, study_int_ids, biospecimen_int_ids, is_pooled_qc, cone_hinge_weight=0.0
-                )
-                l_reg = l_reg_raw + 0.50 * l_reg_invar
-            else:
-                l_reg = l_reg_raw
         if out.dino_logits is not None:
             l_view = l_view + out.dino_logits.sum() * 0.0
 
