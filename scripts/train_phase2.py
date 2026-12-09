@@ -719,6 +719,7 @@ def main() -> None:
     cfg.dino_prototypes = max(16, int(args.dino_prototypes)) if l7_mode == "dino" else 0
     cfg.backbone_type = str(args.backbone)
     cfg.n_inducing = max(8, int(args.n_inducing))
+    cfg.isab_final_sab = cfg.backbone_type == "hybrid_isab"
     cfg.use_mvc_decoder = float(args.mvc_weight) > 0.0
     raw_model = ChromaFMModel(cfg).to(device)
     if args.init_from:
@@ -740,7 +741,11 @@ def main() -> None:
 
     n_params = sum(p.numel() for p in raw_model.parameters() if p.requires_grad)
     if is_main:
-        bb_desc = f"{cfg.backbone_type}(K={cfg.n_inducing})" if cfg.backbone_type == "hybrid_isab" else cfg.backbone_type
+        bb_desc = (
+            f"{cfg.backbone_type}(K={cfg.n_inducing},stages={len(raw_model.isab_stages)}+sab={len(raw_model.blocks)})"
+            if cfg.backbone_type == "hybrid_isab"
+            else cfg.backbone_type
+        )
         print(
             f"ChromaFMModel ({args.preset}, {bb_desc}): {n_params / 1e6:.2f}M trainable parameters | "
             f"ms2_dim={ms2_dim} | iso_dim={iso_dim} | pool_queries={cfg.n_pool_queries} | "

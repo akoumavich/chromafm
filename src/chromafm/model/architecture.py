@@ -42,6 +42,7 @@ class ChromaFMConfig:
     use_mvc_decoder: bool = False
     backbone_type: str = "sab"
     n_inducing: int = 64
+    isab_final_sab: bool = False
 
     @classmethod
     def preset(
@@ -485,15 +486,20 @@ class ChromaFMModel(nn.Module):
 
         self.backbone_type = str(cfg.backbone_type).lower()
         if self.backbone_type == "hybrid_isab":
-            n_stages = max(2, int(cfg.n_layers) // 2)
+            use_tail_sab = bool(cfg.isab_final_sab)
+            n_stages = max(1, (int(cfg.n_layers) // 2) - 1) if use_tail_sab else max(2, int(cfg.n_layers) // 2)
             k_ind = max(8, int(cfg.n_inducing))
             self.inducing_points: nn.Parameter | None = nn.Parameter(torch.empty(1, k_ind, d))
             nn.init.normal_(self.inducing_points, std=0.02)
-            self.blocks = nn.ModuleList()
             self.isab_stages = nn.ModuleList(
                 [HybridISABStage(d, cfg.n_heads, cfg.dropout) for _ in range(n_stages)]
             )
-            self.latent_final_norm: nn.Module | None = RMSNorm(d)
+            if use_tail_sab:
+                self.blocks = nn.ModuleList([SetTransformerBlock(d, cfg.n_heads, cfg.ffn_mult, cfg.dropout)])
+                self.latent_final_norm: nn.Module | None = None
+            else:
+                self.blocks = nn.ModuleList()
+                self.latent_final_norm = RMSNorm(d)
         elif self.backbone_type == "sab":
             self.inducing_points = None
             self.blocks = nn.ModuleList(
@@ -622,12 +628,21 @@ class ChromaFMModel(nn.Module):
         )
         cls_tok = self.cls_bio.expand(b, -1, -1)
         if self.backbone_type == "hybrid_isab":
-            assert self.inducing_points is not None and self.latent_final_norm is not None
+            assert self.inducing_points is not None
             latents = torch.cat([cls_tok, mod_tok, self.inducing_points.expand(b, -1, -1)], dim=1)
             latent_mask = torch.ones((b, latents.shape[1]), dtype=torch.bool, device=token_mask.device)
             toks = feat_toks
             for stage in self.isab_stages:
                 latents, toks = stage(latents, toks, token_mask, latent_mask, all_valid=all_valid_flag)
+            if len(self.blocks) > 0:
+                seq = torch.cat([latents[:, :2, :], toks], dim=1)
+                prefix_valid = torch.ones((b, 2), dtype=torch.bool, device=token_mask.device)
+                full_mask = torch.cat([prefix_valid, token_mask], dim=1)
+                for blk in self.blocks:
+                    seq = blk(seq, full_mask, all_valid=all_valid_flag)
+                seq = self.final_norm(seq)
+                return seq[:, 0, :], seq[:, 2:, :], feat_toks, mod_tok
+            assert self.latent_final_norm is not None
             latents = self.latent_final_norm(latents)
             toks = self.final_norm(toks)
             return latents[:, 0, :], toks, feat_toks, mod_tok
