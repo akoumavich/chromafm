@@ -1701,6 +1701,7 @@ def test_v44_mvc_zero_leakage_and_hbio_gradients() -> None:
     torch.manual_seed(44)
     cfg = ChromaFMConfig.preset("tiny", ms2_embed_dim=16, n_studies_adv=8, iso_dim=12)
     cfg.n_pool_queries = 4
+    cfg.use_mvc_decoder = True
     assert cfg.use_mvc_decoder is True
     model = ChromaFMModel(cfg).eval()
 
@@ -1800,7 +1801,7 @@ def test_v45_clean_loss_defaults_no_invar_collapse() -> None:
     from chromafm.model.losses import ChromaFMMultiTaskLoss, LossWeights
 
     w = LossWeights()
-    assert w.mvc_abundance == pytest.approx(0.50)
+    assert w.mvc_abundance == pytest.approx(0.0)
     assert w.qc_invariance == pytest.approx(1.8)
     assert w.method_coral == pytest.approx(1.0)
     assert w.disjoint_view == pytest.approx(0.40)
@@ -1826,6 +1827,7 @@ def test_hybrid_isab_permutation_equivariance_params_and_grads() -> None:
     cfg_tiny = ChromaFMConfig.preset("tiny", ms2_embed_dim=16, n_studies_adv=8, iso_dim=12)
     cfg_tiny.backbone_type = "hybrid_isab"
     cfg_tiny.n_inducing = 16
+    cfg_tiny.use_mvc_decoder = True
     model = ChromaFMModel(cfg_tiny).eval()
 
     b, m = 2, 24

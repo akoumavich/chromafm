@@ -27,7 +27,7 @@ class LossWeights:
     """Relative weights for ChromaFM Phase 2 multi-task pretraining objectives."""
 
     masked_abundance: float = 1.0
-    mvc_abundance: float = 0.50
+    mvc_abundance: float = 0.0
     ms2_distillation: float = 1.0
     cross_study_feature: float = 1.0
     twin_clip: float = 1.5

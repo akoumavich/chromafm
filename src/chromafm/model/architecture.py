@@ -39,7 +39,7 @@ class ChromaFMConfig:
     use_intensity_rank: bool = True
     use_contrastive_proj: bool = True
     use_sample_center: bool = False
-    use_mvc_decoder: bool = True
+    use_mvc_decoder: bool = False
     backbone_type: str = "sab"
     n_inducing: int = 64
 

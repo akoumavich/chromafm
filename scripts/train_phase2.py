@@ -539,6 +539,7 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=0.05)
     parser.add_argument("--mask-ratio", type=float, default=0.15)
+    parser.add_argument("--mvc-weight", type=float, default=0.0, help="Optional scGPT-style MVC sample-bottleneck loss weight (0.0 = disabled).")
     parser.add_argument("--grl-max", type=float, default=0.0, help="Max GRL study-adversary lambda (0.0 = disabled in v4 5-pillar design).")
     parser.add_argument("--n-pool-queries", type=int, default=8, help="Number of learned multi-pathway sample pooling queries.")
     parser.add_argument(
@@ -718,6 +719,7 @@ def main() -> None:
     cfg.dino_prototypes = max(16, int(args.dino_prototypes)) if l7_mode == "dino" else 0
     cfg.backbone_type = str(args.backbone)
     cfg.n_inducing = max(8, int(args.n_inducing))
+    cfg.use_mvc_decoder = float(args.mvc_weight) > 0.0
     raw_model = ChromaFMModel(cfg).to(device)
     if args.init_from:
         init_src = Path(args.cache_dir) / "_init_from.pt" if str(args.init_from).startswith("s3://") else Path(args.init_from)
@@ -807,6 +809,7 @@ def main() -> None:
     # Keep effective per-step DINO weight constant at 0.40 regardless of --l7-every (1 -> 0.40, 2 -> 0.80)
     eff_l7_weight = min(1.20, 0.40 * float(max(1, args.l7_every))) if l7_mode != "off" else 0.0
     loss_weights = LossWeights(
+        mvc_abundance=max(0.0, float(args.mvc_weight)),
         study_adversary=0.12 if args.grl_max > 0.0 else 0.0,
         disjoint_view=eff_l7_weight,
     )
