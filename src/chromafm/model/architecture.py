@@ -657,6 +657,7 @@ class ChromaFMModel(nn.Module):
         ms2_batch_idx: torch.Tensor | None = None,
         ms2_tok_idx: torch.Tensor | None = None,
         compute_ms2: bool = True,
+        compute_dino: bool = True,
         update_center: bool = True,
     ) -> ChromaFMOutput:
         if all_valid is None:
@@ -733,7 +734,7 @@ class ChromaFMModel(nn.Module):
             chrom_logits = None
 
         dino_in = h_centered if self.cfg.use_contrastive_proj else h_bio
-        dino_logits = self.dino_head(dino_in) if self.dino_head is not None else None
+        dino_logits = self.dino_head(dino_in) if (compute_dino and self.dino_head is not None) else None
 
         return ChromaFMOutput(
             feature_embeddings=z_feat,

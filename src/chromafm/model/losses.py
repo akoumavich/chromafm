@@ -1048,6 +1048,8 @@ class ChromaFMMultiTaskLoss(nn.Module):
             l_reg = sample_embedding_anticollapse_loss(
                 out.sample_embedding, study_int_ids, biospecimen_int_ids, is_pooled_qc, sample_repr=out.sample_repr
             )
+        if out.dino_logits is not None:
+            l_view = l_view + out.dino_logits.sum() * 0.0
 
         total = (
             self.w.masked_abundance * l_abund

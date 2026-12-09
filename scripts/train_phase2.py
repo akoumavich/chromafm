@@ -850,6 +850,13 @@ def main() -> None:
             batch_dev = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
 
             sync_ctx = model.no_sync() if (is_ddp and not is_update_step) else contextlib.nullcontext()
+            run_l7_step = (
+                l7_mode != "off"
+                and args.l7_every > 0
+                and (micro_step % args.l7_every == 0)
+                and batch_dev["mz"].shape[1] >= 16
+            )
+            use_dino_step = run_l7_step and l7_mode == "dino"
             with sync_ctx:
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                     out = model(
@@ -871,6 +878,7 @@ def main() -> None:
                         ms2_batch_idx=batch_dev["ms2_batch_idx"] if has_ms2 else None,
                         ms2_tok_idx=batch_dev["ms2_tok_idx"] if has_ms2 else None,
                         compute_ms2=has_ms2,
+                        compute_dino=use_dino_step,
                     )
                     h_view_a: torch.Tensor | None = None
                     h_view_b: torch.Tensor | None = None
@@ -880,12 +888,6 @@ def main() -> None:
                     dino_s_b: torch.Tensor | None = None
                     dino_t_log: torch.Tensor | None = None
                     dino_t_h: torch.Tensor | None = None
-                    run_l7_step = (
-                        l7_mode != "off"
-                        and args.l7_every > 0
-                        and (micro_step % args.l7_every == 0)
-                        and batch_dev["mz"].shape[1] >= 16
-                    )
                     if run_l7_step:
                         if l7_mode == "dino" and teacher_model is not None:
                             # Clean full-run EMA teacher (no_grad, eval mode -> zero pool dropout, unmasked)
@@ -907,6 +909,7 @@ def main() -> None:
                                     grl_lambda=0.0,
                                     all_valid=all_valid,
                                     compute_ms2=False,
+                                    compute_dino=True,
                                 )
                                 dino_t_log = t_out.dino_logits
                                 dino_t_h = t_out.sample_embedding
@@ -932,6 +935,7 @@ def main() -> None:
                             grl_lambda=0.0,
                             all_valid=v_all_valid,
                             compute_ms2=False,
+                            compute_dino=use_dino_step,
                             update_center=False,
                         )
                         h_view_a, h_view_b = v_out.sample_embedding.chunk(2, dim=0)
