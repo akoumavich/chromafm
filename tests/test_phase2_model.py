@@ -1692,6 +1692,167 @@ def test_v43_same_matrix_losses_sampler_and_eval_center() -> None:
     assert torch.allclose(m._apply_eval_center(raw_u[:1]), centered_u[:1], atol=1e-6)
 
 
+def test_v44_mvc_zero_leakage_and_hbio_gradients() -> None:
+    """Verify v4.4 MVC decoder has zero abundance/intensity_rank leakage and drives gradients into h_bio."""
+    torch = pytest.importorskip("torch")
+    from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
+    from chromafm.model.losses import ChromaFMMultiTaskLoss, LossWeights
+
+    torch.manual_seed(44)
+    cfg = ChromaFMConfig.preset("tiny", ms2_embed_dim=16, n_studies_adv=8, iso_dim=12)
+    cfg.n_pool_queries = 4
+    assert cfg.use_mvc_decoder is True
+    model = ChromaFMModel(cfg).eval()
+
+    b, m = 4, 16
+    mz = torch.linspace(120.0, 800.0, m).unsqueeze(0).expand(b, -1)
+    kmd = torch.zeros(b, m)
+    rt = torch.linspace(0.05, 0.95, m).unsqueeze(0).expand(b, -1)
+    abund_a = torch.randn(b, m)
+    irank_a = torch.rand(b, m)
+    dqs = torch.full((b, m), 0.9)
+    eic = torch.ones(b, m, 32) / 32.0
+    iso = torch.zeros(b, m, 12)
+    tmask = torch.ones(b, m, dtype=torch.bool)
+    amask = torch.zeros(b, m, dtype=torch.bool)
+    amask[:, :4] = True
+    aid = torch.ones(b, dtype=torch.long)
+
+    # Perturb ONLY masked positions' abundance & intensity_rank wildly; pred_mvc_abundance must be bit-identical!
+    abund_b = abund_a.clone()
+    abund_b[amask] = 99.0
+    irank_b = irank_a.clone()
+    irank_b[amask] = 0.01
+
+    with torch.no_grad():
+        out_a = model(
+            mz=mz, kmd=kmd, relative_rt=rt, abundance=abund_a, dqs=dqs, eic_patches=eic,
+            iso_features=iso, token_mask=tmask, analyzer_id=aid, polarity_id=aid, chrom_id=aid,
+            abundance_mask=amask, intensity_rank=irank_a, compute_ms2=False,
+        )
+        out_b = model(
+            mz=mz, kmd=kmd, relative_rt=rt, abundance=abund_b, dqs=dqs, eic_patches=eic,
+            iso_features=iso, token_mask=tmask, analyzer_id=aid, polarity_id=aid, chrom_id=aid,
+            abundance_mask=amask, intensity_rank=irank_b, compute_ms2=False,
+        )
+    assert out_a.pred_mvc_abundance is not None and out_b.pred_mvc_abundance is not None
+    assert out_a.pred_mvc_abundance.shape == (b * 4,)
+    assert torch.allclose(out_a.pred_mvc_abundance, out_b.pred_mvc_abundance, atol=1e-6, rtol=0.0)
+    assert torch.allclose(out_a.sample_embedding, out_b.sample_embedding, atol=1e-6, rtol=0.0)
+
+    # Zero-overhead at inference when abundance_mask is None
+    with torch.no_grad():
+        out_inf = model(
+            mz=mz, kmd=kmd, relative_rt=rt, abundance=abund_a, dqs=dqs, eic_patches=eic,
+            iso_features=iso, token_mask=tmask, analyzer_id=aid, polarity_id=aid, chrom_id=aid,
+            abundance_mask=None, intensity_rank=irank_a, compute_ms2=False,
+        )
+    assert out_inf.pred_mvc_abundance is None
+
+    # Gradient check: ONLY loss_mvc active -> gradients MUST flow into mvc_decoder, sample_proj, and pool_gate!
+    model.train()
+    out_tr = model(
+        mz=mz, kmd=kmd, relative_rt=rt, abundance=abund_a, dqs=dqs, eic_patches=eic,
+        iso_features=iso, token_mask=tmask, analyzer_id=aid, polarity_id=aid, chrom_id=aid,
+        abundance_mask=amask, intensity_rank=irank_a, compute_ms2=False,
+    )
+    mvc_only_w = LossWeights(
+        masked_abundance=0.0,
+        mvc_abundance=1.0,
+        ms2_distillation=0.0,
+        cross_study_feature=0.0,
+        twin_clip=0.0,
+        qc_invariance=0.0,
+        study_adversary=0.0,
+        method_coral=0.0,
+        within_study_phenotype=0.0,
+        disjoint_view=0.0,
+        anticollapse=0.0,
+    )
+    crit = ChromaFMMultiTaskLoss(mvc_only_w)
+    loss, metrics = crit(
+        out_tr,
+        target_abundance=abund_a,
+        abundance_mask=amask,
+        token_mask=tmask,
+        study_int_ids=torch.zeros(b, dtype=torch.long),
+        assay_int_ids=torch.zeros(b, dtype=torch.long),
+        biospecimen_int_ids=torch.full((b,), -1, dtype=torch.long),
+        is_pooled_qc=torch.zeros(b, dtype=torch.bool),
+        phenotype_int_ids=torch.full((b,), -1, dtype=torch.long),
+    )
+    assert metrics["loss_mvc"] > 0.0
+    loss.backward()
+    assert model.mvc_decoder is not None
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.mvc_decoder.parameters())
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.sample_proj.parameters())
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.pool_gate.parameters())
+
+    # Backwards-compatible load_state_dict missing mvc_decoder.* keys
+    legacy_sd = {k: v for k, v in model.state_dict().items() if not k.startswith("mvc_decoder.")}
+    missing, unexpected = ChromaFMModel(cfg).load_state_dict(legacy_sd, strict=False)
+    assert any(k.startswith("mvc_decoder.") for k in missing) and not unexpected
+
+
+def test_v44_ema_detach_invar_center_sharpens_qc_and_coral() -> None:
+    """Verify EMA-detach-centered h_invar removes +0.7 cone gradient damping on L5a (QC) & L5c (CORAL) without altering h_bio."""
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+
+    from chromafm.model.architecture import ChromaFMOutput
+    from chromafm.model.losses import ChromaFMMultiTaskLoss, LossWeights
+
+    torch.manual_seed(7)
+    d = 32
+    # Construct two assays of the same matrix sitting in a tight +e_0 cone (mean cosine ~0.85),
+    # with an orthogonal polarity offset along e_1 and QC jitter along e_2..e_5.
+    cone = torch.zeros(1, d)
+    cone[0, 0] = 2.2
+    a0 = cone + 0.35 * F.one_hot(torch.tensor([1]), d).float() + 0.15 * torch.randn(4, d)
+    a1 = cone - 0.35 * F.one_hot(torch.tensor([1]), d).float() + 0.15 * torch.randn(4, d)
+    h_raw = F.normalize(torch.cat([a0, a1], dim=0), p=2, dim=-1).requires_grad_(True)
+    h_orig = h_raw.detach().clone()
+
+    out = ChromaFMOutput(
+        feature_embeddings=torch.zeros(8, 4, d),
+        sample_embedding=h_raw,
+        pred_abundance=torch.zeros(8, 4),
+        pred_ms2=torch.zeros(0, 8),
+        study_logits=torch.zeros(8, 4),
+        contrastive_embedding=h_raw,
+    )
+    crit = ChromaFMMultiTaskLoss(
+        LossWeights(
+            masked_abundance=0.0, mvc_abundance=0.0, ms2_distillation=0.0,
+            cross_study_feature=0.0, twin_clip=0.0, qc_invariance=1.0,
+            study_adversary=0.0, method_coral=1.0, within_study_phenotype=0.0,
+            disjoint_view=0.0, anticollapse=0.0,
+        )
+    )
+    common = dict(
+        target_abundance=torch.zeros(8, 4),
+        abundance_mask=torch.zeros(8, 4, dtype=torch.bool),
+        token_mask=torch.ones(8, 4, dtype=torch.bool),
+        study_int_ids=torch.zeros(8, dtype=torch.long),
+        assay_int_ids=torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.long),
+        biospecimen_int_ids=torch.full((8,), -1, dtype=torch.long),
+        is_pooled_qc=torch.tensor([True, True, False, False, True, True, False, False]),
+        phenotype_int_ids=torch.full((8,), -1, dtype=torch.long),
+        matrix_int_ids=torch.ones(8, dtype=torch.long),
+    )
+
+    loss_cone, m_cone = crit(out, invar_center_alpha=0.0, **common)
+    loss_cent, m_cent = crit(out, invar_center_alpha=1.0, **common)
+
+    # Removing the +e_0 cone must strictly amplify true QC and CORAL discrepancies (typically >2x)
+    assert m_cent["loss_qc"] > m_cone["loss_qc"] * 1.8
+    assert m_cent["loss_coral"] > m_cone["loss_coral"] * 1.8
+    assert torch.allclose(out.sample_embedding.detach(), h_orig)
+    loss_cent.backward()
+    assert h_raw.grad is not None and torch.isfinite(h_raw.grad).all()
+
+
+
 
 
 

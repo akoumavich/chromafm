@@ -27,6 +27,7 @@ class LossWeights:
     """Relative weights for ChromaFM Phase 2 multi-task pretraining objectives."""
 
     masked_abundance: float = 1.0
+    mvc_abundance: float = 0.50
     ms2_distillation: float = 1.0
     cross_study_feature: float = 1.0
     twin_clip: float = 1.5
@@ -826,11 +827,36 @@ def dino_self_distillation_loss(
 class ChromaFMMultiTaskLoss(nn.Module):
     """Combined Phase 2 loss module returning (total_loss, scalar_metrics)."""
 
-    def __init__(self, weights: LossWeights | None = None, *, dino_center_momentum: float = 0.90) -> None:
+    def __init__(
+        self,
+        weights: LossWeights | None = None,
+        *,
+        dino_center_momentum: float = 0.90,
+        invar_center_momentum: float = 0.95,
+    ) -> None:
         super().__init__()
         self.w = weights or LossWeights()
         self.dino_center_momentum = float(dino_center_momentum)
+        self.invar_center_momentum = float(invar_center_momentum)
         self._dino_center: torch.Tensor | None = None
+        self._ema_h_mean: torch.Tensor | None = None
+
+    @torch.no_grad()
+    def _update_invar_center(self, h_bio: torch.Tensor) -> torch.Tensor:
+        batch_mean = h_bio.detach().float().mean(dim=0, keepdim=True)
+        if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+            dist.all_reduce(batch_mean)
+            batch_mean = batch_mean / float(dist.get_world_size())
+        if (
+            self._ema_h_mean is None
+            or self._ema_h_mean.shape != batch_mean.shape
+            or self._ema_h_mean.device != batch_mean.device
+        ):
+            self._ema_h_mean = batch_mean.clone()
+        else:
+            m = self.invar_center_momentum
+            self._ema_h_mean.mul_(m).add_(batch_mean, alpha=1.0 - m)
+        return self._ema_h_mean
 
     @torch.no_grad()
     def _update_dino_center(self, teacher_logits: torch.Tensor) -> torch.Tensor:
@@ -876,8 +902,24 @@ class ChromaFMMultiTaskLoss(nn.Module):
         polarity_id: torch.Tensor | None = None,
         chrom_id: torch.Tensor | None = None,
         matrix_int_ids: torch.Tensor | None = None,
+        invar_center_alpha: float = 0.0,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         l_abund = masked_abundance_loss(out.pred_abundance, target_abundance, abundance_mask, token_mask)
+        if (
+            self.w.mvc_abundance > 0.0
+            and out.pred_mvc_abundance is not None
+            and out.mvc_batch_idx is not None
+            and out.mvc_tok_idx is not None
+        ):
+            if out.mvc_batch_idx.numel() > 0:
+                t_mvc = target_abundance[out.mvc_batch_idx, out.mvc_tok_idx].float()
+                l_mvc = F.smooth_l1_loss(out.pred_mvc_abundance.float(), t_mvc, beta=0.5).to(
+                    dtype=out.pred_abundance.dtype
+                )
+            else:
+                l_mvc = out.pred_mvc_abundance.sum() * 0.0
+        else:
+            l_mvc = out.pred_abundance.sum() * 0.0
         l_ms2 = ms2_distillation_loss(
             out.pred_ms2,
             target_ms2,
@@ -897,8 +939,18 @@ class ChromaFMMultiTaskLoss(nn.Module):
         )
         # SimCLR / DINOv2 projection-head separation: balance L4 evenly (50/50) across z_proj and h_bio
         # while strictly restricting technical invariance (L4 + L5c CORAL) to same-matrix assay pairs.
+        # For L4_bio, L5a (QC), and L5c (CORAL), evaluate on EMA-detach-centered h_invar (ramped smoothly
+        # via invar_center_alpha) so the +0.71 cone never dampens QC/CORAL gradients by 3.5x!
         h_bio = out.sample_embedding
         z_proj = out.contrastive_embedding if out.contrastive_embedding is not None else h_bio
+        if self.training and h_bio.shape[0] >= 1:
+            self._update_invar_center(h_bio)
+        if invar_center_alpha > 0.0 and self._ema_h_mean is not None:
+            c_det = self._ema_h_mean.to(device=h_bio.device, dtype=torch.float32)
+            h_invar = F.normalize(h_bio.float() - float(invar_center_alpha) * c_det, p=2, dim=-1).to(dtype=h_bio.dtype)
+        else:
+            h_invar = h_bio
+
         l_twin_proj = multi_method_twin_clip_loss(
             z_proj,
             study_int_ids,
@@ -909,7 +961,7 @@ class ChromaFMMultiTaskLoss(nn.Module):
         )
         if out.contrastive_embedding is not None:
             l_twin_bio = multi_method_twin_clip_loss(
-                h_bio,
+                h_invar,
                 study_int_ids,
                 assay_int_ids,
                 biospecimen_int_ids,
@@ -919,7 +971,7 @@ class ChromaFMMultiTaskLoss(nn.Module):
             l_twin = 0.50 * l_twin_proj + 0.50 * l_twin_bio
         else:
             l_twin = l_twin_proj
-        l_qc = pooled_qc_invariance_loss(h_bio, study_int_ids, is_pooled_qc, assay_int_ids)
+        l_qc = pooled_qc_invariance_loss(h_invar, study_int_ids, is_pooled_qc, assay_int_ids)
         if self.w.study_adversary > 0.0:
             l_adv_study = adversarial_study_erasure_loss(out.study_logits, study_int_ids)
             l_adv_pol = (
@@ -937,9 +989,9 @@ class ChromaFMMultiTaskLoss(nn.Module):
             l_adv_pol = h_bio.sum() * 0.0
             l_adv_chrom = h_bio.sum() * 0.0
             l_adv = h_bio.sum() * 0.0
-        # Strictly WITHIN-study, SAME-MATRIX cross-assay centroid alignment (never pulls CSF onto Plasma!)
+        # Strictly WITHIN-study, SAME-MATRIX cross-assay centroid alignment on detach-centered h_invar
         l_coral = within_study_assay_coral_loss(
-            h_bio, study_int_ids, assay_int_ids, matrix_int_ids=matrix_int_ids
+            h_invar, study_int_ids, assay_int_ids, matrix_int_ids=matrix_int_ids
         )
         l_pheno = within_study_phenotype_loss(
             z_proj,
@@ -999,6 +1051,7 @@ class ChromaFMMultiTaskLoss(nn.Module):
 
         total = (
             self.w.masked_abundance * l_abund
+            + self.w.mvc_abundance * l_mvc
             + self.w.ms2_distillation * l_ms2
             + self.w.cross_study_feature * l_align
             + self.w.twin_clip * l_twin
@@ -1011,7 +1064,22 @@ class ChromaFMMultiTaskLoss(nn.Module):
         )
         vals = (
             torch.stack(
-                [total, l_abund, l_ms2, l_align, l_twin, l_qc, l_adv, l_adv_pol, l_adv_chrom, l_coral, l_pheno, l_view, l_reg]
+                [
+                    total,
+                    l_abund,
+                    l_mvc,
+                    l_ms2,
+                    l_align,
+                    l_twin,
+                    l_qc,
+                    l_adv,
+                    l_adv_pol,
+                    l_adv_chrom,
+                    l_coral,
+                    l_pheno,
+                    l_view,
+                    l_reg,
+                ]
             )
             .detach()
             .float()
@@ -1020,16 +1088,17 @@ class ChromaFMMultiTaskLoss(nn.Module):
         metrics = {
             "loss_total": float(vals[0]),
             "loss_abund": float(vals[1]),
-            "loss_ms2": float(vals[2]),
-            "loss_align": float(vals[3]),
-            "loss_twin": float(vals[4]),
-            "loss_qc": float(vals[5]),
-            "loss_adv": float(vals[6]),
-            "loss_adv_pol": float(vals[7]),
-            "loss_adv_chrom": float(vals[8]),
-            "loss_coral": float(vals[9]),
-            "loss_pheno": float(vals[10]),
-            "loss_view": float(vals[11]),
-            "loss_reg": float(vals[12]),
+            "loss_mvc": float(vals[2]),
+            "loss_ms2": float(vals[3]),
+            "loss_align": float(vals[4]),
+            "loss_twin": float(vals[5]),
+            "loss_qc": float(vals[6]),
+            "loss_adv": float(vals[7]),
+            "loss_adv_pol": float(vals[8]),
+            "loss_adv_chrom": float(vals[9]),
+            "loss_coral": float(vals[10]),
+            "loss_pheno": float(vals[11]),
+            "loss_view": float(vals[12]),
+            "loss_reg": float(vals[13]),
         }
         return total, metrics

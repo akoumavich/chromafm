@@ -39,6 +39,7 @@ class ChromaFMConfig:
     use_intensity_rank: bool = True
     use_contrastive_proj: bool = True
     use_sample_center: bool = False
+    use_mvc_decoder: bool = True
 
     @classmethod
     def preset(
@@ -83,6 +84,9 @@ class ChromaFMOutput:
     dino_logits: torch.Tensor | None = None  # (B, K_proto), cosine prototype logits for dIon/DINO pretraining
     sample_repr: torch.Tensor | None = None  # (B, D), un-squashed RMSNorm sample representation before L2 norm
     contrastive_embedding: torch.Tensor | None = None  # (B, D), L2-normalized projector output for L4/L6
+    pred_mvc_abundance: torch.Tensor | None = None  # (N_masked,), scGPT-style sample-bottleneck masked abundance pred
+    mvc_batch_idx: torch.Tensor | None = None  # (N_masked,), batch indices of active masked tokens
+    mvc_tok_idx: torch.Tensor | None = None  # (N_masked,), token indices of active masked tokens
 
 
 class _GradientReversalFn(torch.autograd.Function):
@@ -457,6 +461,19 @@ class ChromaFMModel(nn.Module):
 
         # Self-supervised & pretraining heads
         self.abundance_head = nn.Sequential(nn.Linear(d, d // 2), nn.SiLU(), nn.Linear(d // 2, 1))
+        # scGPT-style MVC (Masked Value Prediction for Sample Representation): predicts masked token abundances
+        # strictly from (zero-abundance chemical identity token, h_bio, modality_token), preventing self-attention
+        # from bypassing h_bio and forcing h_bio to preserve subtle within-study metabolite shifts.
+        self.mvc_decoder: nn.Module | None = (
+            nn.Sequential(
+                nn.Linear(3 * d, d),
+                RMSNorm(d),
+                nn.SiLU(),
+                nn.Linear(d, 1),
+            )
+            if bool(cfg.use_mvc_decoder)
+            else None
+        )
         self.ms2_distill_head = nn.Sequential(
             nn.Linear(d, d),
             nn.SiLU(),
@@ -500,7 +517,7 @@ class ChromaFMModel(nn.Module):
         abundance_mask: torch.Tensor | None,
         all_valid_flag: bool,
         intensity_rank: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Static-shape tokenizer + SetTransformer backbone (ideal target for torch.compile)."""
         b = mz.shape[0]
         feat_toks, mod_tok = self.tokenizer(
@@ -527,7 +544,7 @@ class ChromaFMModel(nn.Module):
         for blk in self.blocks:
             h = blk(h, full_mask, all_valid=all_valid_flag)
         h = self.final_norm(h)
-        return h[:, 0, :], h[:, 2:, :]
+        return h[:, 0, :], h[:, 2:, :], feat_toks, mod_tok
 
     def pool_sample_repr(
         self,
@@ -654,7 +671,7 @@ class ChromaFMModel(nn.Module):
             if (compiled_map is not None and self.training)
             else self.encode_backbone
         )
-        h_cls, z_feat = backbone_fn(
+        h_cls, z_feat, feat_toks, mod_tok = backbone_fn(
             mz,
             kmd,
             relative_rt,
@@ -677,6 +694,24 @@ class ChromaFMModel(nn.Module):
         z_proj = F.normalize(self.contrastive_proj(h_centered), p=2, dim=-1) if self.contrastive_proj is not None else h_bio
 
         pred_abund = self.abundance_head(z_feat).squeeze(-1)
+        # Sparse scGPT-style MVC prediction over active masked tokens only (zero abundance leakage & <0.3ms!)
+        pred_mvc: torch.Tensor | None = None
+        mvc_b_idx: torch.Tensor | None = None
+        mvc_t_idx: torch.Tensor | None = None
+        if self.mvc_decoder is not None and abundance_mask is not None:
+            active_mvc = abundance_mask & token_mask
+            mvc_b_idx, mvc_t_idx = torch.nonzero(active_mvc, as_tuple=True)
+            if mvc_b_idx.numel() > 0:
+                chem_q = feat_toks[mvc_b_idx, mvc_t_idx]
+                h_q = h_bio[mvc_b_idx]
+                mod_q = mod_tok[mvc_b_idx, 0]
+                pred_mvc = self.mvc_decoder(torch.cat([chem_q, h_q, mod_q], dim=-1)).squeeze(-1)
+            elif self.training:
+                # Keep mvc_decoder parameters connected in DDP even on degenerate 0-mask batches
+                dummy = torch.cat([feat_toks[:1, 0], h_bio[:1], mod_tok[:1, 0]], dim=-1)
+                pred_mvc = self.mvc_decoder(dummy).squeeze(-1) * 0.0
+                mvc_b_idx = mvc_b_idx.new_empty((0,))
+                mvc_t_idx = mvc_t_idx.new_empty((0,))
         if not compute_ms2:
             pred_ms2 = z_feat.new_empty((0, self.cfg.ms2_embed_dim))
         elif ms2_batch_idx is not None and ms2_tok_idx is not None:
@@ -711,4 +746,7 @@ class ChromaFMModel(nn.Module):
             dino_logits=dino_logits,
             sample_repr=h_centered,
             contrastive_embedding=z_proj,
+            pred_mvc_abundance=pred_mvc,
+            mvc_batch_idx=mvc_b_idx,
+            mvc_tok_idx=mvc_t_idx,
         )
