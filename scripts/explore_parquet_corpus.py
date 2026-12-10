@@ -103,14 +103,42 @@ def _col_coverage_summary(df: pd.DataFrame) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for col in df.columns:
         s = df[col]
+        first_valid = None
+        if len(s) > 0:
+            nn = s.dropna()
+            if len(nn) > 0:
+                first_valid = nn.iloc[0]
+        if isinstance(first_valid, (list, np.ndarray, dict)):
+            n_valid = 0
+            examples_list: list[str] = []
+            for v in s:
+                if v is None:
+                    continue
+                if isinstance(v, (list, np.ndarray, dict)) and len(v) > 0:
+                    n_valid += 1
+                    if len(examples_list) < 3:
+                        examples_list.append(repr(v)[:100])
+            out[str(col)] = {
+                "dtype": f"nested({type(first_valid).__name__})",
+                "non_empty": n_valid,
+                "coverage_pct": round(100.0 * n_valid / n, 2),
+                "n_unique": -1,
+                "sample": examples_list,
+            }
+            continue
         if s.dtype == object or str(s.dtype).startswith("string"):
             clean = s.dropna().astype(str).str.strip()
             non_empty = clean[(clean != "") & (~clean.str.lower().isin({"na", "nan", "none", "null", "unknown", "n/a"}))]
             n_valid = int(len(non_empty))
             examples = non_empty.value_counts().head(4).to_dict()
+            n_uniq = int(non_empty.nunique())
         else:
             non_null = s.dropna()
             n_valid = int(len(non_null))
+            try:
+                n_uniq = int(non_null.nunique())
+            except TypeError:
+                n_uniq = -1
             if pd.api.types.is_numeric_dtype(s) and n_valid > 0:
                 examples = {
                     "min": float(non_null.min()),
@@ -123,7 +151,7 @@ def _col_coverage_summary(df: pd.DataFrame) -> dict[str, dict[str, Any]]:
             "dtype": str(s.dtype),
             "non_empty": n_valid,
             "coverage_pct": round(100.0 * n_valid / n, 2),
-            "n_unique": int(s.nunique(dropna=True)),
+            "n_unique": n_uniq,
             "sample": examples,
         }
     return out
@@ -215,12 +243,12 @@ def _inspect_subset(s3, uri: str) -> dict[str, Any]:
             if manifest_df is None or len(df) > len(manifest_df):
                 manifest_df = df
 
-    # Read stats/subset_stats.parquet and stats/file_stats.parquet (not every shard unless file_stats missing)
+    # Read stats/subset_stats.parquet, stats/file_stats.parquet, and stats/file_stats_with_sample_role.parquet
     stats_info: dict[str, Any] = {}
     file_stats_df: pd.DataFrame | None = None
     for obj in stats_objs:
         fname = obj["Key"].split("/")[-1]
-        if fname in {"subset_stats.parquet", "file_stats.parquet"}:
+        if fname in {"subset_stats.parquet", "file_stats.parquet", "file_stats_with_sample_role.parquet"}:
             _, df = _read_parquet_s3(s3, bucket, obj["Key"])
             stats_info[fname] = {
                 "size_mb": round(obj["Size"] / (1024 * 1024), 3),
@@ -283,8 +311,12 @@ def _inspect_subset(s3, uri: str) -> dict[str, Any]:
             )
         ]
         for mc in meta_cols:
-            s_val = manifest_df[mc].fillna("").astype(str).str.strip()
-            valid = (s_val != "") & (~s_val.str.lower().isin({"na", "nan", "none", "null", "unknown", "n/a"}))
+            nn = manifest_df[mc].dropna()
+            if len(nn) > 0 and isinstance(nn.iloc[0], (list, np.ndarray, dict)):
+                valid = manifest_df[mc].apply(lambda v: isinstance(v, (list, np.ndarray, dict)) and len(v) > 0)
+            else:
+                s_val = manifest_df[mc].fillna("").astype(str).str.strip()
+                valid = (s_val != "") & (~s_val.str.lower().isin({"na", "nan", "none", "null", "unknown", "n/a"}))
             by_study = valid.groupby(manifest_df[study_col].astype(str).str.strip()).any()
             missing_meta_studies[mc] = sorted(by_study[~by_study].index.tolist())
 
@@ -299,6 +331,13 @@ def _inspect_subset(s3, uri: str) -> dict[str, Any]:
     if file_stats_df is not None:
         print(f"file_stats.parquet rows={len(file_stats_df)} | cols={list(file_stats_df.columns)}")
         for c, info in stats_info["file_stats.parquet"]["columns"].items():
+            print(f"  - {c:30s} ({info['dtype']:12s}) cov={info['coverage_pct']:6.2f}% sample={info['sample']}")
+    if "file_stats_with_sample_role.parquet" in stats_info:
+        sr = stats_info["file_stats_with_sample_role.parquet"]
+        extra_cols = [c for c in sr["columns"] if file_stats_df is None or c not in file_stats_df.columns]
+        print(f"file_stats_with_sample_role.parquet rows={sr['rows']} | extra_cols={extra_cols}")
+        for c in extra_cols:
+            info = sr["columns"][c]
             print(f"  - {c:30s} ({info['dtype']:12s}) cov={info['coverage_pct']:6.2f}% sample={info['sample']}")
     for repo, sp in sample_parquets.items():
         print(f"\nSample raw parquet [{repo}]: {sp['key']} ({sp['size_mb']} MB, {sp['num_rows']:,} rows, {sp['num_row_groups']} RGs, {sp['compression']})")
