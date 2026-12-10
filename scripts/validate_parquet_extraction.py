@@ -134,7 +134,7 @@ def main() -> None:
             "was_profile_runs": n_prof,
             "raw_ms2_spectra": total_ms2,
             "sigma_mz_ppm": round(met.mass_error_ppm_median, 2),
-            "noise_mad": round(met.noise_mad, 1),
+            "noise_mad": round(met.noise_floor_mad, 1),
             "fwhm_sec": round(met.median_fwhm_sec, 2),
             "n_features": len(feats),
             "n_compound_groups": len(ext.groups),
