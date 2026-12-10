@@ -17,6 +17,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from chromafm.corpus.schema import InjectionRole
+from chromafm.extractor.io import infer_injection_role
+
 ANALYZER_VOCAB: dict[str, int] = {
     "unknown": 0,
     "orbitrap": 1,
@@ -284,6 +287,105 @@ def _collapse_compound_groups(
     return out_idx, out_iso
 
 
+def _effective_run_role(sid: str, raw_role: object) -> str:
+    """Resolve effective injection role, guarding mislabeled dilution/standard QCs."""
+    role = str(raw_role or "biological").lower()
+    if role == "pooled_qc":
+        low_rid = sid.lower()
+        is_explicit_pooled = ("pooledqc" in low_rid or "pooled_qc" in low_rid) and ("dilut" not in low_rid)
+        if not is_explicit_pooled:
+            inferred_role, _ = infer_injection_role(sid)
+            if inferred_role in (
+                InjectionRole.REFERENCE_STANDARD,
+                InjectionRole.DILUTION_QC,
+                InjectionRole.BLANK,
+            ):
+                return inferred_role.value
+    return role
+
+
+def _pqn_normalize_areas(
+    areas: np.ndarray,
+    ref_cols: list[int],
+    *,
+    min_shared_features: int = 5,
+    factor_clip: tuple[float, float] = (1e-3, 1e3),
+) -> np.ndarray:
+    """Probabilistic Quotient Normalization (Dieterle et al., 2006) per run.
+
+    Removes global per-run multiplicative sensitivity, injection-volume, and
+    batch-gain shifts without distorting relative within-sample metabolite ratios.
+    """
+    a = np.maximum(np.nan_to_num(areas, nan=0.0, posinf=0.0, neginf=0.0), 0.0).astype(np.float32, copy=False)
+    n_feats, n_runs = a.shape
+    if n_feats == 0 or n_runs <= 1:
+        return a
+
+    ref_mat = a[:, ref_cols] if ref_cols else a
+    # Dieterle et al. (2006) Step 1: pre-scale each reference run by its own positive median
+    # before computing the consensus reference spectrum so multi-batch sensitivity jumps
+    # across Pooled-QCs cannot distort the reference profile.
+    ref_pos_only = np.where(ref_mat > 0.0, ref_mat, np.nan)
+    with np.errstate(all="ignore"):
+        run_meds = np.nanmedian(ref_pos_only, axis=0)
+    valid_run_meds = run_meds[np.isfinite(run_meds) & (run_meds > 0.0)]
+    if valid_run_meds.size == 0:
+        return a
+    global_scale = float(np.median(valid_run_meds))
+    safe_run_meds = np.where(np.isfinite(run_meds) & (run_meds > 0.0), run_meds, global_scale)
+    ref_prescaled = (ref_mat / safe_run_meds[None, :]) * global_scale
+
+    ref_spec = np.median(ref_prescaled, axis=1)
+    if int(np.count_nonzero(ref_spec > 0.0)) < min_shared_features:
+        ref_pos = np.where(ref_prescaled > 0.0, ref_prescaled, np.nan)
+        with np.errstate(all="ignore"):
+            ref_spec = np.nan_to_num(np.nanmedian(ref_pos, axis=1), nan=0.0)
+
+    pos_ref = ref_spec > 0.0
+    if int(np.count_nonzero(pos_ref)) < min_shared_features:
+        return a
+
+    log_ref = np.zeros(n_feats, dtype=np.float64)
+    log_ref[pos_ref] = np.log(ref_spec[pos_ref].astype(np.float64))
+
+    factors = np.ones(n_runs, dtype=np.float64)
+    lo_c, hi_c = float(factor_clip[0]), float(factor_clip[1])
+    for j in range(n_runs):
+        col = a[:, j]
+        shared = pos_ref & (col > 0.0)
+        if int(np.count_nonzero(shared)) >= min_shared_features:
+            log_q = float(np.median(np.log(col[shared].astype(np.float64)) - log_ref[shared]))
+            if np.isfinite(log_q):
+                factors[j] = float(np.clip(np.exp(log_q), lo_c, hi_c))
+
+    return (a / factors[None, :].astype(np.float32)).astype(np.float32)
+
+
+def _compute_bio_dispersion(
+    log_pqn: np.ndarray,
+    bio_cols: list[int],
+    qc_cols: list[int],
+    nonblank_cols: list[int],
+) -> np.ndarray:
+    """Unsupervised biological P90-P10 dispersion with technical Pooled-QC drift subtracted."""
+    n_feats = log_pqn.shape[0]
+    disp_cols = (
+        bio_cols
+        if len(bio_cols) >= 4
+        else (nonblank_cols if len(nonblank_cols) >= 4 else list(range(log_pqn.shape[1])))
+    )
+    if len(disp_cols) < 4:
+        return np.zeros(n_feats, dtype=np.float32)
+
+    bio_mat = log_pqn[:, disp_cols]
+    bio_disp = (np.percentile(bio_mat, 90, axis=1) - np.percentile(bio_mat, 10, axis=1)).astype(np.float32)
+    if len(qc_cols) >= 2:
+        qc_mat = log_pqn[:, qc_cols]
+        qc_disp = (np.percentile(qc_mat, 90, axis=1) - np.percentile(qc_mat, 10, axis=1)).astype(np.float32)
+        return np.maximum(bio_disp - qc_disp, 0.0).astype(np.float32)
+    return bio_disp
+
+
 def tokenize_extracted_assay(
     assay_dir: Path | str,
     *,
@@ -297,8 +399,9 @@ def tokenize_extracted_assay(
 
     When `deduplicate_compounds=True` (default), collapses co-eluting isotopes and adducts sharing
     a Phase 1 `group_id` into one representative compound token carrying empirical M+1/M, M+2/M
-    ratios and co-eluting adduct fingerprints. This doubles/triples chemical coverage per token
-    budget and prevents L1 masked-abundance leakage between isotopes/adducts of the same molecule.
+    ratios and co-eluting adduct fingerprints. Applies per-run Probabilistic Quotient Normalization
+    (PQN) before within-study abundance scaling and subtracts technical Pooled-QC dispersion when
+    selecting unsupervised biological variance tokens.
     """
     adir = Path(assay_dir)
     feat_path = adir / "features.parquet"
@@ -313,6 +416,33 @@ def tokenize_extracted_assay(
     if not area_cols:
         return []
     sample_ids = [c[len("datafile:") : -len(":area")] for c in area_cols]
+
+    # Load enriched 4-layer run metadata up front so PQN & QC-subtracted dispersion apply everywhere.
+    run_meta_map: dict[str, dict[str, object]] = {}
+    meta_path = adir / "runs_metadata.parquet"
+    unit_id = adir.name
+    study_id = unit_id.split("__", 1)[0]
+    assay_id = unit_id.split("__", 1)[1] if "__" in unit_id else "assay1"
+    if meta_path.exists():
+        mdf = pd.read_parquet(meta_path)
+        for rec in mdf.to_dict(orient="records"):
+            rid = str(rec.get("run_id") or "")
+            if rid:
+                run_meta_map[rid] = rec
+                if rec.get("study_id"):
+                    study_id = str(rec["study_id"])
+                if rec.get("assay_id"):
+                    assay_id = str(rec["assay_id"])
+
+    run_roles = [_effective_run_role(sid, run_meta_map.get(sid, {}).get("role")) for sid in sample_ids]
+    qc_cols = [i for i, r in enumerate(run_roles) if r == "pooled_qc"]
+    nonblank_cols = [i for i, r in enumerate(run_roles) if r != "blank"]
+    bio_cols = [
+        i
+        for i, r in enumerate(run_roles)
+        if r not in {"blank", "pooled_qc", "dilution_qc", "reference_standard"}
+    ]
+    ref_cols = qc_cols if len(qc_cols) >= 2 else (nonblank_cols if nonblank_cols else list(range(len(sample_ids))))
 
     # Load optional frozen DreaMS / MS2 embeddings (training-only) BEFORE grouping/pruning so
     # every feature with paired MS2 supervision is prioritized as group anchor & retained.
@@ -345,17 +475,21 @@ def tokenize_extracted_assay(
     max_cand = max(max_tokens * 12, 16_000)
     if keep_idx.size > max_cand:
         raw_areas_sub = feat_df.iloc[keep_idx][area_cols].to_numpy(dtype=np.float32)
-        raw_log_sub = np.log1p(np.maximum(np.nan_to_num(raw_areas_sub, nan=0.0), 0.0))
-        row_peak = np.max(raw_log_sub, axis=1)
+        pqn_areas_sub = _pqn_normalize_areas(raw_areas_sub, ref_cols)
+        raw_log_sub = np.log1p(pqn_areas_sub)
+        peak_mat = raw_log_sub[:, nonblank_cols] if nonblank_cols else raw_log_sub
+        row_peak = np.max(peak_mat, axis=1)
         cand_score = dqs_raw[keep_idx] * row_peak
-        n_var_cand = int(round(max_cand * max(0.0, min(0.5, variance_token_frac)))) if raw_log_sub.shape[1] >= 4 else 0
+        n_var_cand = (
+            int(round(max_cand * max(0.0, min(0.5, variance_token_frac))))
+            if max(len(bio_cols), len(nonblank_cols)) >= 4
+            else 0
+        )
         n_ab_cand = max_cand - n_var_cand
         top_ab = np.argpartition(cand_score, -n_ab_cand)[-n_ab_cand:]
         chosen_pos = set(top_ab.tolist())
         if n_var_cand > 0:
-            disp_cand = dqs_raw[keep_idx] * (
-                np.percentile(raw_log_sub, 90, axis=1) - np.percentile(raw_log_sub, 10, axis=1)
-            )
+            disp_cand = dqs_raw[keep_idx] * _compute_bio_dispersion(raw_log_sub, bio_cols, qc_cols, nonblank_cols)
             top_disp = np.argpartition(disp_cand, -n_var_cand)[-n_var_cand:]
             chosen_pos.update(top_disp.tolist())
         if ms2_map and "feature_id" in feat_df.columns:
@@ -367,7 +501,7 @@ def tokenize_extracted_assay(
         keep_idx = keep_idx[sel_pos]
         if iso_precomputed is not None:
             iso_precomputed = iso_precomputed[sel_pos]
-        del raw_areas_sub, raw_log_sub
+        del raw_areas_sub, pqn_areas_sub, raw_log_sub
 
     feat_sub = feat_df.iloc[keep_idx].reset_index(drop=True)
     n_total_feats = len(feat_df)
@@ -390,35 +524,22 @@ def tokenize_extracted_assay(
                     del sub_p
                 del raw_p
 
-    # Load enriched 4-layer run metadata if available.
-    run_meta_map: dict[str, dict[str, object]] = {}
-    meta_path = adir / "runs_metadata.parquet"
-    unit_id = adir.name
-    study_id = unit_id.split("__", 1)[0]
-    assay_id = unit_id.split("__", 1)[1] if "__" in unit_id else "assay1"
-    if meta_path.exists():
-        mdf = pd.read_parquet(meta_path)
-        for rec in mdf.to_dict(orient="records"):
-            rid = str(rec.get("run_id") or "")
-            if rid:
-                run_meta_map[rid] = rec
-                if rec.get("study_id"):
-                    study_id = str(rec["study_id"])
-                if rec.get("assay_id"):
-                    assay_id = str(rec["assay_id"])
+    # Per-run PQN removes global injection/sensitivity drift before within-study standardization.
+    areas = np.maximum(np.nan_to_num(feat_sub[area_cols].to_numpy(dtype=np.float32), nan=0.0), 0.0)  # (F, N)
+    pqn_areas = _pqn_normalize_areas(areas, ref_cols)
+    log_areas = np.log1p(pqn_areas)
 
-    # Build study-level log1p abundance matrix (F, N) and standardize per feature strictly within study.
-    areas = feat_sub[area_cols].to_numpy(dtype=np.float32)  # (F, N)
-    log_areas = np.log1p(np.maximum(areas, 0.0))
-
-    qc_cols = [
-        i
-        for i, sid in enumerate(sample_ids)
-        if str(run_meta_map.get(sid, {}).get("role", "")).lower() == "pooled_qc"
-    ]
-    ref_mat = log_areas[:, qc_cols] if len(qc_cols) >= 2 else log_areas
+    ref_mat = log_areas[:, ref_cols]
     ref_med = np.median(ref_mat, axis=1, keepdims=True)
     ref_iqr = np.percentile(ref_mat, 75, axis=1, keepdims=True) - np.percentile(ref_mat, 25, axis=1, keepdims=True)
+    if len(qc_cols) >= 2:
+        fallback_cols = bio_cols if len(bio_cols) >= 2 else nonblank_cols
+        if len(fallback_cols) >= 2:
+            zero_qc = ref_med[:, 0] <= 0.0
+            if np.any(zero_qc):
+                fb_mat = log_areas[zero_qc][:, fallback_cols]
+                ref_med[zero_qc, 0] = np.median(fb_mat, axis=1)
+                ref_iqr[zero_qc, 0] = np.percentile(fb_mat, 75, axis=1) - np.percentile(fb_mat, 25, axis=1)
     ref_scale = np.maximum(ref_iqr / 1.349, 0.25)
     norm_abund = np.clip((log_areas - ref_med) / ref_scale, -6.0, 6.0).astype(np.float32)
 
@@ -437,24 +558,15 @@ def tokenize_extracted_assay(
     iso_all = iso_precomputed if iso_precomputed is not None else _encode_isotope_adduct_features(feat_sub)
     fids_all = feat_sub["feature_id"].astype(str).tolist() if "feature_id" in feat_sub.columns else [f"F{i}" for i in range(len(feat_sub))]
 
-    # Unsupervised cohort-level P90-P10 dispersion across non-blank runs (catches subtle multi-class
-    # low-abundance biomarkers without ever touching labels, while rejecting single-run spikes).
-    nonblank_cols = [
-        i
-        for i, sid in enumerate(sample_ids)
-        if str(run_meta_map.get(sid, {}).get("role", "")).lower() != "blank"
-    ]
-    disp_mat = log_areas[:, nonblank_cols] if len(nonblank_cols) >= 4 else log_areas
-    if disp_mat.shape[1] >= 4:
-        cohort_disp = (np.percentile(disp_mat, 90, axis=1) - np.percentile(disp_mat, 10, axis=1)).astype(np.float32)
-    else:
-        cohort_disp = np.zeros(len(feat_sub), dtype=np.float32)
+    # Unsupervised biological dispersion (P90-P10 minus technical QC P90-P10 when Pooled-QCs exist).
+    cohort_disp = _compute_bio_dispersion(log_areas, bio_cols, qc_cols, nonblank_cols)
+    has_disp = bool(np.any(cohort_disp > 0.0))
     var_frac = float(max(0.0, min(0.5, variance_token_frac)))
 
     tokens_list: list[SampleFeatureTokens] = []
     for s_idx, sid in enumerate(sample_ids):
         rm = run_meta_map.get(sid, {})
-        role = str(rm.get("role") or "biological").lower()
+        role = run_roles[s_idx]
         if not include_blanks and role == "blank":
             continue
 
@@ -464,10 +576,10 @@ def tokenize_extracted_assay(
             continue
 
         # Variance-stratified selection: reserve (1 - var_frac) for top abundance backbone compounds
-        # and var_frac for highest unsupervised cohort dispersion (P90-P10) low-abundance biomarkers.
+        # and var_frac for highest QC-corrected biological dispersion (P90-P10) biomarkers.
         if detected.size > max_tokens:
-            abund_score = dqs_all[detected] * np.log1p(sample_areas[detected])
-            n_var = int(round(max_tokens * var_frac)) if disp_mat.shape[1] >= 4 else 0
+            abund_score = dqs_all[detected] * log_areas[detected, s_idx]
+            n_var = int(round(max_tokens * var_frac)) if has_disp else 0
             n_abund = max_tokens - n_var
             if n_var <= 0 or n_abund >= detected.size:
                 top_local = np.argpartition(abund_score, -max_tokens)[-max_tokens:]

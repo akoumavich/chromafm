@@ -933,7 +933,7 @@ def test_qc_standard_mix_sanitization_and_l3_backward(tmp_path: Path) -> None:
     (adir / "features.parquet").write_bytes(b"stub")
     shards = tmp_path / "_token_shards"
     shards.mkdir()
-    stem = "MSV000102336__hilic_pos_m16_d35_cmpdv2_v4"
+    stem = "MSV000102336__hilic_pos_m16_d35_cmpdv3_v4"
     toks = [
         SampleFeatureTokens(
             run_id=rid,
@@ -2059,6 +2059,97 @@ def test_jepa_continuous_ema_and_lejepa_sigreg() -> None:
     (out.jepa_pred.pow(2).sum() + sigreg_isotropic_gaussian_loss(out.sample_repr)).backward()
     assert model.jepa_predictor is not None
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.jepa_predictor.parameters())
+
+
+def test_tokenizer_pqn_batch_gain_invariance_and_qc_subtracted_dispersion(tmp_path: Path) -> None:
+    """Verify PQN removes global per-run batch gain shifts and QC subtraction demotes drifting junk."""
+    import pandas as pd
+
+    rng = np.random.default_rng(2026)
+    n_feats = 50
+    n_bio = 12
+    n_qc = 6
+    n_runs = n_bio + n_qc
+    run_ids = [f"Bio_{i:02d}" for i in range(n_bio)] + [f"Pooled_QC_{i:02d}" for i in range(n_qc)]
+    roles = ["biological"] * n_bio + ["pooled_qc"] * n_qc
+
+    # Base housekeeping intensities (features 0..43)
+    base_spec = rng.uniform(2e5, 8e5, size=(n_feats, 1)).astype(np.float32)
+    clean_areas = base_spec * rng.uniform(0.92, 1.08, size=(n_feats, n_runs)).astype(np.float32)
+
+    # Feature 44-46: Batch-drifting technical contaminants (low-mid abundance, huge drift in BOTH bio & QC!)
+    for f_drift in (44, 45, 46):
+        clean_areas[f_drift, : n_bio // 2] = 1_000.0
+        clean_areas[f_drift, n_bio // 2 : n_bio] = 180_000.0
+        clean_areas[f_drift, n_bio : n_bio + n_qc // 2] = 1_000.0
+        clean_areas[f_drift, n_bio + n_qc // 2 :] = 180_000.0
+
+    # Feature 47-48: True low-abundance biological biomarkers (strong bio fold-change, tight in Pooled-QC!)
+    clean_areas[47, : n_bio // 2] = 1_500.0
+    clean_areas[47, n_bio // 2 : n_bio] = 45_000.0
+    clean_areas[47, n_bio:] = 10_000.0 * rng.uniform(0.95, 1.05, size=n_qc)
+
+    clean_areas[48, : n_bio // 2] = 40_000.0
+    clean_areas[48, n_bio // 2 : n_bio] = 1_200.0
+    clean_areas[48, n_bio:] = 9_500.0 * rng.uniform(0.95, 1.05, size=n_qc)
+
+    # Feature 49: Biological metabolite absent in QCs (0 in QCs) — must NOT saturate all bio runs to +6.0!
+    clean_areas[49, : n_bio // 2] = 20_000.0
+    clean_areas[49, n_bio // 2 : n_bio] = 80_000.0
+    clean_areas[49, n_bio:] = 0.0
+
+    def _write_assay(dir_p: Path, area_mat: np.ndarray) -> None:
+        dir_p.mkdir(parents=True, exist_ok=True)
+        rows: dict[str, object] = {
+            "feature_id": [f"F{i:03d}" for i in range(n_feats)],
+            "mz": np.linspace(150.0, 850.0, n_feats),
+            "rt_sec": np.linspace(40.0, 700.0, n_feats),
+            "dqs": np.full(n_feats, 0.90, dtype=np.float32),
+            "group_id": [f"G{i:03d}" for i in range(n_feats)],
+            "adduct": ["[M+H]+"] * n_feats,
+        }
+        for j, rid in enumerate(run_ids):
+            rows[f"datafile:{rid}:area"] = area_mat[:, j]
+        pd.DataFrame(rows).to_parquet(dir_p / "features.parquet", index=False)
+        pd.DataFrame(
+            [{"run_id": rid, "study_id": "ST_PQN", "assay_id": "rp_pos", "role": r} for rid, r in zip(run_ids, roles)]
+        ).to_parquet(dir_p / "runs_metadata.parquet", index=False)
+
+    # 1. Clean assay vs severely batch-gain-shifted assay (0.25x in batch 1, 4.0x in batch 2)
+    dir_clean = tmp_path / "ST_PQN_CLEAN__rp_pos"
+    dir_shift = tmp_path / "ST_PQN_SHIFT__rp_pos"
+    gains = np.array(
+        [0.25] * (n_bio // 2) + [4.0] * (n_bio // 2) + [0.3] * (n_qc // 2) + [3.5] * (n_qc // 2),
+        dtype=np.float32,
+    )
+    shifted_areas = clean_areas * gains[None, :]
+    _write_assay(dir_clean, clean_areas)
+    _write_assay(dir_shift, shifted_areas)
+
+    # Full token set: PQN must make normalized_abundance invariant to the 16x batch sensitivity shift!
+    toks_clean = tokenize_extracted_assay(dir_clean, max_tokens=64, min_dqs=0.35)
+    toks_shift = tokenize_extracted_assay(dir_shift, max_tokens=64, min_dqs=0.35)
+    assert len(toks_clean) == len(toks_shift) == n_runs
+    for tc, ts in zip(toks_clean, toks_shift):
+        assert tc.feature_ids == ts.feature_ids
+        assert np.allclose(tc.normalized_abundance, ts.normalized_abundance, atol=1e-2), (
+            f"PQN failed to remove batch gain shift for {tc.run_id}: "
+            f"max_diff={np.max(np.abs(tc.normalized_abundance - ts.normalized_abundance)):.4f}"
+        )
+
+    # Zero-QC feature F049 must retain distinct bio levels rather than saturating to +6.0 everywhere
+    f49_idx = toks_clean[0].feature_ids.index("F049")
+    f49_lo = float(toks_clean[0].normalized_abundance[f49_idx])
+    f49_hi = float(toks_clean[n_bio - 1].normalized_abundance[f49_idx])
+    assert f49_hi > f49_lo + 0.5 and f49_lo < 5.5
+
+    # 2. Budget-constrained selection (max_tokens=16 -> 12 abundance + 4 variance slots):
+    # True low-abundance biomarkers F047 & F048 MUST beat batch-drifting contaminants F044..F046!
+    toks_sel = tokenize_extracted_assay(dir_shift, max_tokens=16, min_dqs=0.35, variance_token_frac=0.25)
+    fids_bio0 = set(toks_sel[0].feature_ids or [])
+    assert "F047" in fids_bio0 and "F048" in fids_bio0
+    assert "F044" not in fids_bio0 and "F045" not in fids_bio0 and "F046" not in fids_bio0
+
 
 
 
