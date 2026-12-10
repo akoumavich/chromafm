@@ -111,17 +111,19 @@ def main() -> None:
         n_prof = sum(1 for r in runs if r.was_profile)
 
         t1 = time.perf_counter()
-        res = extract_study(
+        ext = extract_study(
             runs,
             study_id=uid,
             max_workers=args.workers,
             min_dqs=0.25,
-            generate_overlays=False,
+            keep_audit_overlays=False,
         )
         ext_sec = time.perf_counter() - t1
 
-        dqs_vals = [f.dqs for f in res.features]
-        n_ms2_linked = sum(1 for f in res.features if f.consensus_ms2 is not None)
+        feats = ext.result.features
+        met = ext.result.metrology
+        dqs_vals = [f.dqs for f in feats]
+        n_ms2_linked = len(ext.paired_ms2)
         summary = {
             "category": label,
             "unit_id": uid,
@@ -131,13 +133,14 @@ def main() -> None:
             "extract_sec": round(ext_sec, 2),
             "was_profile_runs": n_prof,
             "raw_ms2_spectra": total_ms2,
-            "sigma_mz_ppm": round(res.metrology.mass_error_ppm_median, 2),
-            "noise_mad": round(res.metrology.noise_mad, 1),
-            "fwhm_sec": round(res.metrology.median_fwhm_sec, 2),
-            "n_features": len(res.features),
+            "sigma_mz_ppm": round(met.mass_error_ppm_median, 2),
+            "noise_mad": round(met.noise_mad, 1),
+            "fwhm_sec": round(met.median_fwhm_sec, 2),
+            "n_features": len(feats),
+            "n_compound_groups": len(ext.groups),
             "dqs_median": round(float(np.median(dqs_vals)), 3) if dqs_vals else 0.0,
             "ms2_attached_features": n_ms2_linked,
-            "ms2_attach_pct": round(100.0 * n_ms2_linked / max(1, len(res.features)), 1),
+            "ms2_attach_pct": round(100.0 * n_ms2_linked / max(1, len(feats)), 1),
         }
         results.append(summary)
         print(f"  [OK] {json.dumps(summary)}", flush=True)
