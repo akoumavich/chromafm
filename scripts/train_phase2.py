@@ -582,10 +582,22 @@ def main() -> None:
     parser.add_argument(
         "--l7-mode",
         default="dino",
-        choices=["dino", "infonce", "off"],
-        help="Self-supervised chemical-crop L7 mode: 'dino' (dIon EMA teacher + Sinkhorn-Knopp), 'infonce', or 'off'.",
+        choices=["dino", "jepa", "infonce", "off"],
+        help="Self-supervised chemical-crop L7 mode: 'dino', 'jepa' (I-JEPA/BYOL continuous EMA + cross-tech teacher), 'infonce', or 'off'.",
     )
     parser.add_argument("--l7-every", type=int, default=2, help="Run L7 chemical-crop pass every N steps (0=disable).")
+    parser.add_argument(
+        "--coral-weight",
+        type=float,
+        default=1.0,
+        help="Weight for L5c within-study same-matrix cross-assay CORAL centroid alignment.",
+    )
+    parser.add_argument(
+        "--sigreg-weight",
+        type=float,
+        default=-1.0,
+        help="LeJEPA SIGReg isotropic Gaussianity weight on pre-L2 sample_repr (-1 = auto: 1.0 for jepa, 0.0 otherwise).",
+    )
     parser.add_argument(
         "--dino-prototypes",
         type=int,
@@ -760,6 +772,7 @@ def main() -> None:
     l7_mode = "off" if (args.no_disjoint_views or args.l7_every <= 0) else str(args.l7_mode)
     cfg.n_pool_queries = max(1, int(args.n_pool_queries))
     cfg.dino_prototypes = max(16, int(args.dino_prototypes)) if l7_mode == "dino" else 0
+    cfg.use_jepa_predictor = l7_mode == "jepa"
     cfg.backbone_type = str(args.backbone)
     cfg.n_inducing = max(8, int(args.n_inducing))
     cfg.isab_final_sab_layers = max(0, int(args.isab_final_sab_layers)) if cfg.backbone_type == "hybrid_isab" else 0
@@ -819,7 +832,7 @@ def main() -> None:
             return torch.compile(_call, dynamic=False)
 
         compile_lens = {padded_m}
-        if l7_mode == "dino" and padded_m >= 16:
+        if l7_mode in ("dino", "jepa") and padded_m >= 16:
             compile_lens.add(_dion_crop_len(padded_m))
         elif l7_mode == "infonce" and padded_m >= 16:
             compile_lens.add(_disjoint_half_len(padded_m))
@@ -840,7 +853,7 @@ def main() -> None:
     teacher_model: ChromaFMModel | None = None
     teacher_params: list[torch.Tensor] = []
     student_params: list[torch.Tensor] = []
-    if l7_mode == "dino":
+    if l7_mode in ("dino", "jepa"):
         teacher_model = ChromaFMModel(cfg).to(device)
         teacher_model.load_state_dict(raw_model.state_dict())
         teacher_model.eval()
@@ -855,13 +868,29 @@ def main() -> None:
     torch.manual_seed(args.seed + rank)
     np.random.seed(args.seed + rank)
 
-    # Keep effective per-step DINO weight constant at 0.40 regardless of --l7-every (1 -> 0.40, 2 -> 0.80)
-    eff_l7_weight = min(1.20, 0.40 * float(max(1, args.l7_every))) if l7_mode != "off" else 0.0
+    # Keep effective per-step L7 weight constant regardless of --l7-every (dino: 0.40/step, jepa: 0.80/step)
+    if l7_mode == "jepa":
+        eff_l7_weight = min(2.0, 0.80 * float(max(1, args.l7_every)))
+    elif l7_mode != "off":
+        eff_l7_weight = min(1.20, 0.40 * float(max(1, args.l7_every)))
+    else:
+        eff_l7_weight = 0.0
+    eff_sigreg = (1.0 if l7_mode == "jepa" else 0.0) if float(args.sigreg_weight) < 0.0 else float(args.sigreg_weight)
+    eff_l3_anchors = 1024 if train_m >= 1500 else 512
     loss_weights = LossWeights(
         mvc_abundance=max(0.0, float(args.mvc_weight)),
         study_adversary=0.12 if args.grl_max > 0.0 else 0.0,
+        method_coral=max(0.0, float(args.coral_weight)),
         disjoint_view=eff_l7_weight,
+        sigreg=eff_sigreg,
+        l3_max_anchors=eff_l3_anchors,
     )
+    if is_main and l7_mode == "jepa":
+        print(
+            f"  [jepa] eff_l7_weight={eff_l7_weight:.2f} | sigreg={eff_sigreg:.2f} | "
+            f"coral={loss_weights.method_coral:.2f} | l3_anchors={eff_l3_anchors}",
+            flush=True,
+        )
     criterion = ChromaFMMultiTaskLoss(loss_weights, dino_queue_size=max(0, int(args.dino_queue_size)))
     adam_kwargs: dict[str, object] = {"lr": args.lr, "weight_decay": args.weight_decay, "betas": (0.9, 0.95)}
     if device.type == "cuda":
@@ -949,6 +978,7 @@ def main() -> None:
                 and batch_dev["mz"].shape[1] >= 16
             )
             use_dino_step = run_l7_step and l7_mode == "dino"
+            use_jepa_step = run_l7_step and l7_mode == "jepa"
             with sync_ctx:
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                     out = model(
@@ -971,6 +1001,7 @@ def main() -> None:
                         ms2_tok_idx=batch_dev["ms2_tok_idx"] if has_ms2 else None,
                         compute_ms2=has_ms2,
                         compute_dino=use_dino_step,
+                        compute_jepa=use_jepa_step,
                     )
                     h_view_a: torch.Tensor | None = None
                     h_view_b: torch.Tensor | None = None
@@ -980,8 +1011,10 @@ def main() -> None:
                     dino_s_b: torch.Tensor | None = None
                     dino_t_log: torch.Tensor | None = None
                     dino_t_h: torch.Tensor | None = None
+                    jepa_p_a: torch.Tensor | None = None
+                    jepa_p_b: torch.Tensor | None = None
                     if run_l7_step:
-                        if l7_mode == "dino" and teacher_model is not None:
+                        if l7_mode in ("dino", "jepa") and teacher_model is not None:
                             # Clean full-run EMA teacher (no_grad, eval mode -> zero pool dropout, unmasked)
                             with torch.no_grad():
                                 t_out = teacher_model(
@@ -1001,7 +1034,8 @@ def main() -> None:
                                     grl_lambda=0.0,
                                     all_valid=all_valid,
                                     compute_ms2=False,
-                                    compute_dino=True,
+                                    compute_dino=(l7_mode == "dino"),
+                                    compute_jepa=False,
                                 )
                                 dino_t_log = t_out.dino_logits
                                 dino_t_h = t_out.sample_embedding
@@ -1028,6 +1062,7 @@ def main() -> None:
                             all_valid=v_all_valid,
                             compute_ms2=False,
                             compute_dino=use_dino_step,
+                            compute_jepa=use_jepa_step,
                             update_center=False,
                         )
                         h_view_a, h_view_b = v_out.sample_embedding.chunk(2, dim=0)
@@ -1035,6 +1070,8 @@ def main() -> None:
                             r_view_a, r_view_b = v_out.sample_repr.chunk(2, dim=0)
                         if l7_mode == "dino" and v_out.dino_logits is not None:
                             dino_s_a, dino_s_b = v_out.dino_logits.chunk(2, dim=0)
+                        if l7_mode == "jepa" and v_out.jepa_pred is not None:
+                            jepa_p_a, jepa_p_b = v_out.jepa_pred.chunk(2, dim=0)
 
                     loss, m_dict = criterion(
                         out,
@@ -1060,6 +1097,8 @@ def main() -> None:
                         dino_teacher_logits=dino_t_log,
                         dino_teacher_h=dino_t_h,
                         dino_teacher_temp=dino_t_temp,
+                        jepa_pred_a=jepa_p_a,
+                        jepa_pred_b=jepa_p_b,
                         polarity_id=batch_dev["polarity_id"],
                         chrom_id=batch_dev["chrom_id"],
                         matrix_int_ids=batch_dev.get("matrix_int_ids"),

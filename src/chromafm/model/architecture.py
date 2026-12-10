@@ -44,6 +44,7 @@ class ChromaFMConfig:
     n_inducing: int = 64
     isab_final_sab: bool = False
     isab_final_sab_layers: int = 0
+    use_jepa_predictor: bool = False
 
     @classmethod
     def preset(
@@ -91,6 +92,7 @@ class ChromaFMOutput:
     pred_mvc_abundance: torch.Tensor | None = None  # (N_masked,), scGPT-style sample-bottleneck masked abundance pred
     mvc_batch_idx: torch.Tensor | None = None  # (N_masked,), batch indices of active masked tokens
     mvc_tok_idx: torch.Tensor | None = None  # (N_masked,), token indices of active masked tokens
+    jepa_pred: torch.Tensor | None = None  # (B, D), L2-normalized I-JEPA/BYOL continuous EMA predictor output
 
 
 class _GradientReversalFn(torch.autograd.Function):
@@ -597,6 +599,16 @@ class ChromaFMModel(nn.Module):
         self.dino_head: DINOHead | None = (
             DINOHead(d, out_dim=int(cfg.dino_prototypes)) if int(cfg.dino_prototypes) > 0 else None
         )
+        self.jepa_predictor: nn.Module | None = (
+            nn.Sequential(
+                nn.Linear(d, 2 * d),
+                RMSNorm(2 * d),
+                nn.SiLU(),
+                nn.Linear(2 * d, d),
+            )
+            if bool(cfg.use_jepa_predictor)
+            else None
+        )
 
     def encode_backbone(
         self,
@@ -775,6 +787,7 @@ class ChromaFMModel(nn.Module):
         ms2_tok_idx: torch.Tensor | None = None,
         compute_ms2: bool = True,
         compute_dino: bool = True,
+        compute_jepa: bool = False,
         update_center: bool = True,
     ) -> ChromaFMOutput:
         if all_valid is None:
@@ -852,6 +865,11 @@ class ChromaFMModel(nn.Module):
 
         dino_in = h_centered if self.cfg.use_contrastive_proj else h_bio
         dino_logits = self.dino_head(dino_in) if (compute_dino and self.dino_head is not None) else None
+        jepa_pred = (
+            F.normalize(self.jepa_predictor(h_centered), p=2, dim=-1)
+            if (compute_jepa and self.jepa_predictor is not None)
+            else None
+        )
 
         return ChromaFMOutput(
             feature_embeddings=z_feat,
@@ -867,4 +885,5 @@ class ChromaFMModel(nn.Module):
             pred_mvc_abundance=pred_mvc,
             mvc_batch_idx=mvc_b_idx,
             mvc_tok_idx=mvc_t_idx,
+            jepa_pred=jepa_pred,
         )

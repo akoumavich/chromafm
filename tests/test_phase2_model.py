@@ -1967,6 +1967,101 @@ def test_hybrid_isab_multi_sab_and_dino_sinkhorn_queue() -> None:
     assert float(vb_ab.abs().max()) <= 5.01
 
 
+def test_jepa_continuous_ema_and_lejepa_sigreg() -> None:
+    """Verify I-JEPA continuous EMA loss (with cross-technical swaps) and LeJEPA SIGReg."""
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+    from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
+    from chromafm.model.losses import jepa_continuous_ema_loss, sigreg_isotropic_gaussian_loss
+
+    torch.manual_seed(13)
+    # 1. SIGReg must heavily penalize off-center / collapsed embeddings vs isotropic N(0, I)
+    x_iso = torch.randn(64, 32)
+    x_shifted = x_iso + 2.5
+    x_collapsed = torch.randn(64, 1).expand(64, 32).clone()
+    s_iso = float(sigreg_isotropic_gaussian_loss(x_iso, n_slices=64))
+    s_shift = float(sigreg_isotropic_gaussian_loss(x_shifted, n_slices=64))
+    s_coll = float(sigreg_isotropic_gaussian_loss(x_collapsed, n_slices=64))
+    assert s_iso < 0.15
+    assert s_shift > s_iso * 5.0
+    assert s_coll > s_iso * 3.0
+
+    # 2. Cross-technical EMA teacher swap respects same-matrix boundary (never swaps CSF onto Plasma!)
+    # Sample 0 (assay 0, bio 0, matrix 0) and Sample 1 (assay 1, bio 0, matrix 0) -> valid same-matrix twin
+    # Sample 2 (assay 0, bio 1, matrix 0) and Sample 3 (assay 1, bio 1, matrix 1) -> cross-tissue, MUST NOT swap!
+    t_h = F.normalize(
+        torch.tensor(
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        ),
+        dim=-1,
+    )
+    # Predictions aligned with: row 0 -> partner row 1, row 1 -> partner row 0, row 2 -> self row 2, row 3 -> self row 3
+    pred = F.normalize(
+        torch.tensor(
+            [
+                [0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            requires_grad=True,
+        ),
+        dim=-1,
+    )
+    loss_ct = jepa_continuous_ema_loss(
+        [pred],
+        t_h,
+        study_int_ids=torch.tensor([0, 0, 0, 0]),
+        assay_int_ids=torch.tensor([0, 1, 0, 1]),
+        biospecimen_int_ids=torch.tensor([0, 0, 1, 1]),
+        is_pooled_qc=torch.tensor([False, False, False, False]),
+        matrix_int_ids=torch.tensor([0, 0, 0, 1]),
+        cross_tech_prob=1.0,
+    )
+    # Exact 0.0 because rows 0<->1 swapped and rows 2,3 did NOT swap across different matrices!
+    assert float(loss_ct.item()) < 1e-5
+    loss_ct.backward()
+
+    # 3. Model jepa_predictor forward & grad flow
+    cfg = ChromaFMConfig.preset("tiny", ms2_embed_dim=16, n_studies_adv=8, iso_dim=12)
+    cfg.backbone_type = "hybrid_isab"
+    cfg.n_inducing = 16
+    cfg.isab_final_sab = True
+    cfg.isab_final_sab_layers = 2
+    cfg.dino_prototypes = 0
+    cfg.use_jepa_predictor = True
+    model = ChromaFMModel(cfg)
+    b, m = 4, 24
+    out = model(
+        mz=torch.linspace(100.0, 900.0, m).unsqueeze(0).repeat(b, 1),
+        kmd=torch.zeros(b, m),
+        relative_rt=torch.linspace(0.05, 0.95, m).unsqueeze(0).repeat(b, 1),
+        abundance=torch.randn(b, m),
+        dqs=torch.ones(b, m),
+        eic_patches=torch.ones(b, m, 32) / 32.0,
+        iso_features=torch.zeros(b, m, 12),
+        token_mask=torch.ones(b, m, dtype=torch.bool),
+        analyzer_id=torch.ones(b, dtype=torch.long),
+        polarity_id=torch.ones(b, dtype=torch.long),
+        chrom_id=torch.ones(b, dtype=torch.long),
+        compute_ms2=False,
+        compute_dino=False,
+        compute_jepa=True,
+    )
+    assert out.dino_logits is None
+    assert out.jepa_pred is not None and out.jepa_pred.shape == (b, cfg.d_model)
+    assert torch.allclose(out.jepa_pred.norm(dim=-1), torch.ones(b), atol=1e-5)
+    (out.jepa_pred.pow(2).sum() + sigreg_isotropic_gaussian_loss(out.sample_repr)).backward()
+    assert model.jepa_predictor is not None
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.jepa_predictor.parameters())
+
+
+
 
 
 

@@ -37,7 +37,9 @@ class LossWeights:
     within_study_phenotype: float = 1.0
     disjoint_view: float = 0.40
     anticollapse: float = 0.65
+    sigreg: float = 0.0
     temperature: float = 0.10
+    l3_max_anchors: int = 512
 
 
 def masked_abundance_loss(
@@ -671,6 +673,123 @@ def koleo_sample_loss(
     return (-torch.log(min_dist.clamp(min=eps)) + 0.5 * math.log(2.0)).clamp(min=0.0).mean()
 
 
+def sigreg_isotropic_gaussian_loss(
+    sample_repr: torch.Tensor | None,
+    *,
+    n_slices: int = 64,
+    n_knots: int = 17,
+    t_max: float = 3.0,
+) -> torch.Tensor:
+    """LeJEPA SIGReg (Epps-Pulley 1D sliced characteristic-function isotropic Gaussian regularizer).
+
+    Operates on pre-L2-normalized RMSNorm `sample_repr` `(B, D)` so vectors are gently centered at
+    the origin (`Im(ECF) -> 0`) with isotropic unit-variance Gaussian marginals (`Re(ECF) -> exp(-t^2/2)`),
+    eliminating off-center cone bias and rank collapse without any norm-division shock.
+    """
+    if sample_repr is None or sample_repr.shape[0] < 4:
+        return sample_repr.sum() * 0.0 if sample_repr is not None else torch.tensor(0.0)
+
+    x_loc = sample_repr.float()
+    d = int(x_loc.shape[-1])
+    dev = x_loc.device
+    # Draw P random unit directions on S^{D-1} (synchronized across DDP ranks via rank-0 broadcast)
+    proj_dirs = F.normalize(torch.randn((d, n_slices), device=dev, dtype=torch.float32), p=2, dim=0)
+    use_ddp = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+    if use_ddp:
+        dist.broadcast(proj_dirs, src=0)
+    z_loc = x_loc @ proj_dirs  # (B, P)
+    if use_ddp:
+        ws = dist.get_world_size()
+        rank = dist.get_rank()
+        z_g = [torch.empty_like(z_loc) for _ in range(ws)]
+        with torch.no_grad():
+            dist.all_gather(z_g, z_loc.detach())
+        z_g[rank] = z_loc
+        z_all = torch.cat(z_g, dim=0)
+    else:
+        z_all = z_loc
+
+    t_knots = torch.linspace(0.0, float(t_max), int(n_knots), device=dev, dtype=torch.float32)
+    dt = float(t_max) / float(max(int(n_knots) - 1, 1))
+    trap_w = torch.full_like(t_knots, dt)
+    trap_w[0] = 0.5 * dt
+    trap_w[-1] = 0.5 * dt
+    phi0 = torch.exp(-0.5 * t_knots.pow(2))  # (T,)
+    w = phi0 * trap_w  # (T,)
+
+    angles = z_all.unsqueeze(-1) * t_knots.view(1, 1, -1)  # (N, P, T)
+    ecf_re = torch.cos(angles).mean(dim=0)  # (P, T)
+    ecf_im = torch.sin(angles).mean(dim=0)  # (P, T)
+    err = (ecf_re - phi0.view(1, -1)).pow(2) + ecf_im.pow(2)  # (P, T)
+    return (err * w.view(1, -1)).sum(dim=-1).mean().to(dtype=sample_repr.dtype)
+
+
+def jepa_continuous_ema_loss(
+    pred_views: list[torch.Tensor],
+    teacher_h: torch.Tensor,
+    *,
+    study_int_ids: torch.Tensor | None = None,
+    assay_int_ids: torch.Tensor | None = None,
+    biospecimen_int_ids: torch.Tensor | None = None,
+    is_pooled_qc: torch.Tensor | None = None,
+    matrix_int_ids: torch.Tensor | None = None,
+    cross_tech_prob: float = 0.50,
+) -> torch.Tensor:
+    """L7-JEPA: Continuous EMA latent prediction (I-JEPA / BYOL) with cross-technical teacher targets.
+
+    Student predicts clean full-spectrum EMA teacher `sg(h_teacher)` directly in continuous `h_bio`
+    space via spherical MSE `2 - 2 cos(pred, target)` — zero discrete prototypes, zero Sinkhorn
+    batch-size sensitivity, and strictly decreasing loss. When a sample has a same-study, same-matrix
+    multi-method twin or Pooled-QC replicate in the batch, swaps the EMA teacher target to its
+    technical partner with probability `cross_tech_prob` to reinforce cross-method invariance.
+    """
+    if not pred_views:
+        return teacher_h.sum() * 0.0
+
+    t_h = F.normalize(teacher_h.detach().float(), p=2, dim=-1)
+    target_h = t_h
+    b = int(t_h.shape[0])
+    dev = t_h.device
+
+    if (
+        cross_tech_prob > 0.0
+        and b >= 2
+        and study_int_ids is not None
+        and assay_int_ids is not None
+        and biospecimen_int_ids is not None
+        and is_pooled_qc is not None
+    ):
+        eye = torch.eye(b, dtype=torch.bool, device=dev)
+        same_study = study_int_ids[:, None] == study_int_ids[None, :]
+        diff_assay = assay_int_ids[:, None] != assay_int_ids[None, :]
+        valid_bio = biospecimen_int_ids >= 0
+        same_bio = (
+            same_study
+            & diff_assay
+            & valid_bio[:, None]
+            & valid_bio[None, :]
+            & (biospecimen_int_ids[:, None] == biospecimen_int_ids[None, :])
+        )
+        if matrix_int_ids is not None:
+            known_m = matrix_int_ids >= 0
+            diff_matrix = known_m[:, None] & known_m[None, :] & (matrix_int_ids[:, None] != matrix_int_ids[None, :])
+            same_bio = same_bio & (~diff_matrix)
+        qc_partner = same_study & is_pooled_qc[:, None] & is_pooled_qc[None, :] & (~eye)
+        partner_mask = same_bio | qc_partner
+        has_partner = partner_mask.any(dim=1)
+        if bool(has_partner.any()):
+            partner_sum = partner_mask.float() @ t_h
+            partner_mean = F.normalize(partner_sum, p=2, dim=-1)
+            do_swap = has_partner & (torch.rand(b, device=dev) < float(cross_tech_prob))
+            target_h = torch.where(do_swap.unsqueeze(-1), partner_mean, t_h)
+
+    losses: list[torch.Tensor] = []
+    for p_v in pred_views:
+        p_norm = F.normalize(p_v.float(), p=2, dim=-1)
+        losses.append((2.0 - 2.0 * (p_norm * target_h).sum(dim=-1)).mean())
+    return torch.stack(losses).mean().to(dtype=pred_views[0].dtype)
+
+
 def sample_embedding_anticollapse_loss(
     sample_embeddings: torch.Tensor,
     study_int_ids: torch.Tensor,
@@ -683,6 +802,7 @@ def sample_embedding_anticollapse_loss(
     var_weight: float = 0.0,
     cone_hinge_weight: float = 2.0,
     repr_center_weight: float = 0.0,
+    sigreg_weight: float = 0.0,
 ) -> torch.Tensor:
     """Clean DINOv2 + VICReg sample-space regularizer: covariance + variance floor + 1-NN KoLeo + pre-L2 centering.
 
@@ -737,12 +857,19 @@ def sample_embedding_anticollapse_loss(
     else:
         repr_center_loss = h.sum() * 0.0
 
+    # 5. Optional LeJEPA SIGReg (Epps-Pulley sliced isotropic Gaussianity on pre-L2 sample_repr)
+    if sigreg_weight > 0.0 and sample_repr is not None:
+        sigreg_loss = sigreg_isotropic_gaussian_loss(sample_repr).float()
+    else:
+        sigreg_loss = h.sum() * 0.0
+
     return (
         cov_weight * cov_loss
         + var_weight * var_loss
         + koleo_weight * koleo_loss
         + cone_hinge_weight * cone_loss
         + repr_center_weight * repr_center_loss
+        + sigreg_weight * sigreg_loss
     )
 
 
@@ -944,6 +1071,8 @@ class ChromaFMMultiTaskLoss(nn.Module):
         dino_teacher_logits: torch.Tensor | None = None,
         dino_teacher_h: torch.Tensor | None = None,
         dino_teacher_temp: float = 0.05,
+        jepa_pred_a: torch.Tensor | None = None,
+        jepa_pred_b: torch.Tensor | None = None,
         polarity_id: torch.Tensor | None = None,
         chrom_id: torch.Tensor | None = None,
         matrix_int_ids: torch.Tensor | None = None,
@@ -980,6 +1109,7 @@ class ChromaFMMultiTaskLoss(nn.Module):
             token_mask,
             mz=mz,
             temperature=self.w.temperature,
+            max_anchors=max(128, int(self.w.l3_max_anchors)),
         )
         # SimCLR / DINOv2 projection-head separation: balance L4 evenly (50/50) across z_proj and h_bio
         # while strictly restricting technical invariance (L4 + L5c CORAL) to same-matrix assay pairs.
@@ -1039,6 +1169,21 @@ class ChromaFMMultiTaskLoss(nn.Module):
         )
         if h_view_a is not None and h_view_b is not None:
             if (
+                jepa_pred_a is not None
+                and jepa_pred_b is not None
+                and dino_teacher_h is not None
+            ):
+                l_view = jepa_continuous_ema_loss(
+                    [jepa_pred_a, jepa_pred_b],
+                    dino_teacher_h,
+                    study_int_ids=study_int_ids,
+                    assay_int_ids=assay_int_ids,
+                    biospecimen_int_ids=biospecimen_int_ids,
+                    is_pooled_qc=is_pooled_qc,
+                    matrix_int_ids=matrix_int_ids,
+                    cross_tech_prob=0.50,
+                )
+            elif (
                 dino_teacher_logits is not None
                 and dino_student_logits_a is not None
                 and dino_student_logits_b is not None
@@ -1074,10 +1219,17 @@ class ChromaFMMultiTaskLoss(nn.Module):
         # Always compute anticollapse on the B genuinely distinct runs (never dilute cov_loss by
         # concatenating 3x near-duplicate crop copies [h_bio, h_view_a, h_view_b] on L7 steps!).
         l_reg = sample_embedding_anticollapse_loss(
-            out.sample_embedding, study_int_ids, biospecimen_int_ids, is_pooled_qc, sample_repr=out.sample_repr
+            out.sample_embedding,
+            study_int_ids,
+            biospecimen_int_ids,
+            is_pooled_qc,
+            sample_repr=out.sample_repr,
+            sigreg_weight=float(self.w.sigreg),
         )
         if out.dino_logits is not None:
             l_view = l_view + out.dino_logits.sum() * 0.0
+        if out.jepa_pred is not None:
+            l_view = l_view + out.jepa_pred.sum() * 0.0
 
         total = (
             self.w.masked_abundance * l_abund
