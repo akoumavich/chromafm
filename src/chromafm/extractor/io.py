@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import base64
 import gzip
+import io
 import re
 import zlib
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from lxml import etree
@@ -952,4 +954,315 @@ def write_mzml(run: MS1Run, output_path: Path | str, *, compress: bool = True) -
 
     lines.extend(["    </spectrumList>", "  </run>", "</mzML>"])
     out.write_text("\n".join(lines), encoding="utf-8")
+    return out
+
+
+def _looks_like_profile_scan(mz: np.ndarray, intensity: np.ndarray) -> bool:
+    """Fast heuristic detecting profile-mode scans (zero-padded baseline or dense uniform m/z grid)."""
+    n = mz.size
+    if n < 500:
+        return False
+    # Zero-intensity padding is a definitive signature of profile spectra in mzML/Parquet exports.
+    if float(np.mean(intensity <= 0.0)) > 0.05:
+        return True
+    if n >= 3000:
+        dmz = np.diff(mz)
+        if dmz.size > 0 and float(np.mean(dmz < 0.005)) > 0.35:
+            return True
+    return False
+
+
+def _parse_iso_timestamp(ts: Any) -> datetime | None:
+    if ts is None:
+        return None
+    s = str(ts).strip()
+    if not s or s.lower() in {"nan", "none", "nat", "-infinity", "infinity"}:
+        return None
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def read_parquet_run(
+    source: Path | str | bytes | io.BytesIO,
+    *,
+    run_id: str | None = None,
+    load_ms2: bool = True,
+    min_intensity: float = 0.0,
+    is_profile_hint: bool | None = None,
+    polarity: str = "unknown",
+    instrument_model: str = "unknown",
+    mass_analyzer: str = "unknown",
+    start_timestamp: datetime | str | None = None,
+    role: InjectionRole | None = None,
+    dilution_factor: float | None = None,
+) -> MS1Run:
+    """Read a ZSTD Parquet LC-MS run (`corpus-v0.4.0` v0.1.0 or v0.2.0 schema) directly into an MS1Run.
+
+    Supports both:
+      - `subset-v0.1.0` schema (MS1-only, no `ms_level` column)
+      - `subset-v0.2.0` schema (MS1 + DDA/DIA MS2 with `ms_level`, `precursor_mz`, `precursor_charge`)
+
+    Automatically centroids profile-mode scans via `_centroid_profile_scan`, removes zero/negative
+    intensities, sorts centroids by ascending m/z, and orders MS1 scans by ascending `rt_s`.
+    """
+    import pyarrow.parquet as pq
+
+    filepath: Path | None = None
+    if isinstance(source, (bytes, bytearray)):
+        pf = pq.ParquetFile(io.BytesIO(source))
+    elif isinstance(source, io.BytesIO):
+        source.seek(0)
+        pf = pq.ParquetFile(source)
+    else:
+        filepath = Path(source)
+        pf = pq.ParquetFile(filepath)
+
+    avail = set(pf.schema_arrow.names)
+    cols = [c for c in ("scan_id", "ms_level", "precursor_mz", "rt_s", "rt", "rt_unit", "mz_array", "intensity_array") if c in avail]
+    table = pf.read(columns=cols)
+
+    n_rows = table.num_rows
+    if n_rows == 0:
+        rid = run_id or (filepath.stem if filepath is not None else "empty_run")
+        inferred_role, inferred_dil = infer_injection_role(rid)
+        return MS1Run(
+            run_id=rid,
+            filepath=filepath,
+            scan_rts_sec=np.empty(0, dtype=np.float64),
+            scan_offsets=np.zeros(1, dtype=np.int64),
+            mz=np.empty(0, dtype=np.float64),
+            intensity=np.empty(0, dtype=np.float32),
+            polarity=polarity,
+            instrument_model=instrument_model,
+            mass_analyzer=mass_analyzer,
+            start_timestamp=start_timestamp if isinstance(start_timestamp, datetime) else _parse_iso_timestamp(start_timestamp),
+            role=role or inferred_role,
+            dilution_factor=dilution_factor if dilution_factor is not None else inferred_dil,
+        )
+
+    scan_ids = table["scan_id"].to_numpy(zero_copy_only=False) if "scan_id" in avail else np.arange(1, n_rows + 1, dtype=np.int32)
+    ms_levels = table["ms_level"].to_numpy(zero_copy_only=False) if "ms_level" in avail else np.ones(n_rows, dtype=np.uint8)
+    prec_mzs = table["precursor_mz"].to_numpy(zero_copy_only=False) if "precursor_mz" in avail else None
+
+    if "rt_s" in avail:
+        rt_sec = np.asarray(table["rt_s"].to_numpy(zero_copy_only=False), dtype=np.float64)
+    elif "rt" in avail:
+        rt_sec = np.asarray(table["rt"].to_numpy(zero_copy_only=False), dtype=np.float64)
+        if "rt_unit" in avail:
+            units = table["rt_unit"].to_pylist()
+            if units and any(str(u).lower().startswith("min") for u in units[:5]):
+                rt_sec = rt_sec * 60.0
+    else:
+        rt_sec = np.arange(n_rows, dtype=np.float64)
+
+    mz_list_arr = table["mz_array"].combine_chunks()
+    int_list_arr = table["intensity_array"].combine_chunks()
+    mz_all_vals = np.asarray(mz_list_arr.values.to_numpy(zero_copy_only=False), dtype=np.float64)
+    int_all_vals = np.asarray(int_list_arr.values.to_numpy(zero_copy_only=False), dtype=np.float32)
+    mz_offs = np.asarray(mz_list_arr.offsets.to_numpy(zero_copy_only=False), dtype=np.int64)
+    int_offs = np.asarray(int_list_arr.offsets.to_numpy(zero_copy_only=False), dtype=np.int64)
+
+    rts_list: list[float] = []
+    mz_chunks: list[np.ndarray] = []
+    int_chunks: list[np.ndarray] = []
+    ms2_spectra: list[MS2Spectrum] = []
+    was_profile = bool(is_profile_hint) if is_profile_hint is not None else False
+    profile_checked = is_profile_hint is not None
+
+    for i in range(n_rows):
+        lvl = int(ms_levels[i])
+        if lvl != 1 and (not load_ms2 or lvl != 2):
+            continue
+        rt_i = float(rt_sec[i])
+        if not np.isfinite(rt_i):
+            continue
+
+        m0, m1 = int(mz_offs[i]), int(mz_offs[i + 1])
+        i0, i1 = int(int_offs[i]), int(int_offs[i + 1])
+        n_pts = min(m1 - m0, i1 - i0)
+        if n_pts <= 0:
+            if lvl == 1:
+                rts_list.append(rt_i)
+                mz_chunks.append(np.empty(0, dtype=np.float64))
+                int_chunks.append(np.empty(0, dtype=np.float32))
+            continue
+
+        mz_arr = mz_all_vals[m0 : m0 + n_pts]
+        int_arr = int_all_vals[i0 : i0 + n_pts]
+
+        if n_pts > 1 and np.any(mz_arr[1:] < mz_arr[:-1]):
+            ord_idx = np.argsort(mz_arr, kind="mergesort")
+            mz_arr = mz_arr[ord_idx]
+            int_arr = int_arr[ord_idx]
+
+        if lvl == 1:
+            if not profile_checked and mz_arr.size >= 500:
+                was_profile = _looks_like_profile_scan(mz_arr, int_arr)
+                profile_checked = True
+            use_prof = was_profile or (is_profile_hint is None and _looks_like_profile_scan(mz_arr, int_arr))
+            if use_prof:
+                was_profile = True
+                mz_arr, int_arr = _centroid_profile_scan(mz_arr, int_arr, min_intensity=min_intensity)
+            keep = np.isfinite(mz_arr) & np.isfinite(int_arr) & (int_arr > min_intensity) & (mz_arr > 0.0)
+            mz_arr = mz_arr[keep]
+            int_arr = int_arr[keep]
+            rts_list.append(rt_i)
+            mz_chunks.append(mz_arr)
+            int_chunks.append(int_arr)
+        elif lvl == 2 and load_ms2:
+            pmz = float(prec_mzs[i]) if prec_mzs is not None else float("nan")
+            if not np.isfinite(pmz) or pmz <= 0.0:
+                continue
+            if _looks_like_profile_scan(mz_arr, int_arr):
+                mz_arr, int_arr = _centroid_profile_scan(mz_arr, int_arr, min_intensity=0.0)
+            keep = np.isfinite(mz_arr) & np.isfinite(int_arr) & (int_arr > 0.0) & (mz_arr > 0.0)
+            if bool(np.any(keep)):
+                ms2_spectra.append(
+                    MS2Spectrum(
+                        scan_idx=int(scan_ids[i]),
+                        rt_sec=rt_i,
+                        precursor_mz=pmz,
+                        mz=mz_arr[keep],
+                        intensity=int_arr[keep],
+                    )
+                )
+
+    rts = np.asarray(rts_list, dtype=np.float64)
+    if rts.size > 1 and np.any(np.diff(rts) < 0.0):
+        order = np.argsort(rts, kind="mergesort")
+        rts = rts[order]
+        mz_chunks = [mz_chunks[i] for i in order]
+        int_chunks = [int_chunks[i] for i in order]
+
+    lengths = np.fromiter((c.size for c in mz_chunks), dtype=np.int64, count=len(mz_chunks))
+    offsets = np.empty(lengths.size + 1, dtype=np.int64)
+    offsets[0] = 0
+    if lengths.size > 0:
+        np.cumsum(lengths, out=offsets[1:])
+    mz_flat = np.concatenate(mz_chunks) if offsets[-1] > 0 else np.empty(0, dtype=np.float64)
+    int_flat = np.concatenate(int_chunks) if offsets[-1] > 0 else np.empty(0, dtype=np.float32)
+
+    rid = run_id
+    if not rid:
+        rid = filepath.name if filepath is not None else "parquet_run"
+        for suffix in (".parquet", ".gz", ".mzml", ".mzML", ".mzxml", ".mzXML"):
+            if rid.endswith(suffix):
+                rid = rid[: -len(suffix)]
+
+    inferred_role, inferred_dil = infer_injection_role(rid)
+    pol_norm = polarity.lower().strip()
+    if pol_norm in ("pos", "positive", "+"):
+        pol_norm = "positive"
+    elif pol_norm in ("neg", "negative", "-"):
+        pol_norm = "negative"
+    else:
+        pol_norm = "unknown"
+
+    an_norm = mass_analyzer.lower().strip()
+    if an_norm == "tof":
+        an_norm = "qtof"
+    if an_norm == "unknown" and instrument_model != "unknown":
+        an_norm = infer_mass_analyzer(instrument_model)
+
+    return MS1Run(
+        run_id=rid,
+        filepath=filepath,
+        scan_rts_sec=rts,
+        scan_offsets=offsets,
+        mz=mz_flat,
+        intensity=int_flat,
+        polarity=pol_norm,
+        instrument_model=instrument_model,
+        mass_analyzer=an_norm,
+        start_timestamp=start_timestamp if isinstance(start_timestamp, datetime) else _parse_iso_timestamp(start_timestamp),
+        role=role or inferred_role,
+        dilution_factor=dilution_factor if dilution_factor is not None else inferred_dil,
+        was_profile=was_profile,
+        ms2_spectra=ms2_spectra,
+    )
+
+
+def write_parquet_run(
+    run: MS1Run,
+    output_path: Path | str,
+    *,
+    robust_key: str | None = None,
+    row_group_size: int = 2000,
+) -> Path:
+    """Write an MS1Run (+ optional MS2 spectra) in the exact `corpus-v0.4.0` v0.2.0 ZSTD Parquet schema."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    rkey = robust_key or f"{run.run_id}.mzML"
+
+    rows_rt: list[float] = []
+    rows_lvl: list[int] = []
+    rows_pmz: list[float] = []
+    rows_pchg: list[int] = []
+    rows_mz: list[np.ndarray] = []
+    rows_int: list[np.ndarray] = []
+
+    for s in range(run.n_scans):
+        mz_s, int_s = run.scan_slice(s)
+        rows_rt.append(float(run.scan_rts_sec[s]))
+        rows_lvl.append(1)
+        rows_pmz.append(float("nan"))
+        rows_pchg.append(0)
+        rows_mz.append(np.asarray(mz_s, dtype=np.float64))
+        rows_int.append(np.asarray(int_s, dtype=np.float64))
+
+    for ms2 in run.ms2_spectra:
+        rows_rt.append(float(ms2.rt_sec))
+        rows_lvl.append(2)
+        rows_pmz.append(float(ms2.precursor_mz))
+        rows_pchg.append(0)
+        rows_mz.append(np.asarray(ms2.mz, dtype=np.float64))
+        rows_int.append(np.asarray(ms2.intensity, dtype=np.float64))
+
+    order = np.argsort(np.asarray(rows_rt, dtype=np.float64), kind="mergesort")
+    n = len(order)
+    rt_s_arr = [rows_rt[i] for i in order]
+    mz_list = [rows_mz[i] for i in order]
+    int_list = [rows_int[i] for i in order]
+    tic_arr = [float(np.sum(a)) if a.size > 0 else 0.0 for a in int_list]
+    n_peaks_arr = [int(a.size) for a in mz_list]
+
+    schema = pa.schema(
+        [
+            ("robust_key", pa.string()),
+            ("scan_id", pa.int32()),
+            ("ms_level", pa.uint8()),
+            ("precursor_mz", pa.float64()),
+            ("precursor_charge", pa.int16()),
+            ("rt", pa.float64()),
+            ("rt_unit", pa.string()),
+            ("rt_s", pa.float64()),
+            ("tic", pa.float64()),
+            ("mz_array", pa.list_(pa.float64())),
+            ("intensity_array", pa.list_(pa.float64())),
+            ("n_peaks", pa.int32()),
+        ]
+    )
+    table = pa.table(
+        {
+            "robust_key": pa.array([rkey] * n, type=pa.string()),
+            "scan_id": pa.array(np.arange(1, n + 1, dtype=np.int32), type=pa.int32()),
+            "ms_level": pa.array([rows_lvl[i] for i in order], type=pa.uint8()),
+            "precursor_mz": pa.array([rows_pmz[i] for i in order], type=pa.float64()),
+            "precursor_charge": pa.array([rows_pchg[i] for i in order], type=pa.int16()),
+            "rt": pa.array(rt_s_arr, type=pa.float64()),
+            "rt_unit": pa.array(["second"] * n, type=pa.string()),
+            "rt_s": pa.array(rt_s_arr, type=pa.float64()),
+            "tic": pa.array(tic_arr, type=pa.float64()),
+            "mz_array": pa.array(mz_list, type=pa.list_(pa.float64())),
+            "intensity_array": pa.array(int_list, type=pa.list_(pa.float64())),
+            "n_peaks": pa.array(n_peaks_arr, type=pa.int32()),
+        },
+        schema=schema,
+    )
+    pq.write_table(table, out, compression="zstd", row_group_size=row_group_size)
     return out

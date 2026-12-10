@@ -297,3 +297,50 @@ def test_contiguous_chromatographic_run_rejects_scattered_grass() -> None:
         min_peak_int=500.0,
     )
 
+
+def test_parquet_run_roundtrip_v01_v02_and_profile(tmp_path: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from chromafm.extractor.io import read_parquet_run, write_parquet_run
+
+    # 1. Exact v0.2.0 schema round-trip (MS1 + DDA MS2)
+    cohort = generate_synthetic_cohort(n_bio=1, n_qc=0, dilution_factors=(), n_blank=0, n_background_peaks=3, seed=17)
+    orig = cohort.runs[0]
+    p_v02 = tmp_path / "sample_v02.mzML.parquet"
+    write_parquet_run(orig, p_v02, robust_key="MTBLS/MTBLS999/sample_v02.mzML")
+    reloaded = read_parquet_run(p_v02.read_bytes(), run_id=orig.run_id, load_ms2=True, polarity="pos", mass_analyzer="orbitrap")
+    assert reloaded.n_scans == orig.n_scans
+    assert reloaded.n_centroids == orig.n_centroids
+    assert len(reloaded.ms2_spectra) == len(orig.ms2_spectra)
+    assert reloaded.polarity == "positive"
+    assert reloaded.mass_analyzer == "orbitrap"
+    assert np.allclose(reloaded.scan_rts_sec, orig.scan_rts_sec, atol=1e-5)
+    assert np.allclose(reloaded.mz, orig.mz, atol=1e-6)
+
+    # 2. v0.1.0 schema (MS1-only, no ms_level column, rt in minutes + rt_s) + profile auto-centroiding
+    mz_grid = np.linspace(150.0, 152.0, 1001, dtype=np.float64)
+    prof_int = (20_000.0 * np.exp(-0.5 * ((mz_grid - 150.5) / 0.005) ** 2)).astype(np.float64)
+    prof_int[prof_int < 5.0] = 0.0  # zero-padded baseline characteristic of profile Parquet exports
+    t_v01 = pa.table(
+        {
+            "robust_key": pa.array(["ST/ST999/prof.mzML"] * 3, type=pa.string()),
+            "scan_id": pa.array([1, 2, 3], type=pa.int32()),
+            "rt": pa.array([0.5, 1.0, 1.5], type=pa.float64()),
+            "rt_unit": pa.array(["minute"] * 3, type=pa.string()),
+            "rt_s": pa.array([30.0, 60.0, 90.0], type=pa.float64()),
+            "tic": pa.array([1e6] * 3, type=pa.float64()),
+            "mz_array": pa.array([mz_grid, mz_grid, mz_grid], type=pa.list_(pa.float64())),
+            "intensity_array": pa.array([prof_int, prof_int, prof_int], type=pa.list_(pa.float64())),
+            "n_peaks": pa.array([1001] * 3, type=pa.int32()),
+        }
+    )
+    p_v01 = tmp_path / "sample_v01_prof.mzML.parquet"
+    pq.write_table(t_v01, p_v01, compression="zstd")
+    r_prof = read_parquet_run(p_v01, is_profile_hint=None)
+    assert r_prof.was_profile is True
+    assert r_prof.n_scans == 3
+    assert r_prof.n_centroids == 3  # 1 clean centroid peak per scan
+    assert float(r_prof.mz[0]) == pytest.approx(150.5, abs=1e-3)
+
+
