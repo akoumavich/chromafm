@@ -1880,6 +1880,94 @@ def test_hybrid_isab_permutation_equivariance_params_and_grads() -> None:
         assert model.inducing_points.grad.abs().sum() > 0
 
 
+def test_hybrid_isab_multi_sab_and_dino_sinkhorn_queue() -> None:
+    """Verify multi-layer trailing SAB in Hybrid ISAB, Sinkhorn FIFO queue, and correlated batch-drift views."""
+    torch = pytest.importorskip("torch")
+    from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
+    from chromafm.model.losses import ChromaFMMultiTaskLoss, LossWeights, _sinkhorn_knopp_teacher_probs
+
+    torch.manual_seed(11)
+    # 1. Multi-SAB Hybrid ISAB config & legacy backwards compatibility
+    cfg_sab = ChromaFMConfig.preset("small", ms2_embed_dim=1024, n_studies_adv=128, iso_dim=12)
+    cfg_h2 = ChromaFMConfig.preset("small", ms2_embed_dim=1024, n_studies_adv=128, iso_dim=12)
+    cfg_h2.backbone_type = "hybrid_isab"
+    cfg_h2.n_inducing = 96
+    cfg_h2.isab_final_sab = True
+    cfg_h2.isab_final_sab_layers = 2
+    m_h2 = ChromaFMModel(cfg_h2)
+    assert len(m_h2.isab_stages) == 2
+    assert len(m_h2.blocks) == 2
+    assert sum(p.numel() for p in m_h2.parameters()) < sum(p.numel() for p in ChromaFMModel(cfg_sab).parameters())
+
+    cfg_legacy = ChromaFMConfig.preset("small", ms2_embed_dim=1024, n_studies_adv=128, iso_dim=12)
+    cfg_legacy.backbone_type = "hybrid_isab"
+    cfg_legacy.n_inducing = 96
+    cfg_legacy.isab_final_sab = True
+    cfg_legacy.isab_final_sab_layers = 0  # legacy v47 checkpoint format
+    m_leg = ChromaFMModel(cfg_legacy)
+    assert len(m_leg.isab_stages) == 2 and len(m_leg.blocks) == 1
+
+    # 2. Sinkhorn FIFO queue ring buffer fills, wraps cleanly, and preserves Pooled-QC target sharpness at K >> B
+    b, k_proto = 8, 64
+    t_base = torch.randn(b, k_proto) * 0.4
+    # Rows 0 and 1 are identical Pooled-QC replicates peaking strongly on prototype 0
+    t_base[0, :] = -0.3
+    t_base[0, 0] = 1.0
+    t_base[1, :] = t_base[0, :]
+    q_diverse = torch.randn(256, k_proto) * 0.4
+    p_no_q = _sinkhorn_knopp_teacher_probs(t_base, queue_logits=None, teacher_temp=0.05)
+    p_with_q = _sinkhorn_knopp_teacher_probs(t_base, queue_logits=q_diverse, teacher_temp=0.05)
+    assert p_with_q.shape == (b, k_proto)
+    assert torch.allclose(p_with_q.sum(dim=-1), torch.ones(b), atol=1e-5)
+    assert torch.isfinite(p_with_q).all()
+    # With Q=256 diverse past runs, prototype 0 keeps much higher peak probability for the 2 identical QCs
+    assert float(p_with_q[0, 0]) > float(p_no_q[0, 0]) * 2.0
+
+    # Ring buffer push & wraparound check
+    crit = ChromaFMMultiTaskLoss(LossWeights(), dino_queue_size=20)
+    assert crit._get_dino_queue() is None
+    for step_i in range(4):
+        crit._push_dino_queue(torch.randn(8, k_proto))
+    q_buf = crit._get_dino_queue()
+    assert q_buf is not None and q_buf.shape == (20, k_proto) and torch.isfinite(q_buf).all()
+
+    # 3. Correlated LC-MS batch-drift + LOD warp in _gather_dion_views
+    import sys
+    from pathlib import Path
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from train_phase2 import _gather_dion_views
+
+    m = 30
+    batch_dev = {
+        "mz": torch.linspace(100.0, 950.0, m).unsqueeze(0).repeat(4, 1),
+        "kmd": torch.randn(4, m) * 0.05,
+        "relative_rt": torch.linspace(0.05, 0.95, m).unsqueeze(0).repeat(4, 1),
+        "abundance": torch.randn(4, m),
+        "intensity_rank": torch.linspace(0.05, 0.95, m).unsqueeze(0).repeat(4, 1),
+        "dqs": torch.full((4, m), 0.9),
+        "eic_patches": torch.ones(4, m, 32) / 32.0,
+        "iso_features": torch.zeros(4, m, 12),
+        "token_mask": torch.ones(4, m, dtype=torch.bool),
+        "analyzer_id": torch.ones(4, dtype=torch.long),
+        "polarity_id": torch.ones(4, dtype=torch.long),
+        "chrom_id": torch.ones(4, dtype=torch.long),
+    }
+    v_batch, v_av = _gather_dion_views(batch_dev, all_valid_parent=True)
+    assert v_av is True
+    assert v_batch["abundance"].shape[0] == 8
+    assert torch.isfinite(v_batch["abundance"]).all()
+    assert float(v_batch["intensity_rank"].min()) >= 0.0
+    assert float(v_batch["intensity_rank"].max()) <= 1.0
+    # View B (rows 4..7) should be standardized (~0 mean, ~1 std) and bounded
+    vb_ab = v_batch["abundance"][4:]
+    assert float(vb_ab.mean(dim=1).abs().max()) < 0.05
+    assert float(vb_ab.abs().max()) <= 5.01
+
+
+
 
 
 

@@ -750,30 +750,46 @@ def sample_embedding_anticollapse_loss(
 def _sinkhorn_knopp_teacher_probs(
     teacher_logits: torch.Tensor,
     *,
+    queue_logits: torch.Tensor | None = None,
     center: torch.Tensor | None = None,
     teacher_temp: float = 0.05,
     n_iters: int = 3,
 ) -> torch.Tensor:
-    """DINOv2 Sinkhorn-Knopp + EMA centering producing collapse-free teacher target probabilities `(B, K)`."""
-    t = teacher_logits.float()
+    """DINOv2/SwAV Sinkhorn-Knopp + EMA centering with optional FIFO logit queue `(B + Q, K)`.
+
+    When `queue_logits` is provided (detached past teacher logits), Sinkhorn equilibrates prototype
+    load across `B_eff = B_global + Q_global` runs spanning hundreds of studies, preventing small
+    batches (e.g., B=32 on 1x L4 with K=512 prototypes) from forcing same-study Pooled-QCs apart.
+    """
+    t_cur = teacher_logits.float()
+    b_cur = int(t_cur.shape[0])
+    if queue_logits is not None and queue_logits.numel() > 0:
+        t = torch.cat([t_cur, queue_logits.to(device=t_cur.device, dtype=torch.float32)], dim=0)
+    else:
+        t = t_cur
     if center is not None:
         t = t - center.to(device=t.device, dtype=t.dtype)
     t = t / max(teacher_temp, 1e-3)
     t = t - t.max(dim=-1, keepdim=True).values
-    q = torch.exp(t).clamp(min=1e-12)  # (B, K)
+    q = torch.exp(t).clamp(min=1e-12)  # (B + Q_loc, K)
 
     use_ddp = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
     k_dim = float(q.shape[1])
-    b_global = float(q.shape[0] * (dist.get_world_size() if use_ddp else 1))
+    if use_ddp:
+        n_loc_t = torch.tensor([float(q.shape[0])], device=q.device, dtype=torch.float32)
+        dist.all_reduce(n_loc_t)
+        b_global = float(n_loc_t.item())
+    else:
+        b_global = float(q.shape[0])
 
-    # Normalize total mass to 1 across global batch before alternating Sinkhorn projections
+    # Normalize total mass to 1 across global batch+queue before alternating Sinkhorn projections
     tot = q.sum()
     if use_ddp:
         dist.all_reduce(tot)
     q = q / tot.clamp(min=1e-12)
 
     for _ in range(max(1, int(n_iters))):
-        # 1. Column normalization: equal prototype marginal load (1 / K) across all samples
+        # 1. Column normalization: equal prototype marginal load (1 / K) across all samples+queue
         col_sum = q.sum(dim=0, keepdim=True)
         if use_ddp:
             dist.all_reduce(col_sum)
@@ -782,8 +798,9 @@ def _sinkhorn_knopp_teacher_probs(
         row_sum = q.sum(dim=1, keepdim=True)
         q = q / (row_sum.clamp(min=1e-12) * b_global)
 
-    # Rescale each row to a valid probability distribution summing to 1.0
-    return q / q.sum(dim=1, keepdim=True).clamp(min=1e-12)
+    # Slice back only current batch rows and rescale each row to sum to 1.0
+    q_cur = q[:b_cur]
+    return q_cur / q_cur.sum(dim=1, keepdim=True).clamp(min=1e-12)
 
 
 def dino_self_distillation_loss(
@@ -792,6 +809,7 @@ def dino_self_distillation_loss(
     *,
     student_h_views: list[torch.Tensor] | None = None,
     teacher_h: torch.Tensor | None = None,
+    queue_logits: torch.Tensor | None = None,
     center: torch.Tensor | None = None,
     student_temp: float = 0.10,
     teacher_temp: float = 0.05,
@@ -799,14 +817,19 @@ def dino_self_distillation_loss(
 ) -> torch.Tensor:
     """L7-dIon: DINOv2 / dIon self-distillation from clean EMA teacher to partial/noisy chemical student crops.
 
-    Uses Sinkhorn-Knopp + EMA centering (zero negative pairs -> never pushes healthy peers apart!) and
-    subtracts teacher entropy H(P_t) so the prototype term is exact KL(P_t || P_s) >= 0.
-    Optionally adds a direct latent cosine anchor aligning student crop h_bio to the clean teacher h_bio.
+    Uses Sinkhorn-Knopp (with optional SwAV FIFO logit queue) + EMA centering (zero negative pairs ->
+    never pushes healthy peers apart!) and subtracts teacher entropy H(P_t) so the prototype term is
+    exact KL(P_t || P_s) >= 0.
     """
     if not student_logits_views:
         return teacher_logits.sum() * 0.0
 
-    p_t = _sinkhorn_knopp_teacher_probs(teacher_logits.detach(), center=center, teacher_temp=teacher_temp)
+    p_t = _sinkhorn_knopp_teacher_probs(
+        teacher_logits.detach(),
+        queue_logits=queue_logits,
+        center=center,
+        teacher_temp=teacher_temp,
+    )
     h_t_ent = -(p_t * torch.log(p_t.clamp(min=1e-12))).sum(dim=-1)  # (B,)
 
     kl_parts: list[torch.Tensor] = []
@@ -832,11 +855,53 @@ class ChromaFMMultiTaskLoss(nn.Module):
         weights: LossWeights | None = None,
         *,
         dino_center_momentum: float = 0.90,
+        dino_queue_size: int = 2048,
     ) -> None:
         super().__init__()
         self.w = weights or LossWeights()
         self.dino_center_momentum = float(dino_center_momentum)
+        self.dino_queue_size = max(0, int(dino_queue_size))
         self._dino_center: torch.Tensor | None = None
+        self._dino_queue: torch.Tensor | None = None
+        self._dino_queue_ptr: int = 0
+        self._dino_queue_len: int = 0
+
+    def _get_dino_queue(self) -> torch.Tensor | None:
+        if self._dino_queue is None or self._dino_queue_len <= 0:
+            return None
+        return self._dino_queue[: self._dino_queue_len]
+
+    @torch.no_grad()
+    def _push_dino_queue(self, teacher_logits: torch.Tensor) -> None:
+        if self.dino_queue_size <= 0:
+            return
+        ws = dist.get_world_size() if (dist.is_available() and dist.is_initialized()) else 1
+        q_cap = max(int(teacher_logits.shape[0]), self.dino_queue_size // max(1, ws))
+        t_new = teacher_logits.detach().float()
+        k_dim = int(t_new.shape[1])
+        if (
+            self._dino_queue is None
+            or self._dino_queue.shape != (q_cap, k_dim)
+            or self._dino_queue.device != t_new.device
+        ):
+            self._dino_queue = torch.empty((q_cap, k_dim), device=t_new.device, dtype=torch.float32)
+            self._dino_queue_ptr = 0
+            self._dino_queue_len = 0
+        n = int(t_new.shape[0])
+        if n >= q_cap:
+            self._dino_queue.copy_(t_new[-q_cap:])
+            self._dino_queue_ptr = 0
+            self._dino_queue_len = q_cap
+            return
+        end = self._dino_queue_ptr + n
+        if end <= q_cap:
+            self._dino_queue[self._dino_queue_ptr : end].copy_(t_new)
+        else:
+            first = q_cap - self._dino_queue_ptr
+            self._dino_queue[self._dino_queue_ptr :].copy_(t_new[:first])
+            self._dino_queue[: n - first].copy_(t_new[first:])
+        self._dino_queue_ptr = end % q_cap
+        self._dino_queue_len = min(q_cap, self._dino_queue_len + n)
 
     @torch.no_grad()
     def _update_dino_center(self, teacher_logits: torch.Tensor) -> torch.Tensor:
@@ -979,17 +1044,20 @@ class ChromaFMMultiTaskLoss(nn.Module):
                 and dino_student_logits_b is not None
             ):
                 center = self._dino_center
+                q_logits = self._get_dino_queue()
                 l_view = dino_self_distillation_loss(
                     [dino_student_logits_a, dino_student_logits_b],
                     dino_teacher_logits,
                     student_h_views=[h_view_a, h_view_b],
                     teacher_h=dino_teacher_h,
+                    queue_logits=q_logits,
                     center=center,
                     student_temp=0.10,
                     teacher_temp=dino_teacher_temp,
                     latent_cos_weight=0.0,
                 )
                 self._update_dino_center(dino_teacher_logits)
+                self._push_dino_queue(dino_teacher_logits)
             else:
                 l_view = disjoint_view_contrastive_loss(
                     h_view_a,

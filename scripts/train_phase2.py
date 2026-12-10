@@ -392,16 +392,18 @@ def _gather_dion_views(
     batch_dev: dict[str, torch.Tensor],
     *,
     all_valid_parent: bool,
-    abund_jitter_std: float = 0.25,
+    abund_jitter_std: float = 0.15,
     chimeric_swap_prob: float = 0.10,
 ) -> tuple[dict[str, torch.Tensor], bool]:
-    """Build two dIon-inspired LC-MS1 chemical student crops stacked into `(2B, m_crop)`:
+    """Build two metabolomics-native chemical student crops stacked into `(2B, m_crop)`:
 
     - View A (Modality-Withheld Partial Crop): 50% random subset + 50% contiguous RT/m/z chemical
       band with `[MODALITY]` zeroed out (prevents modality shortcuts, inspired by dIon's
       precursor-withheld partial spectrum).
-    - View B (Drift-Noisy & Chimeric Crop): random subset with batch-drift abundance jitter +
-      10% chimeric background-ion swaps from another run (inspired by dIon's spectrum mixture).
+    - View B (Correlated LC-MS Batch-Drift + LOD + Chimeric Crop): 50% uniform / 50% LOD
+      sensitivity-biased subset with correlated smooth RT/m/z transmission drift, mild response
+      gain warp, residual peak jitter, and 10% chimeric background-ion swaps — directly teaching
+      universal batch-drift invariance across all runs against the clean EMA teacher.
     """
     mz = batch_dev["mz"]
     rt = batch_dev["relative_rt"]
@@ -409,6 +411,9 @@ def _gather_dion_views(
     dev = mz.device
     b, m = mz.shape
     m_crop = _dion_crop_len(m)
+    irank_src = batch_dev.get("intensity_rank")
+    if irank_src is None:
+        irank_src = mz.new_full(mz.shape, 0.5)
 
     # View A indices: even rows = random subset, odd rows = contiguous RT or m/z band
     rand_a = torch.rand((b, m), device=dev, dtype=torch.float32) + (~tmask).float() * 2.0
@@ -427,8 +432,13 @@ def _gather_dion_views(
     odd_rows = (torch.arange(b, device=dev) % 2 == 1).unsqueeze(1)
     idx_a = torch.where(odd_rows, idx_band_a, idx_rand_a)
 
-    # View B indices: independent random subset
-    rand_b = torch.rand((b, m), device=dev, dtype=torch.float32) + (~tmask).float() * 2.0
+    # View B indices: 50% uniform random subset + 50% LOD sensitivity-biased subset (drops near-LOD ions)
+    use_lod_drop = (torch.rand((b, 1), device=dev) < 0.5).float()
+    rand_b = (
+        torch.rand((b, m), device=dev, dtype=torch.float32)
+        - use_lod_drop * 0.35 * irank_src.float()
+        + (~tmask).float() * 4.0
+    )
     idx_b = torch.argsort(rand_b, dim=1)[:, :m_crop]
 
     def _g2(t: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
@@ -438,9 +448,6 @@ def _gather_dion_views(
         return torch.gather(t, 1, idx.unsqueeze(-1).expand(-1, -1, t.shape[-1]))
 
     # Gather View A (clean partial subset, modality withheld -> 0)
-    irank_src = batch_dev.get("intensity_rank")
-    if irank_src is None:
-        irank_src = mz.new_full(mz.shape, 0.5)
     mz_a, kmd_a, rt_a = _g2(mz, idx_a), _g2(batch_dev["kmd"], idx_a), _g2(rt, idx_a)
     ab_a, ir_a, dqs_a, tm_a = (
         _g2(batch_dev["abundance"], idx_a),
@@ -450,7 +457,7 @@ def _gather_dion_views(
     )
     eic_a, iso_a = _g3(batch_dev["eic_patches"], idx_a), _g3(batch_dev["iso_features"], idx_a)
 
-    # Gather View B (drift-noisy + 10% chimeric background-ion swaps from cyclic-shifted run)
+    # Gather View B (correlated batch-drift + LOD + 10% chimeric background-ion swaps)
     mz_b, kmd_b, rt_b = _g2(mz, idx_b), _g2(batch_dev["kmd"], idx_b), _g2(rt, idx_b)
     ab_b, ir_b, dqs_b, tm_b = (
         _g2(batch_dev["abundance"], idx_b),
@@ -474,8 +481,32 @@ def _gather_dion_views(
         iso_b = torch.where(swap3, torch.roll(iso_b, 1, dims=0), iso_b)
 
     if abund_jitter_std > 0.0:
-        ab_b = ab_b + torch.randn_like(ab_b) * (abund_jitter_std * tm_b.to(dtype=ab_b.dtype))
-        ir_b = (ir_b + torch.randn_like(ir_b) * (0.04 * tm_b.to(dtype=ir_b.dtype))).clamp(0.0, 1.0)
+        # Physically realistic correlated LC-MS batch drift: smooth RT slope + matrix-suppression wave
+        # + log-m/z ion-optics transmission tilt + mild response gain + residual per-peak integration noise.
+        ab_f = ab_b.float()
+        rt_f = rt_b.float()
+        mz_norm = (torch.log(mz_b.float().clamp(min=50.0)) - 5.7) / 0.7
+        tm_f = tm_b.float()
+        slope_rt = torch.randn((b, 1), device=dev) * 0.25
+        wave_amp = torch.randn((b, 1), device=dev) * 0.18
+        wave_phi = torch.rand((b, 1), device=dev) * (2.0 * math.pi)
+        slope_mz = torch.randn((b, 1), device=dev) * 0.20
+        gain = torch.exp((torch.randn((b, 1), device=dev) * 0.12).clamp(-0.35, 0.35))
+        drift = (
+            slope_rt * (rt_f - 0.5)
+            + wave_amp * torch.sin(2.0 * math.pi * rt_f + wave_phi)
+            + slope_mz * mz_norm.clamp(-2.5, 2.5)
+        )
+        ab_w = gain * ab_f + drift + torch.randn_like(ab_f) * abund_jitter_std
+        # Re-standardize drifted abundances within each run (matching real per-sample MS1 normalization)
+        cnt = tm_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+        mu = (ab_w * tm_f).sum(dim=1, keepdim=True) / cnt
+        var = (((ab_w - mu) * tm_f) ** 2).sum(dim=1, keepdim=True) / cnt
+        std = torch.sqrt(var + 1e-4)
+        ab_b = (((ab_w - mu) / std).clamp(-5.0, 5.0) * tm_f).to(dtype=ab_b.dtype)
+        ir_b = (
+            (ir_b.float() + (0.06 * drift + torch.randn_like(ab_f) * 0.03) * tm_f).clamp(0.0, 1.0)
+        ).to(dtype=ir_b.dtype)
 
     zeros_b = torch.zeros_like(batch_dev["analyzer_id"])
     tm_2b = torch.cat([tm_a, tm_b], dim=0)
@@ -517,6 +548,12 @@ def main() -> None:
         default=64,
         help="Number of learned chemical-pathway inducing points K when --backbone=hybrid_isab.",
     )
+    parser.add_argument(
+        "--isab-final-sab-layers",
+        type=int,
+        default=1,
+        help="Number of trailing full-SAB layers after ISAB stages when --backbone=hybrid_isab (0=pure ISAB, 1 or 2=hybrid).",
+    )
     parser.add_argument("--max-tokens", type=int, default=1024, help="Max compound/feature tokens stored in shards.")
     parser.add_argument(
         "--train-max-tokens",
@@ -553,7 +590,13 @@ def main() -> None:
         "--dino-prototypes",
         type=int,
         default=128,
-        help="Number of DINOv2/dIon Sinkhorn-Knopp prototypes when --l7-mode=dino (128 matches B=32 cleanly).",
+        help="Number of DINOv2/dIon Sinkhorn-Knopp prototypes when --l7-mode=dino.",
+    )
+    parser.add_argument(
+        "--dino-queue-size",
+        type=int,
+        default=2048,
+        help="SwAV/DINOv2 detached FIFO teacher-logit queue size for Sinkhorn-Knopp (0=disable).",
     )
     parser.add_argument("--no-disjoint-views", action="store_true", help="Disable L7 chemical-crop self-supervision (alias for --l7-mode off).")
     parser.add_argument("--eval-every", type=int, default=2, help="Run held-out validation every N epochs (always runs on epoch 1 & last).")
@@ -719,7 +762,8 @@ def main() -> None:
     cfg.dino_prototypes = max(16, int(args.dino_prototypes)) if l7_mode == "dino" else 0
     cfg.backbone_type = str(args.backbone)
     cfg.n_inducing = max(8, int(args.n_inducing))
-    cfg.isab_final_sab = cfg.backbone_type == "hybrid_isab"
+    cfg.isab_final_sab_layers = max(0, int(args.isab_final_sab_layers)) if cfg.backbone_type == "hybrid_isab" else 0
+    cfg.isab_final_sab = cfg.isab_final_sab_layers > 0
     cfg.use_mvc_decoder = float(args.mvc_weight) > 0.0
     raw_model = ChromaFMModel(cfg).to(device)
     if args.init_from:
@@ -749,7 +793,7 @@ def main() -> None:
         print(
             f"ChromaFMModel ({args.preset}, {bb_desc}): {n_params / 1e6:.2f}M trainable parameters | "
             f"ms2_dim={ms2_dim} | iso_dim={iso_dim} | pool_queries={cfg.n_pool_queries} | "
-            f"l7_mode={l7_mode} | dino_K={cfg.dino_prototypes}",
+            f"l7_mode={l7_mode} | dino_K={cfg.dino_prototypes} | dino_Q={args.dino_queue_size}",
             flush=True,
         )
     train_m = int(args.train_max_tokens) if int(args.train_max_tokens) > 0 else int(args.max_tokens)
@@ -818,7 +862,7 @@ def main() -> None:
         study_adversary=0.12 if args.grl_max > 0.0 else 0.0,
         disjoint_view=eff_l7_weight,
     )
-    criterion = ChromaFMMultiTaskLoss(loss_weights)
+    criterion = ChromaFMMultiTaskLoss(loss_weights, dino_queue_size=max(0, int(args.dino_queue_size)))
     adam_kwargs: dict[str, object] = {"lr": args.lr, "weight_decay": args.weight_decay, "betas": (0.9, 0.95)}
     if device.type == "cuda":
         adam_kwargs["fused"] = True

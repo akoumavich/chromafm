@@ -43,6 +43,7 @@ class ChromaFMConfig:
     backbone_type: str = "sab"
     n_inducing: int = 64
     isab_final_sab: bool = False
+    isab_final_sab_layers: int = 0
 
     @classmethod
     def preset(
@@ -486,16 +487,20 @@ class ChromaFMModel(nn.Module):
 
         self.backbone_type = str(cfg.backbone_type).lower()
         if self.backbone_type == "hybrid_isab":
-            use_tail_sab = bool(cfg.isab_final_sab)
-            n_stages = max(1, (int(cfg.n_layers) // 2) - 1) if use_tail_sab else max(2, int(cfg.n_layers) // 2)
+            n_tail_sab = max(0, int(cfg.isab_final_sab_layers))
+            if n_tail_sab == 0 and bool(cfg.isab_final_sab):
+                n_tail_sab = 1
+            n_stages = max(1, (int(cfg.n_layers) // 2) - 1) if n_tail_sab > 0 else max(2, int(cfg.n_layers) // 2)
             k_ind = max(8, int(cfg.n_inducing))
             self.inducing_points: nn.Parameter | None = nn.Parameter(torch.empty(1, k_ind, d))
             nn.init.normal_(self.inducing_points, std=0.02)
             self.isab_stages = nn.ModuleList(
                 [HybridISABStage(d, cfg.n_heads, cfg.dropout) for _ in range(n_stages)]
             )
-            if use_tail_sab:
-                self.blocks = nn.ModuleList([SetTransformerBlock(d, cfg.n_heads, cfg.ffn_mult, cfg.dropout)])
+            if n_tail_sab > 0:
+                self.blocks = nn.ModuleList(
+                    [SetTransformerBlock(d, cfg.n_heads, cfg.ffn_mult, cfg.dropout) for _ in range(n_tail_sab)]
+                )
                 self.latent_final_norm: nn.Module | None = None
             else:
                 self.blocks = nn.ModuleList()
