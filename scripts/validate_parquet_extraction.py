@@ -122,7 +122,7 @@ def main() -> None:
 
         feats = ext.result.features
         met = ext.result.metrology
-        dqs_vals = [f.dqs for f in feats]
+        dqs_vals = [f.dqs_score for f in feats]
         n_ms2_linked = len(ext.paired_ms2)
         summary = {
             "category": label,
