@@ -595,8 +595,8 @@ def main() -> None:
     parser.add_argument(
         "--sigreg-weight",
         type=float,
-        default=-1.0,
-        help="LeJEPA SIGReg isotropic Gaussianity weight on pre-L2 sample_repr (-1 = auto: 1.0 for jepa, 0.0 otherwise).",
+        default=0.0,
+        help="Optional LeJEPA SIGReg isotropic Gaussianity weight on pre-L2 sample_repr (0.0 = disabled, uses QC/twin-aware VICReg+KoLeo).",
     )
     parser.add_argument(
         "--dino-prototypes",
@@ -875,7 +875,7 @@ def main() -> None:
         eff_l7_weight = min(1.20, 0.40 * float(max(1, args.l7_every)))
     else:
         eff_l7_weight = 0.0
-    eff_sigreg = (1.0 if l7_mode == "jepa" else 0.0) if float(args.sigreg_weight) < 0.0 else float(args.sigreg_weight)
+    eff_sigreg = max(0.0, float(args.sigreg_weight))
     eff_l3_anchors = 1024 if train_m >= 1500 else 512
     loss_weights = LossWeights(
         mvc_abundance=max(0.0, float(args.mvc_weight)),

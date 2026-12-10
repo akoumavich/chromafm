@@ -1170,11 +1170,13 @@ class ChromaFMMultiTaskLoss(nn.Module):
         if h_view_a is not None and h_view_b is not None:
             if (
                 jepa_pred_a is not None
-                and jepa_pred_b is not None
                 and dino_teacher_h is not None
             ):
+                # View A (masked RT/m/z chemical band) uses jepa_predictor for predictive latent inference;
+                # View B (correlated LC-MS batch-drift + LOD warp) aligns h_view_b DIRECTLY to sg(target_h)
+                # with zero predictor escape hatch so h_bio itself is forced to be batch-drift invariant!
                 l_view = jepa_continuous_ema_loss(
-                    [jepa_pred_a, jepa_pred_b],
+                    [jepa_pred_a, h_view_b],
                     dino_teacher_h,
                     study_int_ids=study_int_ids,
                     assay_int_ids=assay_int_ids,
@@ -1183,6 +1185,8 @@ class ChromaFMMultiTaskLoss(nn.Module):
                     matrix_int_ids=matrix_int_ids,
                     cross_tech_prob=0.50,
                 )
+                if jepa_pred_b is not None:
+                    l_view = l_view + jepa_pred_b.sum() * 0.0
             elif (
                 dino_teacher_logits is not None
                 and dino_student_logits_a is not None
