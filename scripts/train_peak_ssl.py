@@ -28,6 +28,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, TensorDataset
 
+from chromafm.corpus.worker import _parse_s3_uri, s3_download_file, s3_upload_file
 from chromafm.peak_ssl.features import generate_synthetic_eic_samples
 from chromafm.peak_ssl.model import (
     ChromaFMPeakConfig,
@@ -35,6 +36,32 @@ from chromafm.peak_ssl.model import (
     peak_finetune_loss,
     peak_ssl_loss,
 )
+
+
+def _resolve_ssl_data_dir(ssl_data_loc: str, cache_dir: Path) -> Path:
+    """Resolve local path or sync `eic_ssl_shard_*.npz` from an s3:// prefix into local cache."""
+    if not ssl_data_loc.startswith("s3://"):
+        return Path(ssl_data_loc)
+    import boto3  # type: ignore[import-not-found]
+
+    bkt, base = _parse_s3_uri(ssl_data_loc)
+    pfx = f"{base}/" if base else ""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    s3 = boto3.client("s3")
+    paginator = s3.get_paginator("list_objects_v2")
+    n_dl = 0
+    for page in paginator.paginate(Bucket=bkt, Prefix=pfx):
+        for obj in page.get("Contents", []):
+            key = str(obj["Key"])
+            fname = key.rsplit("/", 1)[-1]
+            if fname.startswith("eic_ssl_shard_") and fname.endswith(".npz"):
+                dst = cache_dir / fname
+                sz = int(obj.get("Size", 0))
+                if not dst.exists() or (sz > 0 and dst.stat().st_size != sz):
+                    s3_download_file(f"s3://{bkt}/{key}", dst)
+                    n_dl += 1
+    print(f"[peak-ssl] Synced SSL shards from {ssl_data_loc} -> {cache_dir} (downloaded={n_dl})", flush=True)
+    return cache_dir
 
 
 def _load_ssl_shards(data_dir: Path, val_frac: float = 0.10, seed: int = 42) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
@@ -91,7 +118,8 @@ def _load_ssl_shards(data_dir: Path, val_frac: float = 0.10, seed: int = 42) -> 
 def _train_ssl(args: argparse.Namespace, device: torch.device) -> None:
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    tr_d, va_d = _load_ssl_shards(Path(args.ssl_data_dir), seed=args.seed)
+    local_data_dir = _resolve_ssl_data_dir(str(args.ssl_data_dir), Path(args.cache_dir))
+    tr_d, va_d = _load_ssl_shards(local_data_dir, seed=args.seed)
 
     cfg = ChromaFMPeakConfig(
         d_model=args.d_model,
@@ -178,7 +206,10 @@ def _train_ssl(args: argparse.Namespace, device: torch.device) -> None:
         )
         if val_n2n < best_val:
             best_val = val_n2n
-            torch.save({"config": asdict(cfg), "state_dict": model.state_dict(), "val_n2n": best_val}, out_dir / "peak_ssl_best.pt")
+            ckpt_p = out_dir / "peak_ssl_best.pt"
+            torch.save({"config": asdict(cfg), "state_dict": model.state_dict(), "val_n2n": best_val}, ckpt_p)
+            if args.s3_checkpoint_prefix:
+                s3_upload_file(ckpt_p, f"{args.s3_checkpoint_prefix.rstrip('/')}/{ckpt_p.name}")
 
     (out_dir / "ssl_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
 
@@ -290,10 +321,13 @@ def _train_finetune(args: argparse.Namespace, device: torch.device) -> None:
         )
         if val_m["val_mask_iou"] > best_iou:
             best_iou = val_m["val_mask_iou"]
+            ckpt_p = out_dir / "peak_ft_best.pt"
             torch.save(
                 {"config": asdict(cfg), "state_dict": model.state_dict(), "val_metrics": val_m, "init_ssl": args.init_ssl},
-                out_dir / "peak_ft_best.pt",
+                ckpt_p,
             )
+            if args.s3_checkpoint_prefix:
+                s3_upload_file(ckpt_p, f"{args.s3_checkpoint_prefix.rstrip('/')}/{ckpt_p.name}")
 
     (out_dir / "ft_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
 
@@ -301,7 +335,9 @@ def _train_finetune(args: argparse.Namespace, device: torch.device) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train ChromaFM-Peak (Stage 1 SSL & Stage 2 Fine-Tuning).")
     parser.add_argument("--mode", choices=["ssl", "finetune"], required=True)
-    parser.add_argument("--ssl-data-dir", default="/tmp/chromafm_peak_ssl_data")
+    parser.add_argument("--ssl-data-dir", default="/home/sagemaker-user/chromafm_peak_ssl_data")
+    parser.add_argument("--cache-dir", default="/home/sagemaker-user/chromafm_peak_ssl_data")
+    parser.add_argument("--s3-checkpoint-prefix", default=None, help="Optional s3:// prefix to upload best checkpoint.")
     parser.add_argument("--init-ssl", default=None, help="Path to Stage 1 peak_ssl_best.pt for Stage 2 fine-tuning.")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--d-model", type=int, default=128)
