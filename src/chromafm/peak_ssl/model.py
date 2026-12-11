@@ -1,0 +1,507 @@
+"""ChromaFMPeakNet: ~1.1M-param Multi-Scale 1D Conv + Transformer for Phase 1 SSL & Peak Detection.
+
+Supports:
+  - Stage 1 (Self-Supervised Pretraining on unlabeled S3 Parquet EICs):
+      1. Contiguous Span-Masked EIC Modeling (reconstructs masked apexes, tails, and Δppm jumps)
+      2. Half-Cohort Noise2Noise Cross-Reconstruction (Half A -> Half B disjoint run halves!)
+      3. Half-Cohort Representation Consistency
+  - Stage 2 (Fine-Tuning on synthetic ground-truth + real pseudo-labels):
+      1. Arbitrary non-Gaussian peak boundary segmentation (`peak_mask_logits`)
+      2. Multi-peak co-eluting apex heatmap (`apex_logits`, supports K = 1, 2, 3+ shoulders)
+      3. Learned Peak Quality Score (`quality_logit`, replacing hand-crafted DQS)
+      4. Compact 32-D L2-normalized peak morphology embedding (`peak_embed`)
+  - Exact Physics Integration (`decode_and_integrate_peaks`):
+      Integrates raw cohort intensities inside predicted non-Gaussian boundaries with exact
+      trapezoidal integration (zero neural area hallucination).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from chromafm.peak_ssl.features import EIC_N_CHANNELS, EIC_WINDOW_LEN, METROLOGY_DIM
+
+
+@dataclass
+class ChromaFMPeakConfig:
+    """Architecture configuration for ChromaFMPeakNet."""
+
+    in_channels: int = EIC_N_CHANNELS
+    window_len: int = EIC_WINDOW_LEN
+    metrology_dim: int = METROLOGY_DIM
+    d_model: int = 128
+    n_heads: int = 4
+    n_layers: int = 4
+    ffn_mult: int = 3
+    dropout: float = 0.05
+    peak_embed_dim: int = 32
+    use_optional_modality: bool = True
+    n_analyzers: int = 8
+    n_chroms: int = 8
+    n_polarities: int = 4
+    modality_dropout: float = 0.50
+
+
+@dataclass
+class PeakNetOutput:
+    """Outputs from ChromaFMPeakNet forward pass."""
+
+    frame_repr: torch.Tensor  # (B, L, D)
+    global_repr: torch.Tensor  # (B, D)
+    peak_embed: torch.Tensor  # (B, peak_embed_dim) L2-normalized
+    ssl_recon: torch.Tensor  # (B, C, L) reconstructed 7 channels
+    peak_mask_logits: torch.Tensor  # (B, L)
+    apex_logits: torch.Tensor  # (B, L)
+    quality_logit: torch.Tensor  # (B,)
+
+
+@dataclass
+class DecodedPeak:
+    """One decoded non-Gaussian consensus peak with exact physics-integrated sample areas."""
+
+    start_idx: int
+    apex_idx: int
+    end_idx: int
+    apex_rt_sec: float
+    start_rt_sec: float
+    end_rt_sec: float
+    quality_score: float
+    apex_confidence: float
+    areas: np.ndarray  # (N_runs,) float32 exact physics integrated areas
+
+
+class _MultiScaleConvStem(nn.Module):
+    """Parallel k=3, 7, 15 convolutions capturing sharp apexes, FWHM cores, and HILIC tails."""
+
+    def __init__(self, in_ch: int, d_model: int) -> None:
+        super().__init__()
+        c1 = d_model // 3
+        c2 = d_model // 3
+        c3 = d_model - c1 - c2
+        self.b3 = nn.Conv1d(in_ch, c1, kernel_size=3, padding=1)
+        self.b7 = nn.Conv1d(in_ch, c2, kernel_size=7, padding=3)
+        self.b15 = nn.Conv1d(in_ch, c3, kernel_size=15, padding=7)
+        self.norm = nn.LayerNorm(d_model)
+        self.proj = nn.Linear(d_model, d_model)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: (B, C, L) -> (B, L, D)
+        h = torch.cat([self.b3(x), self.b7(x), self.b15(x)], dim=1).transpose(1, 2)
+        h = F.gelu(self.norm(h))
+        return self.proj(h)
+
+
+class _TransformerBlock1D(nn.Module):
+    """Pre-Norm 1D Transformer block with GELU FFN."""
+
+    def __init__(self, d_model: int, n_heads: int, ffn_mult: int = 3, dropout: float = 0.05) -> None:
+        super().__init__()
+        self.norm1 = nn.LayerNorm(d_model)
+        self.attn = nn.MultiheadAttention(d_model, n_heads, dropout=dropout, batch_first=True)
+        self.norm2 = nn.LayerNorm(d_model)
+        hidden = d_model * ffn_mult
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, hidden),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden, d_model),
+            nn.Dropout(dropout),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm1(x)
+        attn_out, _ = self.attn(h, h, h, need_weights=False)
+        x = x + attn_out
+        x = x + self.ffn(self.norm2(x))
+        return x
+
+
+class ChromaFMPeakNet(nn.Module):
+    """Compact ~1.1M-param Self-Supervised EIC Encoder + Non-Gaussian Peak Detector."""
+
+    def __init__(self, cfg: ChromaFMPeakConfig | None = None) -> None:
+        super().__init__()
+        self.cfg = cfg or ChromaFMPeakConfig()
+        d = self.cfg.d_model
+
+        self.stem = _MultiScaleConvStem(self.cfg.in_channels, d)
+        self.mask_token = nn.Parameter(torch.zeros(1, 1, d))
+        nn.init.normal_(self.mask_token, std=0.02)
+        self.pos_emb = nn.Parameter(torch.zeros(1, self.cfg.window_len, d))
+        nn.init.normal_(self.pos_emb, std=0.02)
+
+        # Parameter-free continuous metrology FiLM (always active)
+        self.met_film = nn.Sequential(
+            nn.Linear(self.cfg.metrology_dim, d),
+            nn.GELU(),
+            nn.Linear(d, 2 * d),
+        )
+        # Optional categorical modality FiLM with 50% training dropout (0 = unknown works seamlessly!)
+        if self.cfg.use_optional_modality:
+            self.an_emb = nn.Embedding(self.cfg.n_analyzers, 16)
+            self.ch_emb = nn.Embedding(self.cfg.n_chroms, 16)
+            self.po_emb = nn.Embedding(self.cfg.n_polarities, 8)
+            self.mod_proj = nn.Sequential(
+                nn.Linear(40, d),
+                nn.GELU(),
+                nn.Linear(d, d),
+            )
+        else:
+            self.an_emb = None
+            self.ch_emb = None
+            self.po_emb = None
+            self.mod_proj = None
+
+        self.blocks = nn.ModuleList(
+            [
+                _TransformerBlock1D(d, self.cfg.n_heads, self.cfg.ffn_mult, self.cfg.dropout)
+                for _ in range(self.cfg.n_layers)
+            ]
+        )
+        self.final_norm = nn.LayerNorm(d)
+
+        # Attention pooling for global window representation & quality score
+        self.pool_gate = nn.Linear(d, 1)
+        self.embed_proj = nn.Linear(d, self.cfg.peak_embed_dim)
+
+        # Stage 1 SSL head: reconstruct all 7 physics channels per frame
+        self.ssl_recon_head = nn.Sequential(
+            nn.Linear(d, d),
+            nn.GELU(),
+            nn.Linear(d, self.cfg.in_channels),
+        )
+
+        # Stage 2 fine-tuning heads: dense non-Gaussian mask, co-eluting apex heatmap, peak quality
+        self.mask_head = nn.Sequential(nn.Linear(d, d // 2), nn.GELU(), nn.Linear(d // 2, 1))
+        self.apex_head = nn.Sequential(nn.Linear(d, d // 2), nn.GELU(), nn.Linear(d // 2, 1))
+        self.quality_head = nn.Sequential(nn.Linear(d, d // 2), nn.GELU(), nn.Linear(d // 2, 1))
+
+    def forward(
+        self,
+        channels: torch.Tensor,
+        metrology: torch.Tensor,
+        *,
+        span_mask: torch.Tensor | None = None,
+        analyzer_id: torch.Tensor | None = None,
+        chrom_id: torch.Tensor | None = None,
+        polarity_id: torch.Tensor | None = None,
+    ) -> PeakNetOutput:
+        """Forward pass on `(B, 7, L)` EIC windows + `(B, 5)` metrology scalars.
+
+        Args:
+            channels: `(B, 7, L)` dimensionless EIC channels.
+            metrology: `(B, 5)` self-measured metrology scalars.
+            span_mask: Optional `(B, L)` boolean mask (True = masked positions replaced by mask_token).
+            analyzer_id / chrom_id / polarity_id: Optional `(B,)` int64 IDs (0 = unknown).
+        """
+        b, _, l_win = channels.shape
+        x_in = channels
+        if span_mask is not None:
+            # Zero out masked input frames BEFORE conv stem so masked values never leak through k=7/15 kernels!
+            x_in = channels.masked_fill(span_mask.unsqueeze(1), 0.0)
+
+        h = self.stem(x_in)  # (B, L, D)
+        if span_mask is not None:
+            h = torch.where(span_mask.unsqueeze(-1), self.mask_token.expand(b, l_win, -1), h)
+
+        # FiLM modulation from continuous self-measured metrology
+        film = self.met_film(metrology)  # (B, 2D)
+        scale, shift = film.chunk(2, dim=-1)
+        h = h * (1.0 + 0.25 * torch.tanh(scale).unsqueeze(1)) + shift.unsqueeze(1)
+
+        # Optional categorical metadata conditioning with 50% training dropout -> never required at inference
+        if self.mod_proj is not None and self.an_emb is not None and self.ch_emb is not None and self.po_emb is not None:
+            dev = channels.device
+            an = analyzer_id if analyzer_id is not None else torch.zeros(b, dtype=torch.long, device=dev)
+            ch = chrom_id if chrom_id is not None else torch.zeros(b, dtype=torch.long, device=dev)
+            po = polarity_id if polarity_id is not None else torch.zeros(b, dtype=torch.long, device=dev)
+            if self.training and self.cfg.modality_dropout > 0.0:
+                drop_m = torch.rand(b, device=dev) < self.cfg.modality_dropout
+                an = an.masked_fill(drop_m, 0)
+                ch = ch.masked_fill(drop_m, 0)
+                po = po.masked_fill(drop_m, 0)
+            m_cat = torch.cat([self.an_emb(an), self.ch_emb(ch), self.po_emb(po)], dim=-1)
+            h = h + 0.25 * self.mod_proj(m_cat).unsqueeze(1)
+
+        if l_win == self.pos_emb.shape[1]:
+            h = h + self.pos_emb
+        else:
+            pos = F.interpolate(self.pos_emb.transpose(1, 2), size=l_win, mode="linear", align_corners=False).transpose(1, 2)
+            h = h + pos
+
+        for blk in self.blocks:
+            h = blk(h)
+        h = self.final_norm(h)  # (B, L, D)
+
+        attn_w = F.softmax(self.pool_gate(h).squeeze(-1), dim=-1)  # (B, L)
+        global_repr = torch.einsum("bl,bld->bd", attn_w, h)
+        peak_embed = F.normalize(self.embed_proj(global_repr), dim=-1)
+
+        ssl_recon = self.ssl_recon_head(h).transpose(1, 2)  # (B, C, L)
+        peak_mask_logits = self.mask_head(h).squeeze(-1)  # (B, L)
+        apex_logits = self.apex_head(h).squeeze(-1)  # (B, L)
+        quality_logit = self.quality_head(global_repr).squeeze(-1)  # (B,)
+
+        return PeakNetOutput(
+            frame_repr=h,
+            global_repr=global_repr,
+            peak_embed=peak_embed,
+            ssl_recon=ssl_recon,
+            peak_mask_logits=peak_mask_logits,
+            apex_logits=apex_logits,
+            quality_logit=quality_logit,
+        )
+
+
+def sample_contiguous_span_mask(
+    batch_size: int,
+    window_len: int,
+    *,
+    mask_ratio: float = 0.40,
+    min_span: int = 4,
+    max_span: int = 12,
+    device: torch.device | str = "cpu",
+) -> torch.Tensor:
+    """Sample `(B, L)` boolean contiguous-span masks covering ~`mask_ratio` of each EIC window."""
+    mask = torch.zeros((batch_size, window_len), dtype=torch.bool)
+    target_n = max(min_span, int(round(window_len * mask_ratio)))
+    for b in range(batch_size):
+        covered = 0
+        attempts = 0
+        while covered < target_n and attempts < 32:
+            span = int(torch.randint(min_span, max_span + 1, (1,)).item())
+            start = int(torch.randint(0, max(1, window_len - span + 1), (1,)).item())
+            mask[b, start : start + span] = True
+            covered = int(mask[b].sum().item())
+            attempts += 1
+    return mask.to(device)
+
+
+def peak_ssl_loss(
+    model: ChromaFMPeakNet,
+    half_a: torch.Tensor,
+    half_b: torch.Tensor,
+    metrology: torch.Tensor,
+    *,
+    mask_ratio: float = 0.40,
+    analyzer_id: torch.Tensor | None = None,
+    chrom_id: torch.Tensor | None = None,
+    polarity_id: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Stage 1 SSL loss: Masked Cross-Half Noise2Noise EIC Reconstruction + View Consistency.
+
+    Given two disjoint run halves `(half_a, half_b)` of the same cohort EIC track:
+      - Mask 40% contiguous spans in `half_a` and reconstruct the CLEAN unmasked `half_b`
+        (and symmetrically `half_b -> half_a`!).
+      - Real chromatographic peaks appear identically in both halves; random spikes/noise do not ->
+        the optimal predictor mathematically learns non-Gaussian Wiener peak denoising & morphology
+        with ZERO manual labels!
+    """
+    b, _, l_win = half_a.shape
+    mask_a = sample_contiguous_span_mask(b, l_win, mask_ratio=mask_ratio, device=half_a.device)
+    mask_b = sample_contiguous_span_mask(b, l_win, mask_ratio=mask_ratio, device=half_b.device)
+
+    out_a = model(
+        half_a,
+        metrology,
+        span_mask=mask_a,
+        analyzer_id=analyzer_id,
+        chrom_id=chrom_id,
+        polarity_id=polarity_id,
+    )
+    out_b = model(
+        half_b,
+        metrology,
+        span_mask=mask_b,
+        analyzer_id=analyzer_id,
+        chrom_id=chrom_id,
+        polarity_id=polarity_id,
+    )
+
+    # Up-weight active peak frames (ch1 = P90 shape, ch3 = detection fraction) so model can't cheat with zeros
+    def _weighted_recon(pred: torch.Tensor, target: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
+        active_w = 1.0 + 4.0 * torch.maximum(target[:, 1, :], target[:, 3, :]).clamp(0.0, 1.0)  # (B, L)
+        err = F.smooth_l1_loss(pred, target, reduction="none", beta=0.15).mean(dim=1)  # (B, L)
+        # 75% weight on masked spans (inpainting peak apexes/tails/Δppm) + 25% on unmasked cross-half denoising
+        w_masked = m.float() * active_w
+        w_unmasked = (~m).float() * active_w
+        l_m = (err * w_masked).sum() / w_masked.sum().clamp_min(1.0)
+        l_u = (err * w_unmasked).sum() / w_unmasked.sum().clamp_min(1.0)
+        return 0.75 * l_m + 0.25 * l_u
+
+    loss_n2n = 0.5 * (_weighted_recon(out_a.ssl_recon, half_b, mask_a) + _weighted_recon(out_b.ssl_recon, half_a, mask_b))
+
+    # Cross-half global embedding invariance + VICReg-style variance floor against collapse
+    loss_inv = (1.0 - (out_a.peak_embed * out_b.peak_embed.detach()).sum(dim=-1)).mean() * 0.5 + (
+        1.0 - (out_b.peak_embed * out_a.peak_embed.detach()).sum(dim=-1)
+    ).mean() * 0.5
+    std_a = torch.sqrt(out_a.peak_embed.float().var(dim=0, unbiased=False) + 1e-4)
+    target_std = 1.0 / (float(out_a.peak_embed.shape[-1]) ** 0.5)
+    loss_var = F.relu(0.8 * target_std - std_a).mean()
+
+    total = loss_n2n + 0.20 * loss_inv + 0.50 * loss_var
+    stats = {
+        "ssl_tot": float(total.item()),
+        "ssl_n2n": float(loss_n2n.item()),
+        "ssl_inv": float(loss_inv.item()),
+        "ssl_var": float(loss_var.item()),
+    }
+    return total, stats
+
+
+def peak_finetune_loss(
+    out: PeakNetOutput,
+    peak_mask: torch.Tensor,
+    apex_heatmap: torch.Tensor,
+    is_real_peak: torch.Tensor,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Stage 2 supervised fine-tuning loss for non-Gaussian segmentation, apex detection & quality."""
+    # 1. Dense non-Gaussian peak boundary segmentation: BCE + Soft Dice
+    l_mask_bce = F.binary_cross_entropy_with_logits(out.peak_mask_logits, peak_mask)
+    p_mask = torch.sigmoid(out.peak_mask_logits)
+    inter = (p_mask * peak_mask).sum(dim=-1)
+    denom = p_mask.sum(dim=-1) + peak_mask.sum(dim=-1) + 1e-4
+    # Compute Dice cleanly over all samples (on negatives both are ~0 -> 1 - (0+1e-4)/(0+1e-4) = 0)
+    l_mask_dice = (1.0 - (2.0 * inter + 1e-4) / (denom + 1e-4)).mean()
+    l_mask = l_mask_bce + 0.5 * l_mask_dice
+
+    # 2. Multi-peak co-eluting apex heatmap (up-weighted positive apex regions so sharp peaks aren't drowned out)
+    apex_w = 1.0 + 8.0 * apex_heatmap
+    l_apex = (F.binary_cross_entropy_with_logits(out.apex_logits, apex_heatmap, reduction="none") * apex_w).mean()
+
+    # 3. Window-level real peak vs noise/bleed/spike classification (replaces hand-crafted DQS)
+    l_qual = F.binary_cross_entropy_with_logits(out.quality_logit, is_real_peak)
+
+    total = 1.0 * l_mask + 1.5 * l_apex + 0.8 * l_qual
+    stats = {
+        "ft_tot": float(total.item()),
+        "ft_mask": float(l_mask.item()),
+        "ft_apex": float(l_apex.item()),
+        "ft_qual": float(l_qual.item()),
+    }
+    return total, stats
+
+
+def decode_and_integrate_peaks(
+    peak_prob: np.ndarray,
+    apex_prob: np.ndarray,
+    quality_score: float,
+    raw_intensities: np.ndarray,
+    rt_grid_sec: np.ndarray,
+    *,
+    quality_thresh: float = 0.50,
+    mask_thresh: float = 0.45,
+    apex_thresh: float = 0.35,
+    min_apex_sep_bins: int = 5,
+    min_width_bins: int = 3,
+) -> list[DecodedPeak]:
+    """Decode dense ChromaFM-Peak probabilities into non-Gaussian consensus peaks & exact physics areas.
+
+    NEVER hallucinates peak intensities: uses exact trapezoidal integration of baseline-subtracted
+    raw intensities inside each predicted non-Gaussian boundary `[start_idx, end_idx]`, splitting
+    multi-peak overlapping regions cleanly at the valley between consecutive predicted apexes.
+    """
+    if float(quality_score) < quality_thresh:
+        return []
+
+    l_win = peak_prob.size
+    active = peak_prob >= mask_thresh
+    if int(np.sum(active)) < min_width_bins:
+        return []
+
+    # Find contiguous active chromatographic regions
+    regions: list[tuple[int, int]] = []
+    in_reg = False
+    st = 0
+    for i in range(l_win):
+        if active[i] and not in_reg:
+            st = i
+            in_reg = True
+        elif not active[i] and in_reg:
+            if i - st >= min_width_bins:
+                regions.append((st, i - 1))
+            in_reg = False
+    if in_reg and (l_win - st >= min_width_bins):
+        regions.append((st, l_win - 1))
+
+    if not regions:
+        return []
+
+    x_raw = np.maximum(np.nan_to_num(raw_intensities, nan=0.0, posinf=0.0, neginf=0.0), 0.0).astype(np.float64)
+    consensus_eic = np.percentile(x_raw, 90, axis=0) if x_raw.shape[0] >= 2 else x_raw[0]
+
+    # Estimate per-run local baseline from inactive frames outside predicted peaks
+    bg_mask = ~active
+    if int(np.sum(bg_mask)) >= 4:
+        bg_level = np.percentile(x_raw[:, bg_mask], 25, axis=1, keepdims=True)
+    else:
+        bg_level = np.percentile(x_raw, 10, axis=1, keepdims=True)
+    x_corr = np.maximum(x_raw - bg_level, 0.0)
+
+    decoded: list[DecodedPeak] = []
+    for reg_st, reg_en in regions:
+        # Detect local maxima in apex_prob inside this active region (greedy NMS by confidence)
+        cand_apexes: list[tuple[float, int]] = []
+        for idx in range(reg_st, reg_en + 1):
+            val = float(apex_prob[idx])
+            if val < apex_thresh:
+                continue
+            lo = max(reg_st, idx - 1)
+            hi = min(reg_en, idx + 1)
+            if val >= float(np.max(apex_prob[lo : hi + 1])):
+                cand_apexes.append((val, idx))
+        cand_apexes.sort(reverse=True)
+        picked_apexes: list[tuple[int, float]] = []
+        for val, idx in cand_apexes:
+            if all(abs(idx - prev_idx) >= min_apex_sep_bins for prev_idx, _ in picked_apexes):
+                picked_apexes.append((idx, val))
+        if not picked_apexes:
+            # Fallback: single broad/overloaded peak whose apex_prob was slightly below threshold
+            best_i = reg_st + int(np.argmax(apex_prob[reg_st : reg_en + 1]))
+            if float(apex_prob[best_i]) >= 0.20:
+                picked_apexes.append((best_i, float(apex_prob[best_i])))
+            else:
+                continue
+        picked_apexes.sort(key=lambda t: t[0])
+
+        # Split co-eluting multi-apex regions cleanly at the valley (minimum of consensus EIC * peak_prob)
+        split_bounds: list[tuple[int, int, int, float]] = []
+        cur_st = reg_st
+        for k_i, (ap_i, ap_conf) in enumerate(picked_apexes):
+            if k_i + 1 < len(picked_apexes):
+                nxt_ap = picked_apexes[k_i + 1][0]
+                if nxt_ap > ap_i + 1:
+                    valley_slice = consensus_eic[ap_i + 1 : nxt_ap] * np.maximum(peak_prob[ap_i + 1 : nxt_ap], 0.05)
+                    cut = ap_i + 1 + int(np.argmin(valley_slice))
+                else:
+                    cut = ap_i
+                split_bounds.append((cur_st, ap_i, cut, ap_conf))
+                cur_st = cut
+            else:
+                split_bounds.append((cur_st, ap_i, reg_en, ap_conf))
+
+        for s_i, ap_i, e_i, ap_conf in split_bounds:
+            if e_i - s_i + 1 < 2:
+                continue
+            rt_sub = rt_grid_sec[s_i : e_i + 1]
+            # Exact physics trapezoidal area integration per run (zero neural hallucination!)
+            areas = np.trapezoid(x_corr[:, s_i : e_i + 1], rt_sub, axis=1).astype(np.float32)
+            decoded.append(
+                DecodedPeak(
+                    start_idx=int(s_i),
+                    apex_idx=int(ap_i),
+                    end_idx=int(e_i),
+                    apex_rt_sec=float(rt_grid_sec[ap_i]),
+                    start_rt_sec=float(rt_grid_sec[s_i]),
+                    end_rt_sec=float(rt_grid_sec[e_i]),
+                    quality_score=float(quality_score),
+                    apex_confidence=float(ap_conf),
+                    areas=areas,
+                )
+            )
+    return decoded

@@ -1,0 +1,330 @@
+"""Train ChromaFM-Peak: Stage 1 Self-Supervised Pretraining (SSL) & Stage 2 Fine-Tuning.
+
+Usage:
+  # Stage 1: Self-Supervised Masked Cross-Half Noise2Noise Pretraining on real unlabeled Parquet EICs
+  PYTHONPATH=src python scripts/train_peak_ssl.py \
+    --mode ssl \
+    --ssl-data-dir /tmp/chromafm_peak_ssl_data \
+    --output-dir /tmp/chromafm_peak_ssl_ckpt \
+    --epochs 20 --batch-size 256
+
+  # Stage 2: Fine-Tune SSL encoder on non-Gaussian ground truth (or from scratch without --init-ssl!)
+  PYTHONPATH=src python scripts/train_peak_ssl.py \
+    --mode finetune \
+    --init-ssl /tmp/chromafm_peak_ssl_ckpt/peak_ssl_best.pt \
+    --output-dir /tmp/chromafm_peak_ft_ssl \
+    --train-samples 16000 --val-samples 2000 --epochs 25 --batch-size 128
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+import json
+from pathlib import Path
+import time
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, TensorDataset
+
+from chromafm.peak_ssl.features import generate_synthetic_eic_samples
+from chromafm.peak_ssl.model import (
+    ChromaFMPeakConfig,
+    ChromaFMPeakNet,
+    peak_finetune_loss,
+    peak_ssl_loss,
+)
+
+
+def _load_ssl_shards(data_dir: Path, val_frac: float = 0.10, seed: int = 42) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Load `.npz` Half-Cohort EIC SSL shards with strict study-level train/val split."""
+    shards = sorted(data_dir.glob("eic_ssl_shard_*.npz"))
+    if not shards:
+        raise FileNotFoundError(f"No eic_ssl_shard_*.npz files found in {data_dir}")
+
+    parts_a, parts_b, parts_m, parts_an, parts_ch, parts_po, parts_st = [], [], [], [], [], [], []
+    for sp in shards:
+        with np.load(sp, allow_pickle=True) as z:
+            parts_a.append(z["half_a"])
+            parts_b.append(z["half_b"])
+            parts_m.append(z["metrology"])
+            parts_an.append(z["analyzer_id"])
+            parts_ch.append(z["chrom_id"])
+            parts_po.append(z["polarity_id"])
+            parts_st.append(z["study_id"].astype(str))
+
+    half_a = np.concatenate(parts_a, axis=0)
+    half_b = np.concatenate(parts_b, axis=0)
+    met = np.concatenate(parts_m, axis=0)
+    an = np.concatenate(parts_an, axis=0)
+    ch = np.concatenate(parts_ch, axis=0)
+    po = np.concatenate(parts_po, axis=0)
+    studies = np.concatenate(parts_st, axis=0)
+
+    uniq_st = sorted(set(studies.tolist()))
+    rng = np.random.default_rng(seed)
+    rng.shuffle(uniq_st)
+    n_val = max(1, int(round(len(uniq_st) * val_frac))) if len(uniq_st) >= 2 else 0
+    val_set = set(uniq_st[:n_val])
+    val_mask = np.isin(studies, list(val_set)) if val_set else np.zeros(len(studies), dtype=bool)
+    tr_mask = ~val_mask
+
+    def _slice(m: np.ndarray) -> dict[str, np.ndarray]:
+        return {
+            "half_a": half_a[m],
+            "half_b": half_b[m],
+            "metrology": met[m],
+            "analyzer_id": an[m],
+            "chrom_id": ch[m],
+            "polarity_id": po[m],
+        }
+
+    print(
+        f"[peak-ssl] Loaded {len(shards)} shard(s): train={int(tr_mask.sum()):,} windows "
+        f"({len(uniq_st) - len(val_set)} studies) | val={int(val_mask.sum()):,} windows ({len(val_set)} studies)",
+        flush=True,
+    )
+    return _slice(tr_mask), _slice(val_mask)
+
+
+def _train_ssl(args: argparse.Namespace, device: torch.device) -> None:
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tr_d, va_d = _load_ssl_shards(Path(args.ssl_data_dir), seed=args.seed)
+
+    cfg = ChromaFMPeakConfig(
+        d_model=args.d_model,
+        n_layers=args.n_layers,
+        use_optional_modality=not args.no_modality,
+    )
+    model = ChromaFMPeakNet(cfg).to(device)
+    n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"[peak-ssl] ChromaFMPeakNet: {n_params / 1e6:.2f}M params | modality={cfg.use_optional_modality}", flush=True)
+
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs, eta_min=args.lr * 0.05)
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+
+    n_tr = tr_d["half_a"].shape[0]
+    n_va = va_d["half_a"].shape[0]
+    rng = np.random.default_rng(args.seed)
+    best_val = float("inf")
+    history: list[dict[str, float]] = []
+
+    for ep in range(1, args.epochs + 1):
+        t0 = time.perf_counter()
+        model.train()
+        perm = rng.permutation(n_tr)
+        tr_tot, tr_n2n, tr_inv, steps = 0.0, 0.0, 0.0, 0
+        for s in range(0, n_tr, args.batch_size):
+            idx = perm[s : s + args.batch_size]
+            if idx.size < 8:
+                continue
+            ha = torch.from_numpy(tr_d["half_a"][idx].astype(np.float32)).to(device, non_blocking=True)
+            hb = torch.from_numpy(tr_d["half_b"][idx].astype(np.float32)).to(device, non_blocking=True)
+            mv = torch.from_numpy(tr_d["metrology"][idx]).to(device, non_blocking=True)
+            an = torch.from_numpy(tr_d["analyzer_id"][idx].astype(np.int64)).to(device, non_blocking=True)
+            ch = torch.from_numpy(tr_d["chrom_id"][idx].astype(np.int64)).to(device, non_blocking=True)
+            po = torch.from_numpy(tr_d["polarity_id"][idx].astype(np.int64)).to(device, non_blocking=True)
+
+            # Random horizontal flip augmentation (reverses tailing <-> fronting cleanly in SSL!)
+            if float(rng.random()) < 0.5:
+                ha = torch.flip(ha, dims=[-1])
+                hb = torch.flip(hb, dims=[-1])
+
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                loss, st = peak_ssl_loss(
+                    model, ha, hb, mv, mask_ratio=args.mask_ratio, analyzer_id=an, chrom_id=ch, polarity_id=po
+                )
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            tr_tot += st["ssl_tot"]
+            tr_n2n += st["ssl_n2n"]
+            tr_inv += st["ssl_inv"]
+            steps += 1
+        sched.step()
+
+        val_n2n = tr_n2n / max(steps, 1)
+        if n_va >= 8:
+            model.eval()
+            v_sum, v_steps = 0.0, 0
+            with torch.no_grad():
+                for s in range(0, n_va, args.batch_size):
+                    ha = torch.from_numpy(va_d["half_a"][s : s + args.batch_size].astype(np.float32)).to(device)
+                    hb = torch.from_numpy(va_d["half_b"][s : s + args.batch_size].astype(np.float32)).to(device)
+                    mv = torch.from_numpy(va_d["metrology"][s : s + args.batch_size]).to(device)
+                    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                        _, vst = peak_ssl_loss(model, ha, hb, mv, mask_ratio=args.mask_ratio)
+                    v_sum += vst["ssl_n2n"]
+                    v_steps += 1
+            val_n2n = v_sum / max(v_steps, 1)
+
+        rec = {
+            "epoch": ep,
+            "train_tot": round(tr_tot / max(steps, 1), 4),
+            "train_n2n": round(tr_n2n / max(steps, 1), 4),
+            "train_inv": round(tr_inv / max(steps, 1), 4),
+            "val_n2n": round(val_n2n, 4),
+            "sec": round(time.perf_counter() - t0, 1),
+        }
+        history.append(rec)
+        print(
+            f"[SSL Epoch {ep:02d}/{args.epochs:02d}] {rec['sec']:4.1f}s | "
+            f"tot={rec['train_tot']:.4f} n2n={rec['train_n2n']:.4f} inv={rec['train_inv']:.4f} | val_n2n={val_n2n:.4f}",
+            flush=True,
+        )
+        if val_n2n < best_val:
+            best_val = val_n2n
+            torch.save({"config": asdict(cfg), "state_dict": model.state_dict(), "val_n2n": best_val}, out_dir / "peak_ssl_best.pt")
+
+    (out_dir / "ssl_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
+
+
+def _eval_ft_metrics(model: ChromaFMPeakNet, loader: DataLoader, device: torch.device, use_bf16: bool) -> dict[str, float]:
+    model.eval()
+    inter_s, union_s = 0.0, 0.0
+    q_preds, q_trues = [], []
+    loss_s, steps = 0.0, 0
+    with torch.no_grad():
+        for ch, mv, pm, ah, ir in loader:
+            ch, mv, pm, ah, ir = ch.to(device), mv.to(device), pm.to(device), ah.to(device), ir.to(device)
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                out = model(ch, mv)
+                loss, _ = peak_finetune_loss(out, pm, ah, ir)
+            loss_s += float(loss.item())
+            steps += 1
+            pred_m = (torch.sigmoid(out.peak_mask_logits) >= 0.45).float()
+            gt_m = (pm >= 0.5).float()
+            inter_s += float((pred_m * gt_m).sum().item())
+            union_s += float(((pred_m + gt_m) > 0.5).float().sum().item())
+            q_preds.append(torch.sigmoid(out.quality_logit).float().cpu().numpy())
+            q_trues.append(ir.float().cpu().numpy())
+    qp = np.concatenate(q_preds)
+    qt = np.concatenate(q_trues)
+    q_acc = float(np.mean((qp >= 0.5) == (qt >= 0.5)))
+    return {
+        "val_loss": round(loss_s / max(steps, 1), 4),
+        "val_mask_iou": round(inter_s / max(union_s, 1.0), 4),
+        "val_qual_acc": round(q_acc, 4),
+    }
+
+
+def _train_finetune(args: argparse.Namespace, device: torch.device) -> None:
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.init_ssl:
+        ckpt = torch.load(args.init_ssl, map_location="cpu", weights_only=False)
+        cfg = ChromaFMPeakConfig(**ckpt["config"])
+        model = ChromaFMPeakNet(cfg).to(device)
+        model.load_state_dict(ckpt["state_dict"], strict=True)
+        print(f"[peak-ft] Initialized from SSL checkpoint {args.init_ssl} (val_n2n={ckpt.get('val_n2n')})", flush=True)
+    else:
+        cfg = ChromaFMPeakConfig(
+            d_model=args.d_model,
+            n_layers=args.n_layers,
+            use_optional_modality=not args.no_modality,
+        )
+        model = ChromaFMPeakNet(cfg).to(device)
+        print("[peak-ft] Training from SCRATCH (no SSL init)", flush=True)
+
+    if args.freeze_backbone:
+        for name, p in model.named_parameters():
+            if not any(name.startswith(k) for k in ("mask_head", "apex_head", "quality_head", "pool_gate")):
+                p.requires_grad_(False)
+        print("[peak-ft] Frozen SSL backbone (training lightweight heads only)", flush=True)
+
+    print(f"[peak-ft] Generating synthetic non-Gaussian train={args.train_samples} / val={args.val_samples}...", flush=True)
+    tr_syn = generate_synthetic_eic_samples(args.train_samples, seed=args.seed)
+    va_syn = generate_synthetic_eic_samples(args.val_samples, seed=args.seed + 10_000)
+
+    tr_ds = TensorDataset(
+        torch.from_numpy(tr_syn.channels),
+        torch.from_numpy(tr_syn.metrology_vec),
+        torch.from_numpy(tr_syn.peak_mask),
+        torch.from_numpy(tr_syn.apex_heatmap),
+        torch.from_numpy(tr_syn.is_real_peak),
+    )
+    va_ds = TensorDataset(
+        torch.from_numpy(va_syn.channels),
+        torch.from_numpy(va_syn.metrology_vec),
+        torch.from_numpy(va_syn.peak_mask),
+        torch.from_numpy(va_syn.apex_heatmap),
+        torch.from_numpy(va_syn.is_real_peak),
+    )
+    tr_loader = DataLoader(tr_ds, batch_size=args.batch_size, shuffle=True, drop_last=False)
+    va_loader = DataLoader(va_ds, batch_size=args.batch_size, shuffle=False)
+
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr, weight_decay=1e-2)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs, eta_min=args.lr * 0.05)
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+
+    best_iou = -1.0
+    history: list[dict[str, float]] = []
+    for ep in range(1, args.epochs + 1):
+        t0 = time.perf_counter()
+        model.train()
+        tr_l, steps = 0.0, 0
+        for ch, mv, pm, ah, ir in tr_loader:
+            ch, mv, pm, ah, ir = ch.to(device), mv.to(device), pm.to(device), ah.to(device), ir.to(device)
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                out = model(ch, mv)
+                loss, _ = peak_finetune_loss(out, pm, ah, ir)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            tr_l += float(loss.item())
+            steps += 1
+        sched.step()
+        val_m = _eval_ft_metrics(model, va_loader, device, use_bf16)
+        rec = {"epoch": ep, "train_loss": round(tr_l / max(steps, 1), 4), **val_m, "sec": round(time.perf_counter() - t0, 1)}
+        history.append(rec)
+        print(
+            f"[FT Epoch {ep:02d}/{args.epochs:02d}] {rec['sec']:4.1f}s | tr={rec['train_loss']:.4f} | "
+            f"val_loss={val_m['val_loss']:.4f} iou={val_m['val_mask_iou']:.4f} qual_acc={val_m['val_qual_acc']:.4f}",
+            flush=True,
+        )
+        if val_m["val_mask_iou"] > best_iou:
+            best_iou = val_m["val_mask_iou"]
+            torch.save(
+                {"config": asdict(cfg), "state_dict": model.state_dict(), "val_metrics": val_m, "init_ssl": args.init_ssl},
+                out_dir / "peak_ft_best.pt",
+            )
+
+    (out_dir / "ft_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train ChromaFM-Peak (Stage 1 SSL & Stage 2 Fine-Tuning).")
+    parser.add_argument("--mode", choices=["ssl", "finetune"], required=True)
+    parser.add_argument("--ssl-data-dir", default="/tmp/chromafm_peak_ssl_data")
+    parser.add_argument("--init-ssl", default=None, help="Path to Stage 1 peak_ssl_best.pt for Stage 2 fine-tuning.")
+    parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--d-model", type=int, default=128)
+    parser.add_argument("--n-layers", type=int, default=4)
+    parser.add_argument("--no-modality", action="store_true", help="Disable optional categorical metadata FiLM.")
+    parser.add_argument("--freeze-backbone", action="store_true", help="Freeze SSL encoder during Stage 2 fine-tuning.")
+    parser.add_argument("--mask-ratio", type=float, default=0.40)
+    parser.add_argument("--train-samples", type=int, default=16000)
+    parser.add_argument("--val-samples", type=int, default=2000)
+    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    torch.manual_seed(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"[peak-ssl] device={device} | mode={args.mode}", flush=True)
+    if args.mode == "ssl":
+        _train_ssl(args, device)
+    else:
+        _train_finetune(args, device)
+
+
+if __name__ == "__main__":
+    main()
