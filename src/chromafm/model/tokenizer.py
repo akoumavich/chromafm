@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -326,7 +327,8 @@ def _pqn_normalize_areas(
     # before computing the consensus reference spectrum so multi-batch sensitivity jumps
     # across Pooled-QCs cannot distort the reference profile.
     ref_pos_only = np.where(ref_mat > 0.0, ref_mat, np.nan)
-    with np.errstate(all="ignore"):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)
         run_meds = np.nanmedian(ref_pos_only, axis=0)
     valid_run_meds = run_meds[np.isfinite(run_meds) & (run_meds > 0.0)]
     if valid_run_meds.size == 0:
@@ -338,7 +340,8 @@ def _pqn_normalize_areas(
     ref_spec = np.median(ref_prescaled, axis=1)
     if int(np.count_nonzero(ref_spec > 0.0)) < min_shared_features:
         ref_pos = np.where(ref_prescaled > 0.0, ref_prescaled, np.nan)
-        with np.errstate(all="ignore"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)
             ref_spec = np.nan_to_num(np.nanmedian(ref_pos, axis=1), nan=0.0)
 
     pos_ref = ref_spec > 0.0

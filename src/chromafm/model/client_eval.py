@@ -33,6 +33,7 @@ from torch.utils.data import DataLoader
 
 from chromafm.corpus.worker import _parse_s3_uri, s3_download_file
 from chromafm.model.architecture import ChromaFMModel
+from chromafm.model.batch_correction import combat_batch_correct
 from chromafm.model.dataset import DiskBackedChromaFMDataset, make_collate_fn
 
 _NA_TOKENS = {"", "na", "n/a", "nan", "none", "null", "-"}
@@ -562,10 +563,17 @@ def _finetune_single_split(
     return _score_predictions(y[te], probs, n_classes)
 
 
+def _zscore_cols(mat: np.ndarray) -> np.ndarray:
+    mu = np.mean(mat, axis=0, keepdims=True)
+    sd = np.maximum(np.std(mat, axis=0, keepdims=True), 1e-6)
+    return ((mat - mu) / sd).astype(np.float32)
+
+
 def _eval_task_on_unit(
     *,
     embs_unit: np.ndarray,
     x_raw_unit: np.ndarray,
+    x_raw_combat_unit: np.ndarray | None = None,
     labels: list[str],
     ds: DiskBackedChromaFMDataset,
     unit_ds_idxs: list[int],
@@ -610,6 +618,15 @@ def _eval_task_on_unit(
     r5 = _fit_logreg_fewshot(x_raw, y, n_cls, draws, c_reg=0.1, standardize=True)
     if r5 is not None:
         out["raw_ms1_fewshot5_auroc"] = r5
+
+    if x_raw_combat_unit is not None:
+        x_raw_cb = x_raw_combat_unit[keep]
+        cb_cv = _fit_logreg_cv(x_raw_cb, y, n_cls, c_reg=0.1, standardize=True, seed=seed)
+        if cb_cv is not None:
+            out["raw_ms1_combat_acc"], out["raw_ms1_combat_auroc"] = cb_cv
+        cb5 = _fit_logreg_fewshot(x_raw_cb, y, n_cls, draws, c_reg=0.1, standardize=True)
+        if cb5 is not None:
+            out["raw_ms1_combat_fewshot5_auroc"] = cb5
 
     if run_finetune and model is not None and device is not None and cached_penult is not None:
         from sklearn.model_selection import StratifiedKFold  # type: ignore[import-not-found]
@@ -814,11 +831,15 @@ def evaluate_client_dataset(
         bio_ds_idxs = [u_idxs[k] for k in bio_loc]
         bio_embs = u_embs[bio_loc]
         bio_raw = _build_raw_ms1_matrix(ds, bio_ds_idxs, zscore=False)
-        bio_raw_z = _build_raw_ms1_matrix(ds, bio_ds_idxs, zscore=True)
+        bio_raw_z = _zscore_cols(bio_raw)
         bio_sex = [u_meta[k].get("sex", "") for k in bio_loc]
         bio_cc = [u_meta[k].get("case_or_control", "") for k in bio_loc]
         bio_batches = [u_meta[k].get("batch", "") for k in bio_loc]
         bio_subjs = [u_meta[k].get("subject_id", "") for k in bio_loc]
+
+        has_multi_batch = len({b for b in bio_batches if b}) >= 2
+        bio_raw_combat = combat_batch_correct(bio_raw, bio_batches) if has_multi_batch else None
+        bio_raw_combat_z = _zscore_cols(bio_raw_combat) if bio_raw_combat is not None else None
 
         cached_penult = (
             _extract_penultimate_states(model, ds, bio_ds_idxs, device=device, use_bf16=use_bf16)
@@ -829,6 +850,7 @@ def evaluate_client_dataset(
         sex_res = _eval_task_on_unit(
             embs_unit=bio_embs,
             x_raw_unit=bio_raw,
+            x_raw_combat_unit=bio_raw_combat,
             labels=bio_sex,
             ds=ds,
             unit_ds_idxs=bio_ds_idxs,
@@ -844,6 +866,7 @@ def evaluate_client_dataset(
         cc_res = _eval_task_on_unit(
             embs_unit=bio_embs,
             x_raw_unit=bio_raw,
+            x_raw_combat_unit=bio_raw_combat,
             labels=bio_cc,
             ds=ds,
             unit_ds_idxs=bio_ds_idxs,
@@ -872,6 +895,11 @@ def evaluate_client_dataset(
             if len(b_valid) >= 8
             else None
         )
+        raw_combat_b_sil = (
+            _cosine_silhouette(bio_raw_combat_z[b_valid], [bio_batches[k] for k in b_valid])
+            if (bio_raw_combat_z is not None and len(b_valid) >= 8)
+            else None
+        )
         fm_b_sil = (
             _cosine_silhouette(bio_embs[b_valid], [bio_batches[k] for k in b_valid])
             if len(b_valid) >= 8
@@ -886,6 +914,7 @@ def evaluate_client_dataset(
             "pooled_qc_cosine": qc_mean,
             "pooled_qc_median_cosine": qc_med,
             "raw_ms1_batch_silhouette": raw_b_sil,
+            "raw_ms1_combat_batch_silhouette": raw_combat_b_sil,
             "chromafm_batch_silhouette": fm_b_sil,
             "sex": sex_res,
             "case_or_control": cc_res,
@@ -893,6 +922,7 @@ def evaluate_client_dataset(
         unit_payloads[uid] = {
             "embs": bio_embs,
             "raw": bio_raw,
+            "raw_combat": bio_raw_combat,
             "sex": bio_sex,
             "cc": bio_cc,
             "subjs": bio_subjs,
@@ -945,9 +975,14 @@ def evaluate_client_dataset(
                 "random_r1": round(1.0 / float(len(shared_subjs)), 4),
             }
 
-            # Paired concatenated features [h_neg, h_pos] vs Raw [x_neg, x_pos]
+            # Paired concatenated features [h_neg, h_pos] vs Raw [x_neg, x_pos] vs Raw+ComBat
             comb_emb = np.concatenate([en, ep], axis=1)
             comb_raw = np.concatenate([nd["raw"][ni], pd_u["raw"][pi]], axis=1)
+            comb_raw_cb = (
+                np.concatenate([nd["raw_combat"][ni], pd_u["raw_combat"][pi]], axis=1)
+                if (nd.get("raw_combat") is not None and pd_u.get("raw_combat") is not None)
+                else None
+            )
             for tname, tkey in (("sex", "sex"), ("case_or_control", "cc")):
                 lbls = [nd[tkey][k] or pd_u[tkey][p] for k, p in zip(ni, pi, strict=True)]
                 cnt = Counter(lb for lb in lbls if lb)
@@ -958,7 +993,7 @@ def evaluate_client_dataset(
                     draws_p = _fewshot_draws(y_p, len(vcls), k_shot=5, n_trials=max(1, ft_fewshot_trials), seed=seed)
                     f_cv = _fit_logreg_cv(comb_emb[kp], y_p, len(vcls), c_reg=1.0, standardize=False, seed=seed)
                     r_cv = _fit_logreg_cv(comb_raw[kp], y_p, len(vcls), c_reg=0.1, standardize=True, seed=seed)
-                    paired_res[f"paired_concat_{tname}"] = {
+                    rec_p: dict[str, Any] = {
                         "n_samples": len(kp),
                         "classes": vcls,
                         "probe_acc": f_cv[0] if f_cv else None,
@@ -972,6 +1007,14 @@ def evaluate_client_dataset(
                             comb_raw[kp], y_p, len(vcls), draws_p, c_reg=0.1, standardize=True
                         ),
                     }
+                    if comb_raw_cb is not None:
+                        cb_cv = _fit_logreg_cv(comb_raw_cb[kp], y_p, len(vcls), c_reg=0.1, standardize=True, seed=seed)
+                        rec_p["raw_ms1_combat_acc"] = cb_cv[0] if cb_cv else None
+                        rec_p["raw_ms1_combat_auroc"] = cb_cv[1] if cb_cv else None
+                        rec_p["raw_ms1_combat_fewshot5_auroc"] = _fit_logreg_fewshot(
+                            comb_raw_cb[kp], y_p, len(vcls), draws_p, c_reg=0.1, standardize=True
+                        )
+                    paired_res[f"paired_concat_{tname}"] = rec_p
 
         paired_res["cross_polarity_zero_shot_sex"] = xpol_sex
         paired_res["cross_polarity_zero_shot_case_or_control"] = xpol_cc
@@ -1115,11 +1158,15 @@ def render_client_embeddings_figures(
 
         bio_ds_idxs = [u_idxs[k] for k in bio_loc]
         bio_embs = embs[bio_ds_idxs]
-        bio_raw = _build_raw_ms1_matrix(ds, bio_ds_idxs, zscore=True)
+        bio_raw_unnorm = _build_raw_ms1_matrix(ds, bio_ds_idxs, zscore=False)
+        bio_raw = _zscore_cols(bio_raw_unnorm)
         bio_batches = [u_meta[k].get("batch", "") or "unknown" for k in bio_loc]
         bio_sex = [u_meta[k].get("sex", "") for k in bio_loc]
         bio_cc = [u_meta[k].get("case_or_control", "") for k in bio_loc]
         bio_subjs = [u_meta[k].get("subject_id", "") for k in bio_loc]
+
+        ordered_batches = sorted(set(bio_batches), key=_batch_sort_key)
+        has_combat = len([b for b in ordered_batches if b != "unknown"]) >= 2
 
         raw_pca, (rv1, rv2) = _pca_2d(bio_raw)
         fm_pca, (fv1, fv2) = _pca_2d(bio_embs)
@@ -1129,20 +1176,34 @@ def render_client_embeddings_figures(
         raw_b_sil = _cosine_silhouette(bio_raw, bio_batches)
         fm_b_sil = _cosine_silhouette(bio_embs, bio_batches)
 
-        ordered_batches = sorted(set(bio_batches), key=_batch_sort_key)
         b_cmap = plt.get_cmap("viridis")
         b_colors = {
             b: b_cmap(i / float(max(1, len(ordered_batches) - 1))) for i, b in enumerate(ordered_batches)
         }
 
-        row_specs = [
-            (raw_pca, f"Raw MS1 — 2D PCA ({rv1:.0f}%+{rv2:.0f}%)", raw_b_sil),
-            (fm_pca, f"ChromaFM h_bio — 2D PCA ({fv1:.0f}%+{fv2:.0f}%)", fm_b_sil),
-            (raw_tsne, "Raw MS1 — 2D t-SNE (euclidean)", raw_b_sil),
-            (fm_tsne, "ChromaFM h_bio — 2D t-SNE (cosine)", fm_b_sil),
-        ]
+        if has_combat:
+            bio_raw_cb = _zscore_cols(combat_batch_correct(bio_raw_unnorm, bio_batches))
+            cb_pca, (cbv1, cbv2) = _pca_2d(bio_raw_cb)
+            cb_tsne = _tsne_2d(bio_raw_cb, metric="euclidean", seed=seed)
+            cb_b_sil = _cosine_silhouette(bio_raw_cb, bio_batches)
+            row_specs = [
+                (raw_pca, f"Raw MS1 — 2D PCA ({rv1:.0f}%+{rv2:.0f}%)", raw_b_sil),
+                (cb_pca, f"Raw MS1 + ComBat (batch IDs) — 2D PCA ({cbv1:.0f}%+{cbv2:.0f}%)", cb_b_sil),
+                (fm_pca, f"ChromaFM h_bio (zero-shot) — 2D PCA ({fv1:.0f}%+{fv2:.0f}%)", fm_b_sil),
+                (raw_tsne, "Raw MS1 — 2D t-SNE (euclidean)", raw_b_sil),
+                (cb_tsne, "Raw MS1 + ComBat (batch IDs) — 2D t-SNE (euclidean)", cb_b_sil),
+                (fm_tsne, "ChromaFM h_bio (zero-shot) — 2D t-SNE (cosine)", fm_b_sil),
+            ]
+        else:
+            row_specs = [
+                (raw_pca, f"Raw MS1 — 2D PCA ({rv1:.0f}%+{rv2:.0f}%)", raw_b_sil),
+                (fm_pca, f"ChromaFM h_bio — 2D PCA ({fv1:.0f}%+{fv2:.0f}%)", fm_b_sil),
+                (raw_tsne, "Raw MS1 — 2D t-SNE (euclidean)", raw_b_sil),
+                (fm_tsne, "ChromaFM h_bio — 2D t-SNE (cosine)", fm_b_sil),
+            ]
 
-        fig, axes = plt.subplots(4, 3, figsize=(18, 20), dpi=220)
+        n_rows = len(row_specs)
+        fig, axes = plt.subplots(n_rows, 3, figsize=(18, 4.9 * n_rows), dpi=220)
         for r_i, (coords, row_lbl, b_sil) in enumerate(row_specs):
             # Col 1: Batch Order (b1 -> b7 chronologically ordered)
             ax0 = axes[r_i, 0]
@@ -1223,10 +1284,10 @@ def render_client_embeddings_figures(
         short_tag = re.sub(r"[^a-zA-Z0-9_]+", "_", uid).lower().removeprefix("client_")
         fig.suptitle(
             f"Client Cohort {uid} (n={len(bio_loc)} biological runs, {len(ordered_batches)} batches) — "
-            "Raw MS1 vs ChromaFM (PCA & t-SNE)",
+            + ("Raw MS1 vs Raw MS1 + ComBat vs ChromaFM (PCA & t-SNE)" if has_combat else "Raw MS1 vs ChromaFM (PCA & t-SNE)"),
             fontsize=13,
             fontweight="bold",
-            y=0.995,
+            y=0.996,
         )
         fig.tight_layout(rect=[0, 0, 1, 0.985])
         fpath = out_dir / f"client_{short_tag}_embeddings.png"

@@ -32,6 +32,7 @@ from chromafm.model.alignment import (
     preindex_unit,
 )
 from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
+from chromafm.model.batch_correction import combat_batch_correct, qc_rlsc_drift_correct
 from chromafm.model.client_eval import evaluate_client_dataset
 from chromafm.model.dataset import DiskBackedChromaFMDataset, make_collate_fn, sync_corpus_for_training
 from chromafm.model.twin_eval import (
@@ -460,12 +461,73 @@ def _finetune_single_split(
     return _score_predictions(y[te], probs, n_classes)
 
 
+def _load_unit_technical_meta(assay_dirs: list[Path]) -> dict[tuple[str, str], tuple[str, float | None]]:
+    """Load optional (batch_id, injection_order) from runs_metadata.parquet for batch-corrected baselines."""
+    out: dict[tuple[str, str], tuple[str, float | None]] = {}
+    bad = {"", "na", "n/a", "nan", "none", "null", "unknown", "missing", "-"}
+    for adir in assay_dirs:
+        mp = adir / "runs_metadata.parquet"
+        if not mp.exists():
+            continue
+        try:
+            df = pd.read_parquet(mp)
+        except Exception:
+            continue
+        cols = [c for c in ("run_id", "batch_id", "injection_order") if c in df.columns]
+        if "run_id" not in cols or len(cols) == 1:
+            continue
+        uid = adir.name
+        for rec in df[cols].to_dict(orient="records"):
+            rid = str(rec.get("run_id") or "").strip()
+            if not rid:
+                continue
+            b_raw = rec.get("batch_id")
+            b_str = "" if (b_raw is None or (isinstance(b_raw, float) and np.isnan(b_raw))) else str(b_raw).strip()
+            if b_str.lower() in bad:
+                b_str = ""
+            ord_raw = rec.get("injection_order")
+            ord_val: float | None = None
+            if ord_raw is not None and not (isinstance(ord_raw, float) and np.isnan(ord_raw)):
+                try:
+                    ord_val = float(ord_raw)
+                except (TypeError, ValueError):
+                    ord_val = None
+            if b_str or ord_val is not None:
+                out[(uid, rid)] = (b_str, ord_val)
+    return out
+
+
+def _derive_run_order(
+    ds: DiskBackedChromaFMDataset,
+    idxs: list[int],
+    tech_meta: dict[tuple[str, str], tuple[str, float | None]],
+) -> np.ndarray:
+    """Numeric injection order for an assay's runs (uses injection_order if available, else run_id rank)."""
+    keys: list[tuple[int, float, str]] = []
+    for i in idxs:
+        e = ds.index_entries[i]
+        _, ord_v = tech_meta.get((e.unit_id, e.run_id), ("", None))
+        if ord_v is not None and np.isfinite(ord_v):
+            keys.append((0, float(ord_v), e.run_id))
+        else:
+            keys.append((1, 0.0, e.run_id))
+    if all(k[0] == 0 for k in keys):
+        return np.array([k[1] for k in keys], dtype=np.float64)
+    order = sorted(range(len(idxs)), key=lambda pos: keys[pos])
+    ranks = np.empty(len(idxs), dtype=np.float64)
+    for r, pos in enumerate(order):
+        ranks[pos] = float(r)
+    return ranks
+
+
 def _within_study_phenotype_benchmark(
     embs: np.ndarray,
     labels: list[str],
     *,
     ds: DiskBackedChromaFMDataset | None = None,
     idxs: list[int] | None = None,
+    qc_idxs: list[int] | None = None,
+    tech_meta: dict[tuple[str, str], tuple[str, float | None]] | None = None,
     model: ChromaFMModel | None = None,
     device: torch.device | None = None,
     use_bf16: bool = False,
@@ -510,6 +572,36 @@ def _within_study_phenotype_benchmark(
         r5 = _fit_logreg_fewshot(x_raw, y, n_classes, draws, c_reg=0.1, standardize=True)
         if r5 is not None:
             out["raw_ms1_fewshot5_auroc"] = r5
+
+        # Label-free Pooled-QC LOESS drift correction baseline (Dunn et al., 2011) when >= 4 Pooled-QCs exist
+        if qc_idxs and len(qc_idxs) >= 4:
+            joint_idxs = keep_ds_idxs + list(qc_idxs)
+            x_joint = _build_raw_ms1_matrix(ds, joint_idxs)
+            qc_mask = np.zeros(len(joint_idxs), dtype=bool)
+            qc_mask[len(keep_ds_idxs) :] = True
+            r_ord = _derive_run_order(ds, joint_idxs, tech_meta or {})
+            x_rlsc = qc_rlsc_drift_correct(x_joint, qc_mask, run_order=r_ord)[: len(keep_ds_idxs)]
+            rlsc_cv = _fit_logreg_cv(x_rlsc, y, n_classes, c_reg=0.1, standardize=True, seed=seed)
+            if rlsc_cv is not None:
+                out["raw_ms1_qc_rlsc_acc"], out["raw_ms1_qc_rlsc_auroc"] = rlsc_cv
+            rlsc5 = _fit_logreg_fewshot(x_rlsc, y, n_classes, draws, c_reg=0.1, standardize=True)
+            if rlsc5 is not None:
+                out["raw_ms1_qc_rlsc_fewshot5_auroc"] = rlsc5
+
+        # Label-free Empirical-Bayes ComBat baseline (Johnson et al., 2007) when >= 2 explicit batches exist
+        if tech_meta:
+            b_labels = [
+                tech_meta.get((ds.index_entries[i].unit_id, ds.index_entries[i].run_id), ("", None))[0]
+                for i in keep_ds_idxs
+            ]
+            if len({b for b in b_labels if b}) >= 2:
+                x_cb = combat_batch_correct(x_raw, b_labels)
+                cb_cv = _fit_logreg_cv(x_cb, y, n_classes, c_reg=0.1, standardize=True, seed=seed)
+                if cb_cv is not None:
+                    out["raw_ms1_combat_acc"], out["raw_ms1_combat_auroc"] = cb_cv
+                cb5 = _fit_logreg_fewshot(x_cb, y, n_classes, draws, c_reg=0.1, standardize=True)
+                if cb5 is not None:
+                    out["raw_ms1_combat_fewshot5_auroc"] = cb5
 
         if run_finetune and model is not None and device is not None:
             from sklearn.model_selection import StratifiedKFold  # type: ignore[import-not-found]
@@ -942,13 +1034,18 @@ def evaluate_checkpoint(
         )
         print(f"[eval 1/4] Saved reusable sample embeddings -> {save_p}", flush=True)
 
-    # Goal 1: Within-study phenotype benchmarks (Frozen ChromaFM vs Fine-Tuned ChromaFM vs Raw MS1 Baseline)
+    # Goal 1: Within-study phenotype benchmarks (Frozen ChromaFM vs Fine-Tuned ChromaFM vs Raw MS1 / Batch-Corrected)
     t_stage = time.perf_counter()
     pheno_probes: dict[str, dict[str, float]] = {}
+    tech_meta = _load_unit_technical_meta(assay_dirs)
     by_unit_idx: dict[str, list[int]] = defaultdict(list)
+    by_unit_qc: dict[str, list[int]] = defaultdict(list)
     for i, s in enumerate(ds.index_entries):
+        uid_k = s.unit_id or f"{s.study_id}__{s.assay_id}"
         if s.phenotype_label and s.role == "biological":
-            by_unit_idx[s.unit_id or f"{s.study_id}__{s.assay_id}"].append(i)
+            by_unit_idx[uid_k].append(i)
+        elif s.role == "pooled_qc":
+            by_unit_qc[uid_k].append(i)
     print(f"[eval 2/4] Running Goal 1 within-study phenotype probes across {len(by_unit_idx)} units...", flush=True)
     for uid, idxs in sorted(by_unit_idx.items()):
         res_p = _within_study_phenotype_benchmark(
@@ -956,6 +1053,8 @@ def evaluate_checkpoint(
             [str(ds.index_entries[i].phenotype_label) for i in idxs],
             ds=ds,
             idxs=idxs,
+            qc_idxs=by_unit_qc.get(uid),
+            tech_meta=tech_meta,
             model=model,
             device=device,
             use_bf16=use_bf16,
@@ -1246,9 +1345,13 @@ def evaluate_checkpoint(
         "probe_auroc",
         "finetuned_auroc",
         "raw_ms1_auroc",
+        "raw_ms1_qc_rlsc_auroc",
+        "raw_ms1_combat_auroc",
         "frozen_fewshot5_auroc",
         "finetuned_fewshot5_auroc",
         "raw_ms1_fewshot5_auroc",
+        "raw_ms1_qc_rlsc_fewshot5_auroc",
+        "raw_ms1_combat_fewshot5_auroc",
     ):
         vals_m = [float(v[k_m]) for v in pheno_probes.values() if k_m in v and v[k_m] is not None]
         if vals_m:

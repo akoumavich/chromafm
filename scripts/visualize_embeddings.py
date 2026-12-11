@@ -37,6 +37,7 @@ from torch.utils.data import DataLoader
 
 from chromafm.corpus.worker import s3_download_file
 from chromafm.model.architecture import ChromaFMConfig, ChromaFMModel
+from chromafm.model.batch_correction import combat_batch_correct, qc_rlsc_drift_correct
 from chromafm.model.client_eval import render_client_embeddings_figures
 from chromafm.model.dataset import DiskBackedChromaFMDataset, make_collate_fn, sync_corpus_for_training
 from chromafm.model.twin_eval import (
@@ -151,7 +152,12 @@ def _study_silhouette_cosine(embs: np.ndarray, study_ids: list[str]) -> float | 
     return round(float(np.mean(sil_vals)), 4)
 
 
-def _build_raw_ms1_matrix(ds: DiskBackedChromaFMDataset, idxs: list[int]) -> np.ndarray:
+def _zscore_cols(mat: np.ndarray) -> np.ndarray:
+    std = np.std(mat, axis=0, keepdims=True)
+    return ((mat - np.mean(mat, axis=0, keepdims=True)) / np.where(std > 1e-6, std, 1.0)).astype(np.float32)
+
+
+def _build_raw_ms1_matrix(ds: DiskBackedChromaFMDataset, idxs: list[int], *, zscore: bool = True) -> np.ndarray:
     samples = [ds[i] for i in idxs]
     feat_to_col: dict[str, int] = {}
     for s in samples:
@@ -166,10 +172,7 @@ def _build_raw_ms1_matrix(ds: DiskBackedChromaFMDataset, idxs: list[int]) -> np.
         if s.feature_ids:
             for j, fid in enumerate(s.feature_ids):
                 mat[r_i, feat_to_col[fid]] = float(s.normalized_abundance[j])
-    # Zero-mean unit-variance per feature for clean PCA
-    std = np.std(mat, axis=0, keepdims=True)
-    mat = (mat - np.mean(mat, axis=0, keepdims=True)) / np.where(std > 1e-6, std, 1.0)
-    return mat
+    return _zscore_cols(mat) if zscore else mat
 
 
 _MISSING_TOKENS = {
@@ -764,19 +767,21 @@ def generate_visualizations(
             top_phenos = [p for p, _ in Counter(s_phenos).most_common(6)]
             p_colors = {p: tab10(k / 10.0) for k, p in enumerate(top_phenos)}
 
-            # Largest assay for Raw MS1 baseline (so Batch/Order vs Phenotype is directly visible!)
+            # Largest assay for Raw MS1 & Raw MS1 + Batch Correction baselines
             assay_counts = Counter(ds.index_entries[i].assay_id for i in s_idxs)
             main_assay = assay_counts.most_common(1)[0][0]
             main_local = [k for k, idx_g in enumerate(s_idxs) if ds.index_entries[idx_g].assay_id == main_assay]
             main_global = [s_idxs[k] for k in main_local]
-            raw_mat = _build_raw_ms1_matrix(ds, main_global)
+            raw_mat_unnorm = _build_raw_ms1_matrix(ds, main_global, zscore=False)
+            raw_mat = _zscore_cols(raw_mat_unnorm)
 
             # Raw MS1 batch / run-order labels
             raw_exp_batches = [
                 ont_map.get((ds.index_entries[i].unit_id, ds.index_entries[i].run_id), {}).get("batch_id", "")
                 for i in main_global
             ]
-            if len({b for b in raw_exp_batches if b}) >= 2:
+            has_exp_batches = len({b for b in raw_exp_batches if b}) >= 2
+            if has_exp_batches:
                 raw_batch_labels = [b or "Batch Unk" for b in raw_exp_batches]
                 raw_batch_kind = "Analytical Batch"
             else:
@@ -786,6 +791,41 @@ def generate_visualizations(
                 ]
                 raw_batch_labels = _run_order_quartiles([ds.index_entries[i].run_id for i in main_global], raw_inj)
                 raw_batch_kind = "Run-Order Quartile"
+
+            # Batch-corrected Raw MS1 baseline (priority: ComBat(batch) -> QC-RLSC(Pooled-QC) -> ComBat(Q1-Q4))
+            main_qc_global = [
+                i
+                for i, e in enumerate(ds.index_entries)
+                if e.study_id == sid and e.assay_id == main_assay and e.role == "pooled_qc"
+            ]
+            if has_exp_batches:
+                raw_bc_mat = _zscore_cols(combat_batch_correct(raw_mat_unnorm, raw_batch_labels))
+                raw_bc_label = "Raw MS1 + ComBat"
+            elif len(main_qc_global) >= 4:
+                joint_g = main_global + main_qc_global
+                joint_raw = _build_raw_ms1_matrix(ds, joint_g, zscore=False)
+                qmask = np.zeros(len(joint_g), dtype=bool)
+                qmask[len(main_global) :] = True
+                joint_keys: list[tuple[int, float, str]] = []
+                for idx_j in joint_g:
+                    ej = ds.index_entries[idx_j]
+                    ord_s = ont_map.get((ej.unit_id, ej.run_id), {}).get("injection_order", "")
+                    try:
+                        joint_keys.append((0, float(ord_s), ej.run_id))
+                    except (TypeError, ValueError):
+                        joint_keys.append((1, 0.0, ej.run_id))
+                if all(k[0] == 0 for k in joint_keys):
+                    j_ord = np.array([k[1] for k in joint_keys], dtype=np.float64)
+                else:
+                    ord_idx = sorted(range(len(joint_g)), key=lambda pos: joint_keys[pos])
+                    j_ord = np.empty(len(joint_g), dtype=np.float64)
+                    for r_pos, orig_p in enumerate(ord_idx):
+                        j_ord[orig_p] = float(r_pos)
+                raw_bc_mat = _zscore_cols(qc_rlsc_drift_correct(joint_raw, qmask, run_order=j_ord)[: len(main_global)])
+                raw_bc_label = "Raw MS1 + QC-RLSC"
+            else:
+                raw_bc_mat = _zscore_cols(combat_batch_correct(raw_mat_unnorm, raw_batch_labels))
+                raw_bc_label = "Raw MS1 + ComBat(Q1-Q4)"
 
             # ChromaFM batch / assay / run-order labels across all assays in this study
             cfm_exp_batches = [
@@ -810,12 +850,15 @@ def generate_visualizations(
             c_pca, (cv1, cv2) = _pca_2d(s_emb)
             cm_pca, (cmv1, cmv2) = _pca_2d(main_emb)
             r_pca, (rv1, rv2) = _pca_2d(raw_mat)
+            rbc_pca, (rbcv1, rbcv2) = _pca_2d(raw_bc_mat)
             c_umap = _umap_2d(s_emb, metric="cosine", seed=seed)
             cm_umap = _umap_2d(main_emb, metric="cosine", seed=seed)
             r_umap = _umap_2d(raw_mat, metric="euclidean", seed=seed)
+            rbc_umap = _umap_2d(raw_bc_mat, metric="euclidean", seed=seed)
             c_tsne = _tsne_2d(s_emb, metric="cosine", seed=seed) if c_umap is None else None
             cm_tsne = _tsne_2d(main_emb, metric="cosine", seed=seed) if cm_umap is None else None
             r_tsne = _tsne_2d(raw_mat, metric="euclidean", seed=seed) if r_umap is None else None
+            rbc_tsne = _tsne_2d(raw_bc_mat, metric="euclidean", seed=seed) if rbc_umap is None else None
 
             study_payloads.append(
                 {
@@ -829,6 +872,7 @@ def generate_visualizations(
                     "p_colors": p_colors,
                     "raw_batch_labels": raw_batch_labels,
                     "raw_batch_kind": raw_batch_kind,
+                    "raw_bc_label": raw_bc_label,
                     "cfm_batch_labels": cfm_batch_labels,
                     "cfm_batch_kind": cfm_batch_kind,
                     "c_pca": c_pca,
@@ -837,12 +881,16 @@ def generate_visualizations(
                     "cm_pca_var": (cmv1, cmv2),
                     "r_pca": r_pca,
                     "r_pca_var": (rv1, rv2),
+                    "rbc_pca": rbc_pca,
+                    "rbc_pca_var": (rbcv1, rbcv2),
                     "c_umap": c_umap,
                     "cm_umap": cm_umap,
                     "r_umap": r_umap,
+                    "rbc_umap": rbc_umap,
                     "c_tsne": c_tsne,
                     "cm_tsne": cm_tsne,
                     "r_tsne": r_tsne,
+                    "rbc_tsne": rbc_tsne,
                 }
             )
 
@@ -853,17 +901,23 @@ def generate_visualizations(
                 valid_rows = [
                     p
                     for p in study_payloads
-                    if p["c_umap"] is not None and p["cm_umap"] is not None and p["r_umap"] is not None
+                    if p["c_umap"] is not None
+                    and p["cm_umap"] is not None
+                    and p["r_umap"] is not None
+                    and p["rbc_umap"] is not None
                 ]
             else:
                 valid_rows = [
                     p
                     for p in study_payloads
-                    if p["c_tsne"] is not None and p["cm_tsne"] is not None and p["r_tsne"] is not None
+                    if p["c_tsne"] is not None
+                    and p["cm_tsne"] is not None
+                    and p["r_tsne"] is not None
+                    and p["rbc_tsne"] is not None
                 ]
             if not valid_rows:
                 return
-            fig2, axes2 = plt.subplots(len(valid_rows), 5, figsize=(28.5, 4.9 * len(valid_rows)), dpi=220)
+            fig2, axes2 = plt.subplots(len(valid_rows), 7, figsize=(38.5, 4.9 * len(valid_rows)), dpi=220)
             if len(valid_rows) == 1:
                 axes2 = np.expand_dims(axes2, axis=0)
 
@@ -877,125 +931,107 @@ def generate_visualizations(
                 p_colors = p["p_colors"]  # type: ignore[assignment]
                 raw_batch_labels = p["raw_batch_labels"]  # type: ignore[assignment]
                 raw_batch_kind = str(p["raw_batch_kind"])
+                raw_bc_label = str(p["raw_bc_label"])
                 cfm_batch_labels = p["cfm_batch_labels"]  # type: ignore[assignment]
                 cfm_batch_kind = str(p["cfm_batch_kind"])
 
                 if mode == "PCA":
                     r_xy = p["r_pca"]  # type: ignore[assignment]
+                    rbc_xy = p["rbc_pca"]  # type: ignore[assignment]
                     cm_xy = p["cm_pca"]  # type: ignore[assignment]
                     c_xy = p["c_pca"]  # type: ignore[assignment]
                     rv1, rv2 = p["r_pca_var"]  # type: ignore[misc]
+                    rbcv1, rbcv2 = p["rbc_pca_var"]  # type: ignore[misc]
                     cmv1, cmv2 = p["cm_pca_var"]  # type: ignore[misc]
                     cv1, cv2 = p["c_pca_var"]  # type: ignore[misc]
                     r_tag = f"PCA ({rv1:.0f}%+{rv2:.0f}%)"
+                    rbc_tag = f"PCA ({rbcv1:.0f}%+{rbcv2:.0f}%)"
                     cm_tag = f"PCA ({cmv1:.0f}%+{cmv2:.0f}%)"
                     c_tag = f"PCA ({cv1:.0f}%+{cv2:.0f}%)"
                 elif mode == "UMAP":
                     r_xy = p["r_umap"]  # type: ignore[assignment]
+                    rbc_xy = p["rbc_umap"]  # type: ignore[assignment]
                     cm_xy = p["cm_umap"]  # type: ignore[assignment]
                     c_xy = p["c_umap"]  # type: ignore[assignment]
                     r_tag = "UMAP (euclidean)"
+                    rbc_tag = "UMAP (euclidean)"
                     cm_tag = "UMAP (cosine)"
                     c_tag = "UMAP (cosine)"
                 else:
                     r_xy = p["r_tsne"]  # type: ignore[assignment]
+                    rbc_xy = p["rbc_tsne"]  # type: ignore[assignment]
                     cm_xy = p["cm_tsne"]  # type: ignore[assignment]
                     c_xy = p["c_tsne"]  # type: ignore[assignment]
                     r_tag = "t-SNE (euclidean)"
+                    rbc_tag = "t-SNE (euclidean)"
                     cm_tag = "t-SNE (cosine)"
                     c_tag = "t-SNE (cosine)"
 
-                # Col 1: Raw MS1 (main assay) colored by Batch / Run-Order Quartile
-                ax0 = axes2[r_i, 0]
                 uniq_rb = sorted(set(raw_batch_labels))
-                for bi, bl in enumerate(uniq_rb[:8]):
-                    m = np.array([x == bl for x in raw_batch_labels], dtype=bool)
-                    ax0.scatter(
-                        r_xy[m, 0],
-                        r_xy[m, 1],
-                        s=28,
-                        alpha=0.82,
-                        color=b_cmap(bi / max(min(len(uniq_rb), 8), 1)),
-                        label=f"{bl[:22]} ({int(m.sum())})",
+                # Cols 1-3: Batch / Run-Order Mixing (Raw MS1 vs Raw MS1 + BatchCorr vs ChromaFM h_bio)
+                for col_i, (xy_plot, method_lbl) in enumerate(
+                    [
+                        (r_xy, f"Raw MS1 {r_tag}"),
+                        (rbc_xy, f"{raw_bc_label} {rbc_tag}"),
+                        (cm_xy, f"ChromaFM h_bio {cm_tag}"),
+                    ]
+                ):
+                    ax_b = axes2[r_i, col_i]
+                    for bi, bl in enumerate(uniq_rb[:8]):
+                        m = np.array([x == bl for x in raw_batch_labels], dtype=bool)
+                        ax_b.scatter(
+                            xy_plot[m, 0],
+                            xy_plot[m, 1],
+                            s=26,
+                            alpha=0.82,
+                            color=b_cmap(bi / max(min(len(uniq_rb), 8), 1)),
+                            label=f"{bl[:22]} ({int(m.sum())})",
+                        )
+                    ax_b.set_title(
+                        f"{sid} ({main_assay[:22]}, n={len(main_local)})\n{method_lbl} — {raw_batch_kind}",
+                        fontsize=8.8,
+                        fontweight="bold",
                     )
-                ax0.set_title(
-                    f"{sid} ({main_assay[:22]}, n={len(main_local)})\nRaw MS1 {r_tag} — {raw_batch_kind}",
-                    fontsize=9.0,
-                    fontweight="bold",
-                )
-                ax0.grid(alpha=0.2)
-                ax0.legend(fontsize=7.2, loc="best", framealpha=0.85)
+                    ax_b.grid(alpha=0.2)
+                    if col_i == 0:
+                        ax_b.legend(fontsize=7.0, loc="best", framealpha=0.85)
 
-                # Col 2: ChromaFM h_bio (EXACT SAME main assay & colors!) colored by Batch / Run-Order Quartile
-                ax1 = axes2[r_i, 1]
-                for bi, bl in enumerate(uniq_rb[:8]):
-                    m = np.array([x == bl for x in raw_batch_labels], dtype=bool)
-                    ax1.scatter(
-                        cm_xy[m, 0],
-                        cm_xy[m, 1],
-                        s=28,
-                        alpha=0.82,
-                        color=b_cmap(bi / max(min(len(uniq_rb), 8), 1)),
-                        label=f"{bl[:22]} ({int(m.sum())})",
+                # Cols 4-6: Biological Class Separation (Raw MS1 vs Raw MS1 + BatchCorr vs ChromaFM h_bio)
+                for off_i, (xy_plot, method_lbl) in enumerate(
+                    [
+                        (r_xy, f"Raw MS1 {r_tag}"),
+                        (rbc_xy, f"{raw_bc_label} {rbc_tag}"),
+                        (cm_xy, f"ChromaFM h_bio {cm_tag}"),
+                    ]
+                ):
+                    ax_p = axes2[r_i, 3 + off_i]
+                    for ph in top_phenos:
+                        m = [k for k, loc in enumerate(main_local) if s_phenos[loc] == ph]
+                        if not m:
+                            continue
+                        ax_p.scatter(
+                            xy_plot[m, 0],
+                            xy_plot[m, 1],
+                            s=26,
+                            alpha=0.82,
+                            color=p_colors[ph],
+                            label=f"{ph[:22]} ({len(m)})",
+                        )
+                    ax_p.set_title(
+                        f"{sid} ({main_assay[:22]}, n={len(main_local)})\n{method_lbl} — {bio_var_name}",
+                        fontsize=8.8,
+                        fontweight="bold",
                     )
-                ax1.set_title(
-                    f"{sid} ({main_assay[:22]}, n={len(main_local)})\nChromaFM h_bio {cm_tag} — {raw_batch_kind}",
-                    fontsize=9.0,
-                    fontweight="bold",
-                )
-                ax1.grid(alpha=0.2)
-                ax1.legend(fontsize=7.2, loc="best", framealpha=0.85)
+                    ax_p.grid(alpha=0.2)
+                    if off_i == 0:
+                        ax_p.legend(fontsize=7.0, loc="best", framealpha=0.85)
 
-                # Col 3: Raw MS1 (EXACT SAME coords as Col 1!) colored by Biological Class
-                ax2 = axes2[r_i, 2]
-                for ph in top_phenos:
-                    m = [k for k, loc in enumerate(main_local) if s_phenos[loc] == ph]
-                    if not m:
-                        continue
-                    ax2.scatter(
-                        r_xy[m, 0],
-                        r_xy[m, 1],
-                        s=28,
-                        alpha=0.82,
-                        color=p_colors[ph],
-                        label=f"{ph[:22]} ({len(m)})",
-                    )
-                ax2.set_title(
-                    f"{sid} ({main_assay[:22]}, n={len(main_local)})\nRaw MS1 {r_tag} — {bio_var_name}",
-                    fontsize=9.0,
-                    fontweight="bold",
-                )
-                ax2.grid(alpha=0.2)
-                ax2.legend(fontsize=7.2, loc="best", framealpha=0.85)
-
-                # Col 4: ChromaFM h_bio (EXACT SAME coords as Col 2!) colored by Biological Class
-                ax3 = axes2[r_i, 3]
-                for ph in top_phenos:
-                    m = [k for k, loc in enumerate(main_local) if s_phenos[loc] == ph]
-                    if not m:
-                        continue
-                    ax3.scatter(
-                        cm_xy[m, 0],
-                        cm_xy[m, 1],
-                        s=28,
-                        alpha=0.82,
-                        color=p_colors[ph],
-                        label=f"{ph[:22]} ({len(m)})",
-                    )
-                ax3.set_title(
-                    f"{sid} ({main_assay[:22]}, n={len(main_local)})\nChromaFM h_bio {cm_tag} — {bio_var_name}",
-                    fontsize=9.0,
-                    fontweight="bold",
-                )
-                ax3.grid(alpha=0.2)
-                ax3.legend(fontsize=7.2, loc="best", framealpha=0.85)
-
-                # Col 5: ChromaFM h_bio across ALL assays of this study colored by Assay/Polarity Method
-                ax4 = axes2[r_i, 4]
+                # Col 7: ChromaFM h_bio across ALL assays of this study colored by Assay/Polarity Method
+                ax6 = axes2[r_i, 6]
                 uniq_cb = sorted(set(cfm_batch_labels))
                 for bi, bl in enumerate(uniq_cb[:8]):
                     m = np.array([x == bl for x in cfm_batch_labels], dtype=bool)
-                    ax4.scatter(
+                    ax6.scatter(
                         c_xy[m, 0],
                         c_xy[m, 1],
                         s=26,
@@ -1003,16 +1039,17 @@ def generate_visualizations(
                         color=b_cmap(bi / max(min(len(uniq_cb), 8), 1)),
                         label=f"{bl[:22]} ({int(m.sum())})",
                     )
-                ax4.set_title(
+                ax6.set_title(
                     f"{sid} (all assays, n={p['n_all']})\nChromaFM h_bio {c_tag} — {cfm_batch_kind}",
-                    fontsize=9.0,
+                    fontsize=8.8,
                     fontweight="bold",
                 )
-                ax4.grid(alpha=0.2)
-                ax4.legend(fontsize=7.0, loc="best", framealpha=0.85)
+                ax6.grid(alpha=0.2)
+                ax6.legend(fontsize=7.0, loc="best", framealpha=0.85)
 
             fig2.suptitle(
-                f"Within-Study View ({mode}): Raw MS1 vs ChromaFM — Run-Order Mixing (Cols 1-2), Biology (Cols 3-4) & Multi-Assay (Col 5)",
+                f"Within-Study View ({mode}): Raw MS1 vs Raw MS1 + BatchCorr vs ChromaFM — "
+                "Batch/Order (Cols 1-3), Biology (Cols 4-6) & Multi-Assay (Col 7)",
                 fontsize=13,
                 fontweight="bold",
                 y=0.995,

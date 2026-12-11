@@ -2151,6 +2151,57 @@ def test_tokenizer_pqn_batch_gain_invariance_and_qc_subtracted_dispersion(tmp_pa
     assert "F044" not in fids_bio0 and "F045" not in fids_bio0 and "F046" not in fids_bio0
 
 
+def test_combat_and_qc_rlsc_batch_correction_baselines() -> None:
+    """Verify Empirical-Bayes ComBat and Pooled-QC LOESS (QC-RLSC) remove batch/order drift while preserving biology."""
+    from chromafm.model.batch_correction import combat_batch_correct, qc_rlsc_drift_correct
+
+    rng = np.random.default_rng(77)
+    n_samples, n_feats = 60, 40
+    batches = np.array(["b1"] * 20 + ["b2"] * 20 + ["b3"] * 20)
+    y_bio = np.tile([0, 1], n_samples // 2)  # balanced biology across batches
+
+    # True signal: first 5 features separate y_bio strongly
+    x_true = rng.normal(0.0, 0.3, size=(n_samples, n_feats)).astype(np.float32)
+    x_true[y_bio == 1, :5] += 2.0
+
+    # Inject strong batch-specific additive + multiplicative shifts across ALL features
+    x_batch = x_true.copy()
+    batch_shifts = rng.uniform(-3.0, 3.0, size=(3, n_feats)).astype(np.float32)
+    batch_scales = rng.uniform(0.5, 2.2, size=(3, n_feats)).astype(np.float32)
+    for b_i, b_name in enumerate(("b1", "b2", "b3")):
+        m = batches == b_name
+        x_batch[m] = x_batch[m] * batch_scales[b_i] + batch_shifts[b_i]
+
+    x_cb = combat_batch_correct(x_batch, batches)
+    assert x_cb.shape == x_batch.shape and np.all(np.isfinite(x_cb))
+    # Batch mean spread across b1/b2/b3 must collapse dramatically after ComBat
+    raw_b_spread = float(np.mean(np.std([x_batch[batches == b].mean(axis=0) for b in ("b1", "b2", "b3")], axis=0)))
+    cb_b_spread = float(np.mean(np.std([x_cb[batches == b].mean(axis=0) for b in ("b1", "b2", "b3")], axis=0)))
+    assert cb_b_spread < 0.15 * raw_b_spread
+    # Biological separation on features 0..4 must remain intact!
+    bio_gap = float(np.mean(x_cb[y_bio == 1, :5] - x_cb[y_bio == 0, :5]))
+    assert bio_gap > 1.2
+
+    # QC-RLSC test: smooth sinusoidal + linear injection-order drift recovered purely from Pooled-QCs
+    t = np.linspace(0.0, 1.0, n_samples)
+    qc_mask = np.zeros(n_samples, dtype=bool)
+    qc_mask[::6] = True  # Pooled-QCs evenly spaced along injection order + closing QC
+    qc_mask[-1] = True
+    drift = (2.5 * t[:, None] + 1.2 * np.sin(2.0 * np.pi * t)[:, None]) * rng.uniform(0.6, 1.4, size=(1, n_feats))
+    x_clean = rng.normal(0.0, 0.15, size=(n_samples, n_feats))
+    x_clean[qc_mask] = rng.normal(0.0, 0.05, size=(int(qc_mask.sum()), n_feats))
+    x_drifted = (x_clean + drift).astype(np.float32)
+
+    x_rlsc = qc_rlsc_drift_correct(x_drifted, qc_mask, run_order=t)
+    assert x_rlsc.shape == x_drifted.shape and np.all(np.isfinite(x_rlsc))
+    # Drift variance along injection order must drop >80% on biological samples!
+    bio_m = ~qc_mask
+    raw_var = float(np.mean(np.var(x_drifted[bio_m], axis=0)))
+    rlsc_var = float(np.mean(np.var(x_rlsc[bio_m], axis=0)))
+    assert rlsc_var < 0.20 * raw_var
+
+
+
 
 
 
