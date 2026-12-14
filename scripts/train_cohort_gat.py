@@ -469,14 +469,54 @@ def main() -> None:
     )
     del peak_model
 
-    # Study-level train/val split on real graphs
-    studies = sorted({g["study_id"] for g in real_graphs})
+    # Sanitize & balance real graphs: drop mislabeled-QC studies (e.g. pos=0 or pos_frac<0.25) and
+    # cap per-study labeled counts so one giant 85k-node lipidomics study can't hijack the loss!
     rng = np.random.default_rng(args.seed)
+    clean_real: list[dict[str, Any]] = []
+    for g in real_graphs:
+        ny = np.asarray(g["node_y"], dtype=np.float32)
+        nl = np.asarray(g["node_labeled"], dtype=bool).copy()
+        ey = np.asarray(g["edge_y"], dtype=np.float32)
+        el = np.asarray(g["edge_labeled"], dtype=bool).copy()
+        p_idx = np.flatnonzero(nl & (ny > 0.5))
+        n_idx = np.flatnonzero(nl & (ny < 0.5))
+        tot_l = p_idx.size + n_idx.size
+        pos_frac = p_idx.size / max(tot_l, 1)
+        if p_idx.size < 100 or n_idx.size < 50 or pos_frac < 0.25:
+            print(
+                f"[cohort-gat] Skipping imbalanced/broken-QC graph {g['uid']} "
+                f"(pos={p_idx.size}, neg={n_idx.size}, pos_frac={pos_frac:.2f})",
+                flush=True,
+            )
+            continue
+        # Cap each study at <= 2500 pos / <= min(2500, pos) neg so recall stays high across all modalities
+        max_p = min(p_idx.size, 2500)
+        max_n = min(n_idx.size, max_p, 2500)
+        nl[:] = False
+        nl[rng.choice(p_idx, size=max_p, replace=False)] = True
+        nl[rng.choice(n_idx, size=max_n, replace=False)] = True
+
+        ep_idx = np.flatnonzero(el & (ey > 0.5))
+        en_idx = np.flatnonzero(el & (ey < 0.5))
+        if ep_idx.size > 0 and en_idx.size > 0:
+            max_ep = min(ep_idx.size, 4000)
+            max_en = min(en_idx.size, int(1.5 * max_ep), 4000)
+            el[:] = False
+            el[rng.choice(ep_idx, size=max_ep, replace=False)] = True
+            el[rng.choice(en_idx, size=max_en, replace=False)] = True
+
+        g_clean = dict(g)
+        g_clean["node_labeled"] = nl
+        g_clean["edge_labeled"] = el
+        clean_real.append(g_clean)
+
+    # Study-level train/val split on sanitized real graphs
+    studies = sorted({g["study_id"] for g in clean_real})
     rng.shuffle(studies)
     n_val_st = max(1, int(round(0.15 * len(studies)))) if len(studies) >= 3 else 0
     val_st = set(studies[:n_val_st])
-    tr_real = [_to_device_graph(g, device) for g in real_graphs if g["study_id"] not in val_st]
-    va_real = [_to_device_graph(g, device) for g in real_graphs if g["study_id"] in val_st]
+    tr_real = [_to_device_graph(g, device) for g in clean_real if g["study_id"] not in val_st]
+    va_real = [_to_device_graph(g, device) for g in clean_real if g["study_id"] in val_st]
 
     # Split synthetic components into mini-graphs (~1000 components each) for fast batched updates
     syn_tr_chunks = [
@@ -490,7 +530,7 @@ def main() -> None:
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(
         f"[cohort-gat] CohortMassGATNet: {n_params:,} params | real_tr={len(tr_real)} graphs, "
-        f"real_va={len(va_real)} graphs, syn_tr={len(syn_tr_chunks)} chunks",
+        f"real_va={len(va_real)} graphs (from {len(studies)} clean studies), syn_tr={len(syn_tr_chunks)} chunks",
         flush=True,
     )
 
@@ -508,9 +548,18 @@ def main() -> None:
         tr_tot = tr_node = tr_edge = tr_cons = 0.0
         for idx in order:
             g = train_pool[int(idx)]
+            # Prevent shortcutting on presence_frac (case-only biomarkers!) or log_mz (lipidomics!)
+            nx = g["node_x"].clone()
+            # idx 32+5 = presence_frac; jitter/mask so GAT uses peak_embed + SNR + chemical graph context
+            nx[:, 37] = (nx[:, 37] + torch.randn_like(nx[:, 37]) * 0.25).clamp(0.0, 1.0)
+            if float(rng.random()) < 0.35:
+                nx[:, 37] = 0.5
+            # idx 32+0 = log_mz; mild jitter prevents memorizing study-specific m/z bands
+            nx[:, 32] = nx[:, 32] + torch.randn_like(nx[:, 32]) * 0.15
+
             opt.zero_grad(set_to_none=True)
             out = model(
-                g["node_x"], g["edge_u"], g["edge_v"], g["edge_attr"], g["comp_ids"], n_comps=int(g["comp_y"].numel())
+                nx, g["edge_u"], g["edge_v"], g["edge_attr"], g["comp_ids"], n_comps=int(g["comp_y"].numel())
             )
             loss, st = cohort_gat_loss(
                 out,
