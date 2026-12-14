@@ -277,7 +277,12 @@ def _extract_real_gat_graphs(
             if (ms2_hit and rec.snr >= 4.0) or (qc_comp >= 0.80 and qc_cv <= 0.16 and rec.snr >= 8.0 and rec.mz_stability >= 0.80):
                 node_y[i] = 1.0
                 node_lab[i] = True
-            elif (not ms2_hit) and ((qc_comp < 0.25 and rec.quality_score < 0.48) or (qc_cv >= 0.65 and rec.quality_score < 0.50)):
+            elif (not ms2_hit) and (
+                qc_comp <= 0.25
+                or qc_cv >= 0.55
+                or (rec.mz_stability < 0.55 and qc_cv >= 0.35)
+            ):
+                # Real hard negatives: unreproducible QC artifacts (even if standalone PeakNet scored them high!)
                 node_y[i] = 0.0
                 node_lab[i] = True
 
@@ -285,6 +290,7 @@ def _extract_real_gat_graphs(
         n_e = int(graph.edge_u.size)
         edge_y = np.zeros(n_e, dtype=np.float32)
         edge_lab = np.zeros(n_e, dtype=bool)
+        iso_rescued: set[int] = set()
         for e_i in range(n_e):
             u = int(graph.edge_u[e_i])
             v = int(graph.edge_v[e_i])
@@ -296,6 +302,7 @@ def _extract_real_gat_graphs(
                 node_lab[v] = True
                 edge_y[e_i] = 1.0
                 edge_lab[e_i] = True
+                iso_rescued.add(v)
 
         for e_i in range(n_e):
             if edge_lab[e_i]:
@@ -310,6 +317,19 @@ def _extract_real_gat_graphs(
             elif (node_lab[u] and node_y[u] < 0.5) or (node_lab[v] and node_y[v] < 0.5) or (ac < 0.35 and sc < 0.65):
                 edge_y[e_i] = 0.0
                 edge_lab[e_i] = True
+
+        # Balance labeled positives vs negatives per unit (<= 2:1) so Cohort-GAT learns a crisp pruning boundary
+        pos_idx = np.flatnonzero(node_lab & (node_y > 0.5))
+        neg_idx = np.flatnonzero(node_lab & (node_y < 0.5))
+        max_pos_keep = max(2 * neg_idx.size, 250)
+        if neg_idx.size >= 20 and pos_idx.size > max_pos_keep:
+            # Always keep 13C rescue targets; subsample excess bright positives to unlabeled (mask=False)
+            must_keep = np.array([i for i in pos_idx if int(i) in iso_rescued], dtype=np.int64)
+            other_pos = np.array([i for i in pos_idx if int(i) not in iso_rescued], dtype=np.int64)
+            rem = max(0, max_pos_keep - must_keep.size)
+            if other_pos.size > rem:
+                drop_p = rng.choice(other_pos, size=other_pos.size - rem, replace=False)
+                node_lab[drop_p] = False
 
         # Component labels: positive if any confirmed positive node; negative if all nodes labeled negative
         comp_y = np.zeros(n_comps, dtype=np.float32)
@@ -431,7 +451,7 @@ def main() -> None:
     print(f"[cohort-gat] device={device}", flush=True)
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    cache_path = Path(args.cache_dir) / "real_gat_graphs.pt"
+    cache_path = Path(args.cache_dir) / "real_gat_graphs_v2.pt"
 
     p_ckpt = torch.load(args.peak_checkpoint, map_location="cpu", weights_only=False)
     peak_model = ChromaFMPeakNet(ChromaFMPeakConfig(**p_ckpt["config"])).to(device).eval()
