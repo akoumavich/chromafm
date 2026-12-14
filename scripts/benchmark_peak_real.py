@@ -329,7 +329,7 @@ def main() -> None:
         for ten in tensors:
             phys_feats.extend(extract_features_from_tensor(ten, metrology, sample_roles=sample_roles, min_dqs=0.35))
         t_phys = time.perf_counter() - t0
-        p_mzs = np.array([f.mz for f in phys_feats], dtype=np.float64)
+        p_mzs = np.array([f.consensus_mz for f in phys_feats], dtype=np.float64)
         p_rts = np.array([f.apex_rt_sec for f in phys_feats], dtype=np.float64)
         p_areas = np.stack([f.sample_areas for f in phys_feats], axis=0) if phys_feats else np.zeros((0, len(runs)))
         unit_res["phase1_physics_consensus"] = {
