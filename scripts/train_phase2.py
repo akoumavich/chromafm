@@ -935,6 +935,7 @@ def main() -> None:
     micro_step = 0
     opt_step = 0
     best_val_r2 = -1e9
+    best_seen_erank = 0.0
 
     for epoch in range(1, args.epochs + 1):
         t0 = time.perf_counter()
@@ -1187,14 +1188,18 @@ def main() -> None:
             )
 
             if do_eval:
-                erank_bonus = min(float(val_m.get("val_erank", 0.0)) / 60.0, 1.0)
+                cur_erank = float(val_m.get("val_erank", 0.0))
+                best_seen_erank = max(best_seen_erank, cur_erank)
+                is_collapsed = best_seen_erank >= 15.0 and cur_erank < 15.0
+                erank_bonus = min(cur_erank / 50.0, 1.0)
+                qc_term = float(val_m.get("val_c_qc_cos", val_m.get("val_qc_cosine", 0.0)))
                 val_score = (
                     float(val_m.get("val_masked_r2", -row["loss_total"]))
                     + 1.5 * float(val_m.get("val_twin_r1", 0.0))
-                    + 0.10 * float(val_m.get("val_qc_cosine", 0.0))
-                    + 0.15 * erank_bonus
+                    + 0.10 * qc_term
+                    + 0.25 * erank_bonus
                 )
-                if math.isfinite(val_score) and val_score >= best_val_r2:
+                if (not is_collapsed) and math.isfinite(val_score) and val_score >= best_val_r2:
                     best_val_r2 = val_score
                     ckpt_path = out_dir / "chromafm_best.pt"
                     torch.save(
