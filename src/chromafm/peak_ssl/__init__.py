@@ -21,7 +21,9 @@ from chromafm.peak_ssl.model import (
     ChromaFMPeakConfig,
     ChromaFMPeakNet,
     DecodedPeak,
+    ExtractedPeakRecord,
     decode_and_integrate_peaks,
+    extract_peaks_from_cohort_tensors,
     peak_finetune_loss,
     peak_ssl_loss,
 )
@@ -38,7 +40,9 @@ __all__ = [
     "ChromaFMPeakConfig",
     "ChromaFMPeakNet",
     "DecodedPeak",
+    "ExtractedPeakRecord",
     "decode_and_integrate_peaks",
+    "extract_peaks_from_cohort_tensors",
     "peak_finetune_loss",
     "peak_ssl_loss",
 ]

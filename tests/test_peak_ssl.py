@@ -16,6 +16,7 @@ from chromafm.peak_ssl import (
     ChromaFMPeakNet,
     decode_and_integrate_peaks,
     extract_candidate_windows_from_tensor,
+    extract_peaks_from_cohort_tensors,
     generate_synthetic_eic_samples,
     peak_finetune_loss,
     peak_ssl_loss,
@@ -127,3 +128,38 @@ def test_decode_and_integrate_peaks_exact_dilution_linearity_and_coeluting_split
 
     # Noise window rejected cleanly when quality_score < threshold
     assert decode_and_integrate_peaks(peak_prob, apex_prob, 0.12, raw, rt) == []
+
+
+def test_extract_peaks_from_cohort_tensors_end_to_end() -> None:
+    """Verify batched full-cohort ChromaFM-Peak inference & deduplication on real CohortEICTensors."""
+    torch = pytest.importorskip("torch")
+
+    cohort = generate_synthetic_cohort(
+        n_bio=4,
+        n_qc=2,
+        dilution_factors=(),
+        n_blank=0,
+        n_background_peaks=3,
+        seed=55,
+    )
+    met = estimate_study_metrology(cohort.runs)
+    grid = [row for row in build_mass_grid(cohort.runs, met, max_workers=1) if row.n_runs_present >= 2]
+    warps = fit_cohort_rt_warps(cohort.runs, grid, met)
+    tensors = list(iter_cohort_tensors(cohort.runs, grid[:6], warps, met))
+    assert len(tensors) > 0
+
+    model = ChromaFMPeakNet(ChromaFMPeakConfig(d_model=64, n_layers=2))
+    recs = extract_peaks_from_cohort_tensors(
+        model,
+        tensors,
+        met,
+        device=torch.device("cpu"),
+        quality_thresh=0.0,
+        mask_thresh=0.1,
+        apex_thresh=0.1,
+    )
+    assert isinstance(recs, list)
+    for r in recs:
+        assert r.sample_areas.shape == (len(cohort.runs),)
+        assert np.all(np.isfinite(r.sample_areas)) and np.all(r.sample_areas >= 0.0)
+

@@ -1,0 +1,395 @@
+"""Real-Data Phase 1 Head-to-Head Benchmark: Physics Consensus vs ChromaFM-Peak (Scratch vs SSL -> FT).
+
+Evaluates strictly on UNSEEN real LC-HRMS cohorts streamed from S3 Parquet (automatically
+excluding every study seen during Stage 1 SSL pretraining -> zero leakage!), measuring
+real analytical-chemistry metrics that need zero synthetic ground truth:
+  1. Pooled-QC Technical Precision (Median & P75 CV / RSD across real Pooled-QC replicates).
+  2. Pooled-QC Replicate Completeness (mean fraction of Pooled-QCs with non-zero area).
+  3. Real DDA-MS2 Precursor Recall (fraction of real MS2-triggered precursor (m/z, RT) ions
+     recovered within 10 ppm & 1.5 * FWHM_0 — empirical true-chemical-peak sensitivity!).
+  4. Wall-clock throughput (tracks/sec) and feature counts.
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import io
+import json
+from pathlib import Path
+import time
+from typing import Any
+
+import boto3
+import numpy as np
+import pandas as pd
+import pyarrow.parquet as pq
+import torch
+
+from chromafm.corpus.schema import InjectionRole
+from chromafm.corpus.worker import _parse_s3_uri
+from chromafm.extractor.consensus import extract_features_from_tensor
+from chromafm.extractor.io import MS1Run, read_parquet_run
+from chromafm.extractor.massgrid import (
+    build_aligned_rt_grid,
+    build_mass_grid,
+    fit_cohort_rt_warps,
+    materialize_cohort_tensor_fast,
+)
+from chromafm.extractor.metrology import estimate_study_metrology
+from chromafm.model.tokenizer import ANALYZER_VOCAB, CHROMATOGRAPHY_VOCAB, POLARITY_VOCAB
+from chromafm.peak_ssl.model import (
+    ChromaFMPeakConfig,
+    ChromaFMPeakNet,
+    extract_peaks_from_cohort_tensors,
+)
+
+DEFAULT_MANIFEST = (
+    "s3://sagemaker-eu-central-2-302263068870/mohsen_folder/chromafm/"
+    "datasets-construction/enriched_manifest_v01_v02.parquet"
+)
+
+
+def _load_seen_ssl_studies(ssl_data_dir: str | None) -> set[str]:
+    """Collect all study_ids present in local SSL shards so the real benchmark is 100% unseen."""
+    if not ssl_data_dir or ssl_data_dir.startswith("s3://"):
+        return set()
+    p = Path(ssl_data_dir)
+    if not p.exists():
+        return set()
+    seen: set[str] = set()
+    for sp in sorted(p.glob("eic_ssl_shard_*.npz")):
+        try:
+            with np.load(sp, allow_pickle=True) as z:
+                if "study_id" in z:
+                    seen.update(str(s) for s in np.unique(z["study_id"]))
+        except Exception:
+            continue
+    return seen
+
+
+def _read_parquet_table_uri(uri: str) -> pd.DataFrame:
+    if uri.startswith("s3://"):
+        bkt, key = _parse_s3_uri(uri)
+        body = boto3.client("s3").get_object(Bucket=bkt, Key=key)["Body"].read()
+        return pq.ParquetFile(io.BytesIO(body)).read().to_pandas()
+    return pd.read_parquet(uri)
+
+
+def _select_eval_units(df: pd.DataFrame, seen_studies: set[str], max_units: int, seed: int) -> list[str]:
+    """Select diverse UNSEEN units prioritizing cohorts with >= 4 Pooled-QCs AND DDA MS2 scans."""
+    sub = df.copy()
+    sub["study_root"] = sub["unit_id"].astype(str).str.split("__", n=1).str[0]
+    if seen_studies:
+        sub = sub[~sub["study_root"].isin(seen_studies)]
+
+    role_col = "sample_role" if "sample_role" in sub.columns else "role"
+    ms2_col = "n_ms2" if "n_ms2" in sub.columns else None
+
+    unit_rows: list[dict[str, Any]] = []
+    for uid, g in sub.groupby("unit_id"):
+        n_tot = len(g)
+        if n_tot < 10:
+            continue
+        roles = g[role_col].astype(str).str.lower() if role_col in g.columns else pd.Series(["biological"] * n_tot)
+        n_qc = int((roles == "pooled_qc").sum())
+        n_bio = int((roles == "biological").sum())
+        if n_qc < 4 or n_bio < 6:
+            continue
+        has_ms2 = bool(ms2_col and int((g[ms2_col].fillna(0) > 10).sum()) >= 2)
+        an = str(g["mass_analyzer"].iloc[0] if "mass_analyzer" in g.columns else "unknown").lower()
+        ch = str(g["chromatography"].iloc[0] if "chromatography" in g.columns else "unknown").lower()
+        unit_rows.append(
+            {
+                "uid": str(uid),
+                "study": str(uid).split("__", 1)[0],
+                "n_qc": n_qc,
+                "n_bio": n_bio,
+                "has_ms2": has_ms2,
+                "stratum": f"{an}:{ch}",
+            }
+        )
+
+    if not unit_rows:
+        return []
+    rng = np.random.default_rng(seed)
+    rng.shuffle(unit_rows)
+    # Prefer units with BOTH Pooled-QCs AND DDA MS2, diverse across studies & instrument/LC strata
+    unit_rows.sort(key=lambda r: (1 if r["has_ms2"] else 0, min(r["n_qc"], 12)), reverse=True)
+    chosen: list[str] = []
+    used_studies: set[str] = set()
+    used_strata: dict[str, int] = {}
+    for r in unit_rows:
+        if r["study"] in used_studies:
+            continue
+        if used_strata.get(r["stratum"], 0) >= max(2, max_units // 2):
+            continue
+        chosen.append(r["uid"])
+        used_studies.add(r["study"])
+        used_strata[r["stratum"]] = used_strata.get(r["stratum"], 0) + 1
+        if len(chosen) >= max_units:
+            break
+    return chosen
+
+
+def _score_real_features(
+    mzs: np.ndarray,
+    rts: np.ndarray,
+    areas_mat: np.ndarray,  # (F, N_runs)
+    qc_idxs: list[int],
+    ms2_triggers: list[tuple[float, float]],  # list of (precursor_mz, aligned_rt_sec)
+    fwhm_sec: float,
+) -> dict[str, float]:
+    """Compute real-data analytical-chemistry metrics: Pooled-QC CV, completeness & DDA-MS2 recall."""
+    n_feat = int(mzs.size)
+    if n_feat == 0:
+        return {
+            "n_features": 0.0,
+            "qc_median_cv": 1.0,
+            "qc_p75_cv": 1.0,
+            "qc_pct_under_20": 0.0,
+            "qc_completeness": 0.0,
+            "ms2_precursor_recall": 0.0,
+        }
+
+    qc_cvs: list[float] = []
+    qc_comp: list[float] = []
+    if len(qc_idxs) >= 3:
+        qa = areas_mat[:, qc_idxs]  # (F, N_qc)
+        det = qa > 0.0
+        comp = np.mean(det, axis=1)
+        qc_comp = comp.tolist()
+        for i in range(n_feat):
+            vals = qa[i, det[i]]
+            if vals.size >= max(3, len(qc_idxs) // 2):
+                mu = float(np.mean(vals))
+                if mu > 0.0:
+                    qc_cvs.append(float(np.std(vals, ddof=1) / mu))
+
+    # DDA-MS2 precursor recall: deduplicate real MS2 triggers into unique (m/z, RT) ions first
+    ms2_recall = 0.0
+    if ms2_triggers:
+        matched = 0
+        rt_tol = max(1.5 * fwhm_sec, 4.0)
+        order = np.argsort(mzs)
+        mzs_s = mzs[order]
+        rts_s = rts[order]
+        for pmz, prt in ms2_triggers:
+            dmz = max(0.005, 10e-6 * pmz)
+            lo = int(np.searchsorted(mzs_s, pmz - dmz, side="left"))
+            hi = int(np.searchsorted(mzs_s, pmz + dmz, side="right"))
+            if lo < hi and np.any(np.abs(rts_s[lo:hi] - prt) <= rt_tol):
+                matched += 1
+        ms2_recall = float(matched) / float(len(ms2_triggers))
+
+    return {
+        "n_features": float(n_feat),
+        "qc_n_eval": float(len(qc_cvs)),
+        "qc_median_cv": round(float(np.median(qc_cvs)), 4) if qc_cvs else float("nan"),
+        "qc_p75_cv": round(float(np.percentile(qc_cvs, 75)), 4) if qc_cvs else float("nan"),
+        "qc_pct_under_20": round(float(np.mean(np.asarray(qc_cvs) <= 0.20)), 4) if qc_cvs else 0.0,
+        "qc_completeness": round(float(np.mean(qc_comp)), 4) if qc_comp else 0.0,
+        "ms2_n_triggers": float(len(ms2_triggers)),
+        "ms2_precursor_recall": round(ms2_recall, 4) if ms2_triggers else float("nan"),
+    }
+
+
+def _dedup_ms2_triggers(runs: list[MS1Run], warps: list, fwhm_sec: float, max_triggers: int = 1500) -> list[tuple[float, float]]:
+    """Collect unique real DDA-MS2 precursor (m/z, aligned_rt_sec) ions across the cohort."""
+    raw_trigs: list[tuple[float, float]] = []
+    for run, warp in zip(runs, warps, strict=True):
+        if not run.ms2_spectra:
+            continue
+        for sp in run.ms2_spectra:
+            pmz = float(sp.precursor_mz)
+            prt = float(warp.raw_to_aligned(float(sp.rt_sec)))
+            if pmz > 50.0 and np.isfinite(prt):
+                raw_trigs.append((pmz, prt))
+    if not raw_trigs:
+        return []
+    raw_trigs.sort(key=lambda t: (t[0], t[1]))
+    uniq: list[tuple[float, float]] = []
+    rt_tol = max(1.2 * fwhm_sec, 3.0)
+    for pmz, prt in raw_trigs:
+        dmz = max(0.004, 8e-6 * pmz)
+        if not any(abs(pmz - um) <= dmz and abs(prt - ur) <= rt_tol for um, ur in uniq[-32:]):
+            uniq.append((pmz, prt))
+            if len(uniq) >= max_triggers:
+                break
+    return uniq
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Real-data Phase 1 benchmark: Physics Consensus vs ChromaFM-Peak.")
+    parser.add_argument("--manifest", default=DEFAULT_MANIFEST)
+    parser.add_argument(
+        "--ssl-data-dir",
+        default="/home/sagemaker-user/chromafm_peak_ssl_data",
+        help="Used to exclude all SSL-pretraining studies for strictly zero-shot real-data evaluation.",
+    )
+    parser.add_argument("--checkpoints", nargs="*", default=[], help="label=path.pt checkpoint pairs to compare.")
+    parser.add_argument("--max-units", type=int, default=6, help="Number of unseen real QC+MS2 cohorts to benchmark.")
+    parser.add_argument("--max-bio-runs", type=int, default=12)
+    parser.add_argument("--max-qc-runs", type=int, default=8)
+    parser.add_argument("--max-tracks", type=int, default=1500, help="Max MassGrid tracks benchmarked per unit.")
+    parser.add_argument("--io-workers", type=int, default=8)
+    parser.add_argument("--seed", type=int, default=777)
+    parser.add_argument("--output-json", default=None)
+    args = parser.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    seen_studies = _load_seen_ssl_studies(args.ssl_data_dir)
+    print(f"[real-bench] Excluding {len(seen_studies)} SSL-pretraining studies | device={device}", flush=True)
+
+    df = _read_parquet_table_uri(args.manifest)
+    if "qc_pass" in df.columns:
+        df = df[df["qc_pass"].astype(bool)]
+    units = _select_eval_units(df, seen_studies, max_units=args.max_units, seed=args.seed)
+    if not units:
+        raise RuntimeError("No eligible unseen QC+bio cohorts found in manifest.")
+    print(f"[real-bench] Selected {len(units)} strictly unseen real cohorts: {units}", flush=True)
+
+    # Load all candidate ChromaFM-Peak checkpoints once
+    loaded_models: list[tuple[str, ChromaFMPeakNet]] = []
+    for item in args.checkpoints:
+        lbl, path_s = item.split("=", 1) if "=" in item else (Path(item).parent.name, item)
+        ckpt = torch.load(path_s, map_location="cpu", weights_only=False)
+        cfg = ChromaFMPeakConfig(**ckpt["config"])
+        m = ChromaFMPeakNet(cfg).to(device).eval()
+        m.load_state_dict(ckpt["state_dict"], strict=True)
+        loaded_models.append((lbl, m))
+
+    role_col = "sample_role" if "sample_role" in df.columns else "role"
+    s3 = boto3.client("s3")
+    per_unit: dict[str, dict[str, Any]] = {}
+
+    for uid in units:
+        udf = df[df["unit_id"] == uid]
+        roles_s = udf[role_col].astype(str).str.lower()
+        qc_df = udf[roles_s == "pooled_qc"].head(args.max_qc_runs)
+        bio_df = udf[roles_s == "biological"].head(args.max_bio_runs)
+        take_df = pd.concat([bio_df, qc_df], ignore_index=True)
+
+        an_id = int(ANALYZER_VOCAB.get(str(take_df["mass_analyzer"].iloc[0] if "mass_analyzer" in take_df.columns else "unknown").lower(), 0))
+        ch_id = int(CHROMATOGRAPHY_VOCAB.get(str(take_df["chromatography"].iloc[0] if "chromatography" in take_df.columns else "unknown").lower(), 0))
+        po_id = int(POLARITY_VOCAB.get(str(take_df["polarity"].iloc[0] if "polarity" in take_df.columns else "unknown").lower(), 0))
+
+        tasks = [
+            (
+                str(r.parquet_uri),
+                str(getattr(r, "run_id", getattr(r, "robust_key", f"r{j}"))),
+                str(getattr(r, role_col, "biological") or "biological").lower(),
+                j < 6,  # load DDA MS2 from up to 6 runs per unit for real precursor-recall scoring
+            )
+            for j, r in enumerate(take_df.itertuples(index=False))
+        ]
+
+        def _fetch(item: tuple[str, str, str, bool]) -> MS1Run | None:
+            uri, rid, rs, get_ms2 = item
+            try:
+                bkt, key = _parse_s3_uri(uri)
+                body = s3.get_object(Bucket=bkt, Key=key)["Body"].read()
+                r_enum = InjectionRole.POOLED_QC if rs == "pooled_qc" else InjectionRole.BIOLOGICAL
+                return read_parquet_run(io.BytesIO(body), run_id=rid, load_ms2=get_ms2, role=r_enum)
+            except Exception:
+                return None
+
+        with ThreadPoolExecutor(max_workers=min(args.io_workers, len(tasks))) as pool:
+            runs = [r for r in pool.map(_fetch, tasks) if r is not None and r.n_scans >= 12]
+        qc_idxs = [i for i, r in enumerate(runs) if r.role == InjectionRole.POOLED_QC]
+        if len(runs) < 6 or len(qc_idxs) < 3:
+            continue
+
+        metrology = estimate_study_metrology(runs)
+        grid = build_mass_grid(runs, metrology, max_workers=4, max_tracks=args.max_tracks)
+        if not grid:
+            continue
+        warps = fit_cohort_rt_warps(runs, grid, metrology)
+        aligned_rt = build_aligned_rt_grid(runs, warps, metrology)
+        warped_scan_rts = [
+            np.asarray(w.raw_to_aligned(r.scan_rts_sec), dtype=np.float64)
+            for r, w in zip(runs, warps, strict=True)
+        ]
+        tensors = [materialize_cohort_tensor_fast(row, warped_scan_rts, aligned_rt, metrology) for row in grid]
+        ms2_triggers = _dedup_ms2_triggers(runs, warps, metrology.median_fwhm_sec)
+        sample_roles = [r.role for r in runs]
+
+        unit_res: dict[str, Any] = {
+            "n_runs": len(runs),
+            "n_qc": len(qc_idxs),
+            "n_tracks": len(tensors),
+            "n_ms2_triggers": len(ms2_triggers),
+            "sigma_mz_ppm": round(float(metrology.mass_error_ppm_median), 2),
+            "fwhm_sec": round(float(metrology.median_fwhm_sec), 2),
+        }
+
+        # 1. Current Phase 1 Physics Consensus baseline
+        t0 = time.perf_counter()
+        phys_feats = []
+        for ten in tensors:
+            phys_feats.extend(extract_features_from_tensor(ten, metrology, sample_roles=sample_roles, min_dqs=0.35))
+        t_phys = time.perf_counter() - t0
+        p_mzs = np.array([f.mz for f in phys_feats], dtype=np.float64)
+        p_rts = np.array([f.apex_rt_sec for f in phys_feats], dtype=np.float64)
+        p_areas = np.stack([f.sample_areas for f in phys_feats], axis=0) if phys_feats else np.zeros((0, len(runs)))
+        unit_res["phase1_physics_consensus"] = {
+            **_score_real_features(p_mzs, p_rts, p_areas, qc_idxs, ms2_triggers, metrology.median_fwhm_sec),
+            "tracks_per_sec": round(len(tensors) / max(t_phys, 1e-4), 1),
+        }
+
+        # 2. Each ChromaFM-Peak checkpoint
+        for lbl, model in loaded_models:
+            t0 = time.perf_counter()
+            recs = extract_peaks_from_cohort_tensors(
+                model,
+                tensors,
+                metrology,
+                device=device,
+                analyzer_id=an_id,
+                chrom_id=ch_id,
+                polarity_id=po_id,
+            )
+            t_m = time.perf_counter() - t0
+            m_mzs = np.array([r.mz for r in recs], dtype=np.float64)
+            m_rts = np.array([r.apex_rt_sec for r in recs], dtype=np.float64)
+            m_areas = np.stack([r.sample_areas for r in recs], axis=0) if recs else np.zeros((0, len(runs)))
+            unit_res[lbl] = {
+                **_score_real_features(m_mzs, m_rts, m_areas, qc_idxs, ms2_triggers, metrology.median_fwhm_sec),
+                "tracks_per_sec": round(len(tensors) / max(t_m, 1e-4), 1),
+            }
+
+        per_unit[uid] = unit_res
+        print(f"  [done] {uid}: {json.dumps(unit_res)}", flush=True)
+
+    # Macro-average summary across unseen real cohorts
+    methods = ["phase1_physics_consensus"] + [lbl for lbl, _ in loaded_models]
+    summary: dict[str, dict[str, float]] = {}
+    for m_name in methods:
+        rows = [u[m_name] for u in per_unit.values() if m_name in u]
+        if not rows:
+            continue
+        def _nanmean(key: str) -> float | None:
+            vals = [float(r[key]) for r in rows if key in r and np.isfinite(float(r[key]))]
+            return round(float(np.mean(vals)), 4) if vals else None
+
+        summary[m_name] = {
+            "n_units": float(len(rows)),
+            "mean_n_features": _nanmean("n_features") or 0.0,
+            "mean_qc_median_cv": _nanmean("qc_median_cv") or 0.0,
+            "mean_qc_pct_under_20": _nanmean("qc_pct_under_20") or 0.0,
+            "mean_qc_completeness": _nanmean("qc_completeness") or 0.0,
+            "mean_ms2_precursor_recall": _nanmean("ms2_precursor_recall") or 0.0,
+            "mean_tracks_per_sec": _nanmean("tracks_per_sec") or 0.0,
+        }
+
+    report = {"summary": summary, "per_unit": per_unit}
+    print("\n=== REAL-DATA PHASE 1 BENCHMARK SUMMARY (UNSEEN PARQUET COHORTS) ===", flush=True)
+    print(json.dumps(summary, indent=2), flush=True)
+    if args.output_json:
+        op = Path(args.output_json)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

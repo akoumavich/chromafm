@@ -933,7 +933,7 @@ def test_qc_standard_mix_sanitization_and_l3_backward(tmp_path: Path) -> None:
     (adir / "features.parquet").write_bytes(b"stub")
     shards = tmp_path / "_token_shards"
     shards.mkdir()
-    stem = "MSV000102336__hilic_pos_m16_d35_cmpdv3_v4"
+    stem = "MSV000102336__hilic_pos_m16_d35_cmpdv4_v4"
     toks = [
         SampleFeatureTokens(
             run_id=rid,
@@ -2137,6 +2137,12 @@ def test_tokenizer_pqn_batch_gain_invariance_and_qc_subtracted_dispersion(tmp_pa
             f"max_diff={np.max(np.abs(tc.normalized_abundance - ts.normalized_abundance)):.4f}"
         )
 
+    # Tight Pooled-QCs (IQR ~ 0.05) must NOT 4x-amplify & clip biological biomarker F047 to +/-6.0!
+    f47_idx = toks_clean[0].feature_ids.index("F047")
+    f47_lo = float(toks_clean[0].normalized_abundance[f47_idx])
+    f47_hi = float(toks_clean[n_bio - 1].normalized_abundance[f47_idx])
+    assert abs(f47_lo) < 5.0 and abs(f47_hi) < 5.0 and f47_hi > f47_lo + 0.5
+
     # Zero-QC feature F049 must retain distinct bio levels rather than saturating to +6.0 everywhere
     f49_idx = toks_clean[0].feature_ids.index("F049")
     f49_lo = float(toks_clean[0].normalized_abundance[f49_idx])
@@ -2181,6 +2187,14 @@ def test_combat_and_qc_rlsc_batch_correction_baselines() -> None:
     # Biological separation on features 0..4 must remain intact!
     bio_gap = float(np.mean(x_cb[y_bio == 1, :5] - x_cb[y_bio == 0, :5]))
     assert bio_gap > 1.2
+
+    # Sparse feature (only 1 non-zero value in batch 1) must NEVER explode into +200 PCA outliers!
+    x_sparse = x_batch.copy()
+    x_sparse[:, -1] = 0.0
+    x_sparse[0, -1] = 4.5
+    x_sparse[25, -1] = 3.8
+    x_cb_sp = combat_batch_correct(x_sparse, batches)
+    assert float(np.max(np.abs(x_cb_sp[:, -1]))) < 15.0
 
     # QC-RLSC test: smooth sinusoidal + linear injection-order drift recovered purely from Pooled-QCs
     t = np.linspace(0.0, 1.0, n_samples)

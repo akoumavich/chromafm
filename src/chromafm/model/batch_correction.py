@@ -70,7 +70,11 @@ def combat_batch_correct(
             delta2_hat = np.var(zb, axis=0, ddof=1)
         else:
             delta2_hat = np.ones_like(gamma_hat)
-        delta2_hat = np.maximum(delta2_hat, 1e-4)
+        # Bound variance floor on sparse LC-MS features so a batch with 95% zeros never divides by ~0.01
+        delta2_hat = np.clip(delta2_hat, 0.25, 16.0)
+        # Identify sparse-in-batch features (<20% of runs deviating from batch median) -> location-only adjustment
+        zb_med = np.median(zb, axis=0, keepdims=True)
+        sparse_in_batch = np.mean(np.abs(zb - zb_med) > 1e-6, axis=0) < 0.20
 
         # Empirical-Bayes hyperpriors across active features in batch b
         gamma_bar = float(np.mean(gamma_hat))
@@ -88,7 +92,7 @@ def combat_batch_correct(
                 g_new = (nb * tau2 * gamma_hat + d2_old * gamma_bar) / (nb * tau2 + d2_old)
                 sum_sq = np.sum((zb - g_new[None, :]) ** 2, axis=0)
                 d2_new = (theta_b + 0.5 * sum_sq) / (0.5 * nb + lam_b - 1.0)
-                d2_new = np.maximum(d2_new, 1e-4)
+                d2_new = np.clip(d2_new, 0.25, 16.0)
                 diff = max(
                     float(np.max(np.abs(g_new - g_old) / np.maximum(np.abs(g_old), 1e-3))),
                     float(np.max(np.abs(d2_new - d2_old) / np.maximum(np.abs(d2_old), 1e-3))),
@@ -100,7 +104,8 @@ def combat_batch_correct(
             g_old = (tau2 * gamma_hat + gamma_bar) / (tau2 + 1.0)
             d2_old = np.ones_like(g_old)
 
-        scale = np.sqrt(np.maximum(d2_old, 1e-4))
+        d2_old = np.where(sparse_in_batch, 1.0, d2_old)
+        scale = np.sqrt(np.clip(d2_old, 0.25, 16.0))
         z_adj[np.ix_(idx, active)] = (zb - g_old[None, :]) / scale[None, :]
 
     out = clean.copy()

@@ -47,6 +47,7 @@ class CohortEICWindow:
     track_id: int = -1
     half_a: np.ndarray | None = None  # (7, L) float32
     half_b: np.ndarray | None = None  # (7, L) float32
+    raw_intensities: np.ndarray | None = None  # optional (N_runs, L) float32 for exact physics integration
 
 
 @dataclass
@@ -183,6 +184,7 @@ def build_cohort_eic_window(
     window_len: int = EIC_WINDOW_LEN,
     points_per_fwhm: float = POINTS_PER_FWHM,
     make_half_views: bool = False,
+    keep_raw_intensities: bool = False,
     rng: np.random.Generator | None = None,
     run_indices: np.ndarray | None = None,
 ) -> CohortEICWindow:
@@ -235,6 +237,7 @@ def build_cohort_eic_window(
         track_id=int(tensor.track_id),
         half_a=half_a,
         half_b=half_b,
+        raw_intensities=x_win if keep_raw_intensities else None,
     )
 
 
@@ -245,6 +248,7 @@ def extract_candidate_windows_from_tensor(
     max_windows: int = 4,
     include_noise_windows: bool = True,
     make_half_views: bool = False,
+    keep_raw_intensities: bool = False,
     rng: np.random.Generator | None = None,
     run_indices: np.ndarray | None = None,
 ) -> list[CohortEICWindow]:
@@ -291,6 +295,7 @@ def extract_candidate_windows_from_tensor(
             metrology,
             c_rt,
             make_half_views=make_half_views,
+            keep_raw_intensities=keep_raw_intensities,
             rng=g,
             run_indices=run_indices,
         )

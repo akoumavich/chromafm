@@ -532,9 +532,11 @@ def tokenize_extracted_assay(
     pqn_areas = _pqn_normalize_areas(areas, ref_cols)
     log_areas = np.log1p(pqn_areas)
 
+    # Center on Pooled-QC median (when available) so technical baseline sits at 0,
+    # but ALWAYS scale by biological/non-blank cohort IQR (floor 0.50) so tight PQN-normalized
+    # Pooled-QCs (IQR ~ 0.1) never 4x-amplify or clip biological fold-changes to +/-6.0!
     ref_mat = log_areas[:, ref_cols]
     ref_med = np.median(ref_mat, axis=1, keepdims=True)
-    ref_iqr = np.percentile(ref_mat, 75, axis=1, keepdims=True) - np.percentile(ref_mat, 25, axis=1, keepdims=True)
     if len(qc_cols) >= 2:
         fallback_cols = bio_cols if len(bio_cols) >= 2 else nonblank_cols
         if len(fallback_cols) >= 2:
@@ -542,8 +544,11 @@ def tokenize_extracted_assay(
             if np.any(zero_qc):
                 fb_mat = log_areas[zero_qc][:, fallback_cols]
                 ref_med[zero_qc, 0] = np.median(fb_mat, axis=1)
-                ref_iqr[zero_qc, 0] = np.percentile(fb_mat, 75, axis=1) - np.percentile(fb_mat, 25, axis=1)
-    ref_scale = np.maximum(ref_iqr / 1.349, 0.25)
+
+    scale_cols = bio_cols if len(bio_cols) >= 4 else (nonblank_cols if len(nonblank_cols) >= 2 else ref_cols)
+    scale_mat = log_areas[:, scale_cols]
+    scale_iqr = np.percentile(scale_mat, 75, axis=1, keepdims=True) - np.percentile(scale_mat, 25, axis=1, keepdims=True)
+    ref_scale = np.maximum(scale_iqr / 1.349, 0.50)
     norm_abund = np.clip((log_areas - ref_med) / ref_scale, -6.0, 6.0).astype(np.float32)
 
     mz_all = feat_sub["mz"].to_numpy(dtype=np.float32)
