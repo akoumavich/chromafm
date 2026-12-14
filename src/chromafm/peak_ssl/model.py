@@ -267,19 +267,20 @@ def sample_contiguous_span_mask(
     max_span: int = 12,
     device: torch.device | str = "cpu",
 ) -> torch.Tensor:
-    """Sample `(B, L)` boolean contiguous-span masks covering ~`mask_ratio` of each EIC window."""
-    mask = torch.zeros((batch_size, window_len), dtype=torch.bool)
-    target_n = max(min_span, int(round(window_len * mask_ratio)))
-    for b in range(batch_size):
-        covered = 0
-        attempts = 0
-        while covered < target_n and attempts < 32:
-            span = int(torch.randint(min_span, max_span + 1, (1,)).item())
-            start = int(torch.randint(0, max(1, window_len - span + 1), (1,)).item())
-            mask[b, start : start + span] = True
-            covered = int(mask[b].sum().item())
-            attempts += 1
-    return mask.to(device)
+    """Vectorized `(B, L)` boolean contiguous-span masks covering ~`mask_ratio` of each EIC window."""
+    dev = torch.device(device)
+    mean_span = 0.5 * float(min_span + max_span)
+    # Expected union coverage of n_spans random spans of mean length s in L is 1 - (1 - s/L)^n_spans.
+    p_one = min(0.95, max(1e-3, mean_span / float(max(window_len, 1))))
+    n_spans = max(1, int(round(np.log(max(1.0 - float(mask_ratio), 0.05)) / np.log(1.0 - p_one))))
+
+    lens = torch.randint(min_span, max_span + 1, (batch_size, n_spans), device=dev)
+    max_start = max(1, window_len - min_span + 1)
+    starts = torch.randint(0, max_start, (batch_size, n_spans), device=dev)
+    ends = (starts + lens).clamp(max=window_len)
+    pos = torch.arange(window_len, device=dev).view(1, 1, window_len)
+    mask = ((pos >= starts.unsqueeze(-1)) & (pos < ends.unsqueeze(-1))).any(dim=1)
+    return mask
 
 
 def peak_ssl_loss(

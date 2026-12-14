@@ -136,28 +136,40 @@ def _train_ssl(args: argparse.Namespace, device: torch.device) -> None:
 
     n_tr = tr_d["half_a"].shape[0]
     n_va = va_d["half_a"].shape[0]
-    rng = np.random.default_rng(args.seed)
+    # Keep float16 EIC shards directly in GPU VRAM (~0.7 GB for 200k windows -> ~10x faster epochs!)
+    tr_ha = torch.from_numpy(tr_d["half_a"]).to(device)
+    tr_hb = torch.from_numpy(tr_d["half_b"]).to(device)
+    tr_mv = torch.from_numpy(tr_d["metrology"]).to(device)
+    tr_an = torch.from_numpy(tr_d["analyzer_id"].astype(np.int64)).to(device)
+    tr_ch = torch.from_numpy(tr_d["chrom_id"].astype(np.int64)).to(device)
+    tr_po = torch.from_numpy(tr_d["polarity_id"].astype(np.int64)).to(device)
+
+    va_ha = torch.from_numpy(va_d["half_a"]).to(device) if n_va >= 8 else None
+    va_hb = torch.from_numpy(va_d["half_b"]).to(device) if n_va >= 8 else None
+    va_mv = torch.from_numpy(va_d["metrology"]).to(device) if n_va >= 8 else None
+    del tr_d, va_d
+
     best_val = float("inf")
     history: list[dict[str, float]] = []
 
     for ep in range(1, args.epochs + 1):
         t0 = time.perf_counter()
         model.train()
-        perm = rng.permutation(n_tr)
+        perm = torch.randperm(n_tr, device=device)
         tr_tot, tr_n2n, tr_inv, steps = 0.0, 0.0, 0.0, 0
         for s in range(0, n_tr, args.batch_size):
             idx = perm[s : s + args.batch_size]
-            if idx.size < 8:
+            if idx.numel() < 8:
                 continue
-            ha = torch.from_numpy(tr_d["half_a"][idx].astype(np.float32)).to(device, non_blocking=True)
-            hb = torch.from_numpy(tr_d["half_b"][idx].astype(np.float32)).to(device, non_blocking=True)
-            mv = torch.from_numpy(tr_d["metrology"][idx]).to(device, non_blocking=True)
-            an = torch.from_numpy(tr_d["analyzer_id"][idx].astype(np.int64)).to(device, non_blocking=True)
-            ch = torch.from_numpy(tr_d["chrom_id"][idx].astype(np.int64)).to(device, non_blocking=True)
-            po = torch.from_numpy(tr_d["polarity_id"][idx].astype(np.int64)).to(device, non_blocking=True)
+            ha = tr_ha[idx].float()
+            hb = tr_hb[idx].float()
+            mv = tr_mv[idx]
+            an = tr_an[idx]
+            ch = tr_ch[idx]
+            po = tr_po[idx]
 
-            # Random horizontal flip augmentation (reverses tailing <-> fronting cleanly in SSL!)
-            if float(rng.random()) < 0.5:
+            # Per-batch horizontal flip augmentation (reverses tailing <-> fronting cleanly in SSL)
+            if torch.rand(1, device=device).item() < 0.5:
                 ha = torch.flip(ha, dims=[-1])
                 hb = torch.flip(hb, dims=[-1])
 
@@ -176,14 +188,14 @@ def _train_ssl(args: argparse.Namespace, device: torch.device) -> None:
         sched.step()
 
         val_n2n = tr_n2n / max(steps, 1)
-        if n_va >= 8:
+        if va_ha is not None and va_hb is not None and va_mv is not None:
             model.eval()
             v_sum, v_steps = 0.0, 0
             with torch.no_grad():
-                for s in range(0, n_va, args.batch_size):
-                    ha = torch.from_numpy(va_d["half_a"][s : s + args.batch_size].astype(np.float32)).to(device)
-                    hb = torch.from_numpy(va_d["half_b"][s : s + args.batch_size].astype(np.float32)).to(device)
-                    mv = torch.from_numpy(va_d["metrology"][s : s + args.batch_size]).to(device)
+                for s in range(0, n_va, args.batch_size * 2):
+                    ha = va_ha[s : s + args.batch_size * 2].float()
+                    hb = va_hb[s : s + args.batch_size * 2].float()
+                    mv = va_mv[s : s + args.batch_size * 2]
                     with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                         _, vst = peak_ssl_loss(model, ha, hb, mv, mask_ratio=args.mask_ratio)
                     v_sum += vst["ssl_n2n"]
