@@ -723,7 +723,21 @@ def extract_peaks_from_cohort_tensors(
             cands = sorted(by_track[tid], key=lambda t: t[0], reverse=True)
             kept: list[ExtractedPeakRecord] = []
             for _, rec in cands:
-                if all(abs(rec.apex_rt_sec - prev.apex_rt_sec) > dedup_tol for prev in kept):
+                w_rec = max(rec.end_rt_sec - rec.start_rt_sec, 1e-6)
+                is_dup = False
+                for prev in kept:
+                    if abs(rec.apex_rt_sec - prev.apex_rt_sec) <= dedup_tol:
+                        is_dup = True
+                        break
+                    # Suppress nested / heavily overlapping window-edge duplicates on the same track
+                    # (true resolved doublets meet at a valley and have ~0% RT-interval overlap!).
+                    ov = min(rec.end_rt_sec, prev.end_rt_sec) - max(rec.start_rt_sec, prev.start_rt_sec)
+                    if ov > 0.0:
+                        w_prev = max(prev.end_rt_sec - prev.start_rt_sec, 1e-6)
+                        if (ov / min(w_rec, w_prev)) >= 0.45:
+                            is_dup = True
+                            break
+                if not is_dup:
                     kept.append(rec)
             kept.sort(key=lambda r: r.apex_rt_sec)
             results.extend(kept)

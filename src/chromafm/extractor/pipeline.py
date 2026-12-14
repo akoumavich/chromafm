@@ -181,6 +181,11 @@ def _extract_with_peak_and_gat(
     if not all_recs:
         return [], [], {}
 
+    # CRITICAL: extract_peaks_from_cohort_tensors resets local IDs ("PF000000"..) per chunk;
+    # assign globally unique IDs across all chunks BEFORE GAT grouping & remapping!
+    for i_rec, rec in enumerate(all_recs):
+        rec.feature_id = f"PF{i_rec:06d}"
+
     if use_gat:
         kept_idx, node_probs, _, raw_groups = refine_and_annotate_cohort_peaks(
             gat_model,  # type: ignore[arg-type]

@@ -340,6 +340,31 @@ def test_pipeline_peak_gat_end_to_end_and_interactive_html_audit(tmp_path) -> No
     assert all(f.eic_patches.shape == (len(cohort.runs), 32) for f in ext.result.features)
     assert all(f.asymmetry_factor > 0.0 for f in ext.result.features)
 
+    # Guardrail 1: Zero cross-chunk feature_id collisions -> every feature belongs to at most 1 group
+    feat_by_id = {f.feature_id: f for f in ext.result.features}
+    seen_group_fids: set[str] = set()
+    rt_cap = max(8.0, 3.5 * ext.metrology.median_fwhm_sec)
+    for g in ext.groups:
+        assert len(g.member_feature_ids) == len(set(g.member_feature_ids))
+        for fid in g.member_feature_ids:
+            assert fid not in seen_group_fids, f"Feature {fid} duplicated across groups!"
+            seen_group_fids.add(fid)
+        if len(g.member_feature_ids) >= 2:
+            rts_g = [feat_by_id[fid].apex_rt_sec for fid in g.member_feature_ids]
+            assert max(rts_g) - min(rts_g) <= rt_cap, f"Group {g.group_id} spans too wide RT: {rts_g}"
+
+    # Guardrail 2: No nested/heavily overlapping duplicate peaks on the same MassGrid track
+    by_tid: dict[int, list] = {}
+    for f in ext.result.features:
+        by_tid.setdefault(f.track_id, []).append(f)
+    for tid, tfs in by_tid.items():
+        for i in range(len(tfs)):
+            for j in range(i + 1, len(tfs)):
+                ov = min(tfs[i].rt_end_sec, tfs[j].rt_end_sec) - max(tfs[i].rt_start_sec, tfs[j].rt_start_sec)
+                if ov > 0.0:
+                    min_w = max(min(tfs[i].rt_end_sec - tfs[i].rt_start_sec, tfs[j].rt_end_sec - tfs[j].rt_start_sec), 1e-6)
+                    assert (ov / min_w) < 0.45, f"Overlapping duplicate peaks on track {tid}: {tfs[i].feature_id}, {tfs[j].feature_id}"
+
     written = export_feature_outputs(
         ext.result,
         tmp_path,

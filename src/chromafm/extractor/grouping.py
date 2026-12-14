@@ -127,6 +127,7 @@ class CohortChemicalGraph:
     edge_iso_step: np.ndarray  # (E,) int64
     edge_charge: np.ndarray  # (E,) int64
     edge_attr: np.ndarray  # (E, 12) float32
+    rt_tol_sec: float = 0.0
 
 
 @dataclass
@@ -413,6 +414,7 @@ def build_cohort_chemical_graph(
         edge_iso_step=np.asarray(eiso_list, dtype=np.int64),
         edge_charge=np.asarray(ez_list, dtype=np.int64),
         edge_attr=np.stack(eattr_list, axis=0) if eattr_list else np.zeros((0, EDGE_ATTR_DIM), dtype=np.float32),
+        rt_tol_sec=float(rt_tol),
     )
 
 
@@ -484,20 +486,29 @@ def annotate_pseudospectrum_graph(
         if valid_nodes[i]:
             components.setdefault(find(i), []).append(i)
 
+    rt_span_cap = max(1.6 * float(graph.rt_tol_sec), 2.5) if graph.rt_tol_sec > 0.0 else 4.0
+
     def _directed_propagate(root_i: int, comp_set: set[int]) -> tuple[dict[int, float], dict[int, str], int, int]:
-        """BFS propagate directed chemical relationships from candidate main ion `root_i`."""
+        """BFS propagate directed chemical relationships (max 2 hops, bounded RT diameter) from `root_i`."""
         # mass_shift[node] = cumulative mass offset relative to root_i (non-dimer ions)
         mass_shift: dict[int, float] = {root_i: 0.0}
         labels: dict[int, str] = {root_i: primary_adduct}
+        hops: dict[int, int] = {root_i: 0}
+        root_rt = float(graph.node_rts[root_i])
         n_iso_hits = 0
         n_chem_hits = 0
         q: deque[int] = deque([root_i])
         while q:
             cur = q.popleft()
+            cur_hop = hops[cur]
+            if cur_hop >= 2:
+                continue
             cur_shift = mass_shift[cur]
             cur_lbl = labels[cur]
             for nbr, e_i in adj[cur]:
                 if nbr not in comp_set or nbr in labels:
+                    continue
+                if abs(float(graph.node_rts[nbr]) - root_rt) > rt_span_cap:
                     continue
                 u = int(graph.edge_u[e_i])
                 v = int(graph.edge_v[e_i])
@@ -508,21 +519,33 @@ def annotate_pseudospectrum_graph(
                     step = int(graph.edge_iso_step[e_i])
                     mass_shift[nbr] = cur_shift + delta
                     labels[nbr] = f"{cur_lbl} [M+{step}]"
+                    hops[nbr] = cur_hop + 1
                     n_iso_hits += 1
                     n_chem_hits += 1
                     q.append(nbr)
                 elif rt == REL_ADDUCT and cur == u and (not is_iso_child[cur]):
                     mass_shift[nbr] = cur_shift + delta
-                    labels[nbr] = f"{cur_lbl}+{rname}" if cur != root_i else _format_adduct_label(pol, rname)
+                    labels[nbr] = (
+                        _format_adduct_label(pol, rname)
+                        if cur == root_i
+                        else _append_chain_tag(cur_lbl, f"+{rname}")
+                    )
+                    hops[nbr] = cur_hop + 1
                     n_chem_hits += 1
                     q.append(nbr)
                 elif rt == REL_LOSS and cur == v and (not is_iso_child[cur]):
                     mass_shift[nbr] = cur_shift - delta
-                    labels[nbr] = f"{cur_lbl}{rname}" if cur != root_i else _format_loss_label(pol, rname)
+                    labels[nbr] = (
+                        _format_loss_label(pol, rname)
+                        if cur == root_i
+                        else _append_chain_tag(cur_lbl, rname)
+                    )
+                    hops[nbr] = cur_hop + 1
                     n_chem_hits += 1
                     q.append(nbr)
                 elif rt == REL_DIMER and cur == root_i and cur == u:
                     labels[nbr] = f"[{rname}]+" if pol == "positive" else f"[{rname}]-"
+                    hops[nbr] = cur_hop + 1
                     n_chem_hits += 1
         return mass_shift, labels, n_chem_hits, n_iso_hits
 
@@ -578,6 +601,13 @@ def annotate_pseudospectrum_graph(
         best_conf = float(softmax_p[best_pos])
         best_shifts, best_labels = cand_props[best_pos]
 
+        # Enforce strict co-elution diameter: split any transitive RT-drift stragglers into clean singletons
+        root_rt = float(graph.node_rts[best_root])
+        core_members = [m for m in members if m in best_labels or abs(float(graph.node_rts[m]) - root_rt) <= rt_span_cap]
+        stragglers = [m for m in members if m not in set(core_members)]
+        members = core_members
+        core_set = set(members)
+
         # Weighted regression estimate of neutral mass across all non-dimer reached ions
         num_m = 0.0
         den_m = 0.0
@@ -597,6 +627,8 @@ def annotate_pseudospectrum_graph(
             fid = _get_feat_id(features[m], m)
             inferred_adducts[fid] = best_labels.get(m, primary_adduct if m == best_root else f"{primary_adduct}_rel")
             for nbr, e_i in adj[m]:
+                if nbr not in core_set:
+                    continue
                 if int(graph.edge_rel_type[e_i]) == REL_ISOTOPE and int(graph.edge_u[e_i]) == m:
                     charge = max(charge, int(graph.edge_charge[e_i]))
                     step = int(graph.edge_iso_step[e_i])
@@ -609,7 +641,7 @@ def annotate_pseudospectrum_graph(
         apex_rt = float(np.sum(weights * graph.node_rts[members]) / np.sum(weights))
         groups.append(
             PseudospectrumGroup(
-                group_id=f"G{g_idx:05d}",
+                group_id=f"G{len(groups):05d}",
                 estimated_neutral_mass=est_mass,
                 apex_rt_sec=apex_rt,
                 member_feature_ids=[_get_feat_id(features[m], m) for m in members],
@@ -620,6 +652,25 @@ def annotate_pseudospectrum_graph(
                 main_ion_confidence=round(best_conf, 4),
             )
         )
+        for s_m in stragglers:
+            s_fid = _get_feat_id(features[s_m], s_m)
+            groups.append(
+                PseudospectrumGroup(
+                    group_id=f"G{len(groups):05d}",
+                    estimated_neutral_mass=float(graph.node_mzs[s_m] - primary_offset),
+                    apex_rt_sec=float(graph.node_rts[s_m]),
+                    member_feature_ids=[s_fid],
+                    isotope_ratios={},
+                    inferred_adducts={s_fid: primary_adduct},
+                    charge_state=1,
+                    main_ion_feature_id=s_fid,
+                    main_ion_confidence=float(n_probs[s_m]),
+                )
+            )
+    # Re-sort and re-number deterministically by apex RT
+    groups.sort(key=lambda g: g.apex_rt_sec)
+    for idx_g, grp in enumerate(groups):
+        grp.group_id = f"G{idx_g:05d}"
     return groups
 
 
@@ -641,6 +692,13 @@ def _format_adduct_label(polarity: str, rule_name: str) -> str:
         "MeOH": "[M+MeOH+H]+",
     }
     return mapping.get(rule_name, f"[M+H+{rule_name}]+")
+
+
+def _append_chain_tag(base_lbl: str, suffix: str) -> str:
+    """Insert a second-hop adduct/loss tag cleanly inside ion brackets (e.g., [M+Na]+ + Na-H -> [M+Na+Na-H]+)."""
+    if len(base_lbl) >= 3 and base_lbl[-2:] in ("]+", "]-"):
+        return f"{base_lbl[:-2]}{suffix}{base_lbl[-2:]}"
+    return f"{base_lbl}{suffix}"
 
 
 def _format_loss_label(polarity: str, rule_name: str) -> str:
