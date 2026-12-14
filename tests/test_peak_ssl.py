@@ -14,6 +14,8 @@ from chromafm.peak_ssl import (
     METROLOGY_DIM,
     ChromaFMPeakConfig,
     ChromaFMPeakNet,
+    build_cohort_eic_window,
+    build_track_sliding_pack,
     decode_and_integrate_peaks,
     extract_candidate_windows_from_tensor,
     extract_peaks_from_cohort_tensors,
@@ -162,4 +164,44 @@ def test_extract_peaks_from_cohort_tensors_end_to_end() -> None:
     for r in recs:
         assert r.sample_areas.shape == (len(cohort.runs),)
         assert np.all(np.isfinite(r.sample_areas)) and np.all(r.sample_areas >= 0.0)
+
+
+def test_track_sliding_pack_matches_single_window_and_covers_full_rt() -> None:
+    """Verify compute-once build_track_sliding_pack matches build_cohort_eic_window without RT truncation."""
+    cohort = generate_synthetic_cohort(
+        n_bio=4,
+        n_qc=2,
+        dilution_factors=(),
+        n_blank=0,
+        n_background_peaks=4,
+        seed=91,
+    )
+    met = estimate_study_metrology(cohort.runs)
+    grid = [row for row in build_mass_grid(cohort.runs, met, max_workers=1) if row.n_runs_present >= 3]
+    warps = fit_cohort_rt_warps(cohort.runs, grid, met)
+    tensors = list(iter_cohort_tensors(cohort.runs, grid[:5], warps, met))
+    assert len(tensors) > 0
+
+    checked = 0
+    for tensor in tensors:
+        pack = build_track_sliding_pack(tensor, met)
+        if pack is None:
+            continue
+        n_w = len(pack.window_starts)
+        assert n_w >= 1
+        assert pack.window_channels.shape == (n_w, EIC_N_CHANNELS, EIC_WINDOW_LEN)
+        assert pack.raw_intensities.shape == (len(cohort.runs), pack.rt_grid_sec.size)
+        assert np.all(np.isfinite(pack.window_channels))
+
+        # Compare first window against single-window builder at the same center RT
+        s0 = pack.window_starts[0]
+        rt_sl = pack.rt_grid_sec[s0 : s0 + EIC_WINDOW_LEN]
+        c_rt = float(0.5 * (rt_sl[0] + rt_sl[-1]))
+        ref = build_cohort_eic_window(tensor, met, c_rt, make_half_views=False, keep_raw_intensities=False)
+        # Channels 0, 1, 2, 3, 4 (intensities, presence, log-SNR) should match tightly
+        diff = float(np.max(np.abs(pack.window_channels[0, :5] - ref.channels[:5])))
+        assert diff < 0.12, f"Sliding pack diverged from single-window builder: max_diff={diff:.4f}"
+        checked += 1
+    assert checked >= 1
+
 

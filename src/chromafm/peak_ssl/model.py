@@ -529,96 +529,119 @@ def extract_peaks_from_cohort_tensors(
     metrology,
     *,
     device: torch.device,
-    batch_size: int = 256,
-    max_windows_per_track: int = 6,
+    batch_size: int = 512,
+    max_windows_per_track: int = 0,
     quality_thresh: float = 0.50,
     mask_thresh: float = 0.45,
     apex_thresh: float = 0.35,
     analyzer_id: int = 0,
     chrom_id: int = 0,
     polarity_id: int = 0,
+    track_chunk_size: int = 256,
 ) -> list[ExtractedPeakRecord]:
-    """Run batched ChromaFM-Peak inference across an entire cohort's aligned MassGrid tracks.
+    """Run compute-once full-RT sliding ChromaFM-Peak inference across an entire cohort's MassGrid tracks.
 
-    Proposes non-overlapping candidate EIC windows per track, evaluates them in GPU batches,
-    decodes non-Gaussian peak boundaries + multi-peak apex splits with exact trapezoidal
-    integration on the raw `(N_runs, L)` intensities, and deduplicates peaks within `0.5 * FWHM`.
+    Computes the 7-channel track profile ONCE per track, slices 50%-overlapping windows covering
+    100% of active RT stretches (no window cap -> full recall even on fast 1.5s FWHM gradients!),
+    runs batched GPU inference, integrates exact raw areas inside predicted non-Gaussian boundaries,
+    and deduplicates overlapping windows prioritizing interior-centered peaks.
     """
-    from chromafm.peak_ssl.features import extract_active_sliding_windows_from_tensor
+    from chromafm.peak_ssl.features import EIC_WINDOW_LEN, build_track_sliding_pack
 
     model.eval()
-    all_wins = []
-    for tensor in tensors:
-        wins = extract_active_sliding_windows_from_tensor(
-            tensor,
-            metrology,
-            max_windows=max(max_windows_per_track, 24),
-            keep_raw_intensities=True,
-        )
-        all_wins.extend(wins)
-    if not all_wins:
-        return []
-
-    ch_arr = np.stack([w.channels for w in all_wins], axis=0).astype(np.float32)
-    mv_arr = np.stack([w.metrology_vec for w in all_wins], axis=0).astype(np.float32)
-    n_w = len(all_wins)
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-
-    pm_parts, pa_parts, pq_parts = [], [], []
-    for s in range(0, n_w, batch_size):
-        ch_t = torch.from_numpy(ch_arr[s : s + batch_size]).to(device)
-        mv_t = torch.from_numpy(mv_arr[s : s + batch_size]).to(device)
-        bs = ch_t.shape[0]
-        an_t = torch.full((bs,), int(analyzer_id), dtype=torch.long, device=device)
-        ch_id_t = torch.full((bs,), int(chrom_id), dtype=torch.long, device=device)
-        po_t = torch.full((bs,), int(polarity_id), dtype=torch.long, device=device)
-        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-            out = model(ch_t, mv_t, analyzer_id=an_t, chrom_id=ch_id_t, polarity_id=po_t)
-        pm_parts.append(torch.sigmoid(out.peak_mask_logits).float().cpu().numpy())
-        pa_parts.append(torch.sigmoid(out.apex_logits).float().cpu().numpy())
-        pq_parts.append(torch.sigmoid(out.quality_logit).float().cpu().numpy())
-
-    pm_all = np.concatenate(pm_parts, axis=0)
-    pa_all = np.concatenate(pa_parts, axis=0)
-    pq_all = np.concatenate(pq_parts, axis=0)
-
-    by_track: dict[int, list[ExtractedPeakRecord]] = {}
-    for i, w in enumerate(all_wins):
-        if w.raw_intensities is None:
-            continue
-        pks = decode_and_integrate_peaks(
-            pm_all[i],
-            pa_all[i],
-            float(pq_all[i]),
-            w.raw_intensities,
-            w.rt_grid_sec,
-            quality_thresh=quality_thresh,
-            mask_thresh=mask_thresh,
-            apex_thresh=apex_thresh,
-        )
-        for pk in pks:
-            by_track.setdefault(w.track_id, []).append(
-                ExtractedPeakRecord(
-                    track_id=w.track_id,
-                    mz=w.consensus_mz,
-                    apex_rt_sec=pk.apex_rt_sec,
-                    start_rt_sec=pk.start_rt_sec,
-                    end_rt_sec=pk.end_rt_sec,
-                    quality_score=pk.quality_score,
-                    apex_confidence=pk.apex_confidence,
-                    sample_areas=pk.areas,
-                )
-            )
-
-    # Deduplicate overlapping window detections per track within 0.6 * FWHM (keep highest quality * apex_conf)
     dedup_tol = 0.6 * float(max(metrology.median_fwhm_sec, 0.5))
     results: list[ExtractedPeakRecord] = []
-    for tid in sorted(by_track.keys()):
-        cands = sorted(by_track[tid], key=lambda r: r.quality_score * r.apex_confidence, reverse=True)
-        kept: list[ExtractedPeakRecord] = []
-        for rec in cands:
-            if all(abs(rec.apex_rt_sec - prev.apex_rt_sec) > dedup_tol for prev in kept):
-                kept.append(rec)
-        kept.sort(key=lambda r: r.apex_rt_sec)
-        results.extend(kept)
+
+    for c_start in range(0, len(tensors), max(1, int(track_chunk_size))):
+        chunk_tensors = tensors[c_start : c_start + max(1, int(track_chunk_size))]
+        packs = []
+        win_refs: list[tuple[int, int]] = []  # (pack_idx, local_win_idx)
+        ch_parts: list[np.ndarray] = []
+        mv_parts: list[np.ndarray] = []
+
+        for tensor in chunk_tensors:
+            pk = build_track_sliding_pack(tensor, metrology)
+            if pk is None:
+                continue
+            n_w = pk.window_channels.shape[0]
+            if max_windows_per_track > 0 and n_w > max_windows_per_track:
+                n_w = max_windows_per_track
+                pk.window_starts = pk.window_starts[:n_w]
+                pk.window_channels = pk.window_channels[:n_w]
+            p_idx = len(packs)
+            packs.append(pk)
+            ch_parts.append(pk.window_channels)
+            mv_parts.append(np.repeat(pk.metrology_vec[None, :], n_w, axis=0))
+            win_refs.extend((p_idx, w_i) for w_i in range(n_w))
+
+        if not ch_parts:
+            continue
+
+        ch_arr = np.concatenate(ch_parts, axis=0)
+        mv_arr = np.concatenate(mv_parts, axis=0)
+        n_tot = ch_arr.shape[0]
+
+        pm_parts, pa_parts, pq_parts = [], [], []
+        for s in range(0, n_tot, batch_size):
+            ch_t = torch.from_numpy(ch_arr[s : s + batch_size]).to(device)
+            mv_t = torch.from_numpy(mv_arr[s : s + batch_size]).to(device)
+            bs = ch_t.shape[0]
+            an_t = torch.full((bs,), int(analyzer_id), dtype=torch.long, device=device)
+            ch_id_t = torch.full((bs,), int(chrom_id), dtype=torch.long, device=device)
+            po_t = torch.full((bs,), int(polarity_id), dtype=torch.long, device=device)
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                out = model(ch_t, mv_t, analyzer_id=an_t, chrom_id=ch_id_t, polarity_id=po_t)
+            pm_parts.append(torch.sigmoid(out.peak_mask_logits).float().cpu().numpy())
+            pa_parts.append(torch.sigmoid(out.apex_logits).float().cpu().numpy())
+            pq_parts.append(torch.sigmoid(out.quality_logit).float().cpu().numpy())
+
+        pm_all = np.concatenate(pm_parts, axis=0)
+        pa_all = np.concatenate(pa_parts, axis=0)
+        pq_all = np.concatenate(pq_parts, axis=0)
+
+        by_track: dict[int, list[tuple[float, ExtractedPeakRecord]]] = {}
+        half_l = 0.5 * float(EIC_WINDOW_LEN)
+        for g_i, (p_idx, w_i) in enumerate(win_refs):
+            pk = packs[p_idx]
+            st_u = pk.window_starts[w_i]
+            en_u = st_u + EIC_WINDOW_LEN
+            decoded = decode_and_integrate_peaks(
+                pm_all[g_i],
+                pa_all[g_i],
+                float(pq_all[g_i]),
+                pk.raw_intensities[:, st_u:en_u],
+                pk.rt_grid_sec[st_u:en_u],
+                quality_thresh=quality_thresh,
+                mask_thresh=mask_thresh,
+                apex_thresh=apex_thresh,
+            )
+            for dp in decoded:
+                # Prefer detections well inside the window interior so peak tails aren't clipped at edges
+                center_weight = 1.0 - 0.5 * abs(float(dp.apex_idx) - half_l) / max(half_l, 1.0)
+                rank_score = dp.quality_score * dp.apex_confidence * center_weight
+                by_track.setdefault(pk.track_id, []).append(
+                    (
+                        rank_score,
+                        ExtractedPeakRecord(
+                            track_id=pk.track_id,
+                            mz=pk.consensus_mz,
+                            apex_rt_sec=dp.apex_rt_sec,
+                            start_rt_sec=dp.start_rt_sec,
+                            end_rt_sec=dp.end_rt_sec,
+                            quality_score=dp.quality_score,
+                            apex_confidence=dp.apex_confidence,
+                            sample_areas=dp.areas,
+                        ),
+                    )
+                )
+
+        for tid in sorted(by_track.keys()):
+            cands = sorted(by_track[tid], key=lambda t: t[0], reverse=True)
+            kept: list[ExtractedPeakRecord] = []
+            for _, rec in cands:
+                if all(abs(rec.apex_rt_sec - prev.apex_rt_sec) > dedup_tol for prev in kept):
+                    kept.append(rec)
+            kept.sort(key=lambda r: r.apex_rt_sec)
+            results.extend(kept)
     return results
