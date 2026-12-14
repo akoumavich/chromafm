@@ -403,14 +403,13 @@ def decode_and_integrate_peaks(
     noise_floor: float | None = None,
     min_snr: float = 3.0,
     min_runs_present: int = 1,
-    max_micro_shift_bins: int = 2,
 ) -> list[DecodedPeak]:
     """Decode dense ChromaFM-Peak probabilities into non-Gaussian consensus peaks & exact physics areas.
 
-    NEVER hallucinates peak intensities: uses exact trapezoidal integration of locally baseline-subtracted
-    raw intensities inside each predicted non-Gaussian boundary `[start_idx, end_idx]`, with bounded
-    per-run micro-shift alignment (`+/-0.25 FWHM_0`) and per-peak SNR/presence gating so low-SNR
-    bumps hitchhiking inside a positive window are rejected cleanly.
+    NEVER hallucinates peak intensities: expands outer predicted mask edges down to the true
+    chromatographic foot (2% of consensus apex or local valley, never crossing co-eluting split cuts),
+    subtracts a capped low-variance local baseline (`<= 10%` of run apex), applies a per-peak physics
+    SNR/presence gate, and integrates exact consensus areas via trapezoidal rule across all runs.
     """
     if float(quality_score) < quality_thresh:
         return []
@@ -441,7 +440,13 @@ def decode_and_integrate_peaks(
     x_raw = np.maximum(np.nan_to_num(raw_intensities, nan=0.0, posinf=0.0, neginf=0.0), 0.0).astype(np.float64)
     n_runs = x_raw.shape[0]
     consensus_eic = np.percentile(x_raw, 90, axis=0) if n_runs >= 2 else x_raw[0]
-    dt_sec = float((rt_grid_sec[-1] - rt_grid_sec[0]) / max(l_win - 1, 1)) if l_win > 1 else 1.0
+
+    # Low-variance window background estimate from inactive bins outside predicted peaks
+    bg_mask = ~active
+    if int(np.sum(bg_mask)) >= 4:
+        win_bg = np.percentile(x_raw[:, bg_mask], 25, axis=1)
+    else:
+        win_bg = np.percentile(x_raw, 10, axis=1)
 
     decoded: list[DecodedPeak] = []
     for reg_st, reg_en in regions:
@@ -470,78 +475,53 @@ def decode_and_integrate_peaks(
         picked_apexes.sort(key=lambda t: t[0])
 
         # Split co-eluting multi-apex regions cleanly at the valley (minimum of consensus EIC * peak_prob)
-        split_bounds: list[tuple[int, int, int, float]] = []
+        split_bounds: list[tuple[int, int, int, float, bool, bool]] = []
         cur_st = reg_st
+        n_ap = len(picked_apexes)
         for k_i, (ap_i, ap_conf) in enumerate(picked_apexes):
-            if k_i + 1 < len(picked_apexes):
+            left_free = k_i == 0
+            right_free = k_i == n_ap - 1
+            if k_i + 1 < n_ap:
                 nxt_ap = picked_apexes[k_i + 1][0]
                 if nxt_ap > ap_i + 1:
                     valley_slice = consensus_eic[ap_i + 1 : nxt_ap] * np.maximum(peak_prob[ap_i + 1 : nxt_ap], 0.05)
                     cut = ap_i + 1 + int(np.argmin(valley_slice))
                 else:
                     cut = ap_i
-                split_bounds.append((cur_st, ap_i, cut, ap_conf))
+                split_bounds.append((cur_st, ap_i, cut, ap_conf, left_free, False))
                 cur_st = cut
             else:
-                split_bounds.append((cur_st, ap_i, reg_en, ap_conf))
+                split_bounds.append((cur_st, ap_i, reg_en, ap_conf, left_free, right_free))
 
-        is_single_peak = len(split_bounds) == 1
-        shift_lim = int(max_micro_shift_bins) if is_single_peak else 0
+        for s_i, ap_i, e_i, ap_conf, left_free, right_free in split_bounds:
+            # Gently descend outer (non-valley) boundaries down to the true 2% chromatographic foot
+            # so tight sigmoid mask edges never clip tails under minor run-to-run RT jitter.
+            c_peak_max = float(np.max(consensus_eic[s_i : e_i + 1]))
+            foot_thr = 0.02 * c_peak_max
+            if left_free and c_peak_max > 0.0:
+                steps_l = 0
+                while s_i > 0 and steps_l < 6 and consensus_eic[s_i] > foot_thr:
+                    if consensus_eic[s_i - 1] > consensus_eic[s_i] * 1.05:
+                        break
+                    s_i -= 1
+                    steps_l += 1
+            if right_free and c_peak_max > 0.0:
+                steps_r = 0
+                while e_i < l_win - 1 and steps_r < 6 and consensus_eic[e_i] > foot_thr:
+                    if consensus_eic[e_i + 1] > consensus_eic[e_i] * 1.05:
+                        break
+                    e_i += 1
+                    steps_r += 1
 
-        for s_i, ap_i, e_i, ap_conf in split_bounds:
-            w_len = e_i - s_i + 1
-            if w_len < 2:
+            if e_i - s_i + 1 < 2:
                 continue
 
-            # Local endpoint baseline per run (zero sensitivity to other peaks entering/leaving window!)
-            left_b = np.min(x_raw[:, max(0, s_i - 2) : s_i + 1], axis=1)
-            right_b = np.min(x_raw[:, e_i : min(l_win, e_i + 3)], axis=1)
-            peak_bg = np.minimum(left_b, right_b)[:, None]
-
-            # Bounded per-run micro-shift alignment (+/-0.25 FWHM) for isolated consensus peaks
-            if shift_lim > 0 and w_len >= 3:
-                tmpl = np.maximum(consensus_eic[s_i : e_i + 1] - float(np.min(consensus_eic[s_i : e_i + 1])), 0.0)
-                t_norm = float(np.linalg.norm(tmpl))
-                if t_norm > 0.0:
-                    tmpl_u = tmpl / t_norm
-                    best_corr = np.full(n_runs, -1.0, dtype=np.float64)
-                    best_areas = np.zeros(n_runs, dtype=np.float64)
-                    best_max = np.zeros(n_runs, dtype=np.float64)
-                    # Evaluate d=0 first as reference, require +2% template correlation gain to shift
-                    sl0 = np.maximum(x_raw[:, s_i : e_i + 1] - peak_bg, 0.0)
-                    n0 = np.linalg.norm(sl0, axis=1)
-                    c0 = np.where(n0 > 0.0, (sl0 @ tmpl_u) / np.maximum(n0, 1e-12), 0.0)
-                    best_corr = c0 * 1.02
-                    best_areas = np.trapezoid(sl0, dx=dt_sec, axis=1)
-                    best_max = np.max(sl0, axis=1)
-                    for d in range(-shift_lim, shift_lim + 1):
-                        if d == 0:
-                            continue
-                        ns = s_i + d
-                        ne = e_i + d
-                        if ns < 0 or ne >= l_win:
-                            continue
-                        lb_d = np.min(x_raw[:, max(0, ns - 2) : ns + 1], axis=1)
-                        rb_d = np.min(x_raw[:, ne : min(l_win, ne + 3)], axis=1)
-                        bg_d = np.minimum(lb_d, rb_d)[:, None]
-                        sld = np.maximum(x_raw[:, ns : ne + 1] - bg_d, 0.0)
-                        nd = np.linalg.norm(sld, axis=1)
-                        cd = np.where(nd > 0.0, (sld @ tmpl_u) / np.maximum(nd, 1e-12), 0.0)
-                        better = cd > best_corr
-                        if np.any(better):
-                            best_corr = np.where(better, cd, best_corr)
-                            best_areas = np.where(better, np.trapezoid(sld, dx=dt_sec, axis=1), best_areas)
-                            best_max = np.where(better, np.max(sld, axis=1), best_max)
-                    areas = best_areas.astype(np.float32)
-                    run_max = best_max
-                else:
-                    sl0 = np.maximum(x_raw[:, s_i : e_i + 1] - peak_bg, 0.0)
-                    areas = np.trapezoid(sl0, dx=dt_sec, axis=1).astype(np.float32)
-                    run_max = np.max(sl0, axis=1)
-            else:
-                sl0 = np.maximum(x_raw[:, s_i : e_i + 1] - peak_bg, 0.0)
-                areas = np.trapezoid(sl0, dx=dt_sec, axis=1).astype(np.float32)
-                run_max = np.max(sl0, axis=1)
+            sl_raw = x_raw[:, s_i : e_i + 1]
+            raw_max = np.max(sl_raw, axis=1)
+            # Cap baseline at 10% of each run's peak apex so solvent bleed is removed without chopping peaks
+            bg_cap = np.minimum(win_bg, 0.10 * raw_max)[:, None]
+            sl_corr = np.maximum(sl_raw - bg_cap, 0.0)
+            run_max = np.max(sl_corr, axis=1)
 
             # Per-peak physics validity gate (prevents single-run spikes / SNR<3 bumps inside a real window!)
             if noise_floor is not None and noise_floor > 0.0:
@@ -549,6 +529,9 @@ def decode_and_integrate_peaks(
                 n_pres = int(np.sum(run_max >= 2.0 * noise_floor))
                 if p90_h < min_snr * noise_floor or n_pres < max(1, int(min_runs_present)):
                     continue
+
+            rt_sub = rt_grid_sec[s_i : e_i + 1]
+            areas = np.trapezoid(sl_corr, rt_sub, axis=1).astype(np.float32)
 
             decoded.append(
                 DecodedPeak(
