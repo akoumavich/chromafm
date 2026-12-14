@@ -306,4 +306,67 @@ def test_massgat_directed_pseudospectrum_and_cohort_gat_end_to_end() -> None:
     assert len(gat_groups) >= 1
 
 
+def test_pipeline_peak_gat_end_to_end_and_interactive_html_audit(tmp_path) -> None:
+    """Verify production extract_study(peak_model=..., gat_model=...) + MZmine/MassGAT audit.html."""
+    torch = pytest.importorskip("torch")
+    from chromafm.extractor.diagnostics import export_html_audit
+    from chromafm.extractor.pipeline import export_feature_outputs, extract_study
+    from chromafm.peak_ssl import CohortMassGATConfig, CohortMassGATNet
+
+    cohort = generate_synthetic_cohort(
+        n_bio=4,
+        n_qc=3,
+        dilution_factors=(),
+        n_blank=0,
+        n_background_peaks=3,
+        seed=77,
+    )
+    peak_m = ChromaFMPeakNet(ChromaFMPeakConfig(d_model=64, n_layers=2))
+    gat_m = CohortMassGATNet(CohortMassGATConfig())
+
+    ext = extract_study(
+        cohort.runs,
+        study_id="SYNTH_PEAK_GAT",
+        peak_model=peak_m,
+        gat_model=gat_m,
+        peak_device="cpu",
+        gat_node_thresh=0.0,
+        keep_audit_overlays=True,
+        max_workers=1,
+    )
+    assert len(ext.result.sample_ids) == len(cohort.runs)
+    assert len(ext.result.features) > 0
+    assert all(0.0 <= f.dqs_score <= 1.0 for f in ext.result.features)
+    assert all(f.eic_patches.shape == (len(cohort.runs), 32) for f in ext.result.features)
+    assert all(f.asymmetry_factor > 0.0 for f in ext.result.features)
+
+    written = export_feature_outputs(
+        ext.result,
+        tmp_path,
+        groups=ext.groups,
+        paired_ms2_ids=set(ext.paired_ms2.keys()),
+        paired_ms2=ext.paired_ms2,
+    )
+    assert written["parquet"].exists()
+    assert written["csv"].exists()
+    assert written["patches"].exists()
+
+    html_path = export_html_audit(
+        ext.result,
+        tmp_path / "audit.html",
+        warps=ext.warps,
+        raw_eic_overlays=ext.audit_overlays,
+        groups=ext.groups,
+        paired_ms2_ids=set(ext.paired_ms2.keys()),
+    )
+    assert html_path.exists()
+    html = html_path.read_text(encoding="utf-8")
+    assert "Consensus EIC Visual Audit" in html
+    assert "featTable" in html
+    assert "renderFeature" in html
+    assert "MassGAT" in html
+    assert "Plotly.newPlot" in html
+
+
+
 

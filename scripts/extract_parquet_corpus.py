@@ -218,6 +218,10 @@ def _extract_parquet_unit(
     workers: int,
     min_dqs: float,
     max_ms2_runs: int,
+    peak_model_path: str | None = None,
+    gat_model_path: str | None = None,
+    peak_device: str = "auto",
+    gat_node_thresh: float = 0.30,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     study_id = str(recs[0]["study_id"])
@@ -334,6 +338,10 @@ def _extract_parquet_unit(
             release_raw_arrays=True,
             metrology=metrology,
             precomputed_run_tracks=precomp_tracks,
+            peak_model_path=peak_model_path,
+            gat_model_path=gat_model_path,
+            peak_device=peak_device,
+            gat_node_thresh=gat_node_thresh,
         )
         ext.timings_sec["io_read"] = io_sec
         ext.timings_sec["wall_total"] = round(time.perf_counter() - t0, 2)
@@ -435,6 +443,10 @@ def main() -> None:
     parser.add_argument("--brand-new-only", action="store_true", help="Only extract studies not in existing v1 corpus.")
     parser.add_argument("--skip-copy-v1", action="store_true", help="Skip server-side S3 copy of unique v1 studies.")
     parser.add_argument("--no-isolate", action="store_true", help="Run in-process instead of OOM-isolated child process.")
+    parser.add_argument("--peak-model", default=None, help="Optional ChromaFM-Peak checkpoint (.pt local or s3://).")
+    parser.add_argument("--gat-model", default=None, help="Optional Cohort-MassGAT checkpoint (.pt local or s3://).")
+    parser.add_argument("--peak-device", default="auto", choices=["auto", "cpu", "cuda"])
+    parser.add_argument("--gat-node-thresh", type=float, default=0.30, help="Permissive GAT keep threshold (dqs=node_prob).")
     args = parser.parse_args()
 
     work_dir = Path(args.work_dir)
@@ -512,6 +524,10 @@ def main() -> None:
             "workers": args.workers,
             "min_dqs": args.min_dqs,
             "max_ms2_runs": args.max_ms2_runs,
+            "peak_model_path": args.peak_model,
+            "gat_model_path": args.gat_model,
+            "peak_device": args.peak_device,
+            "gat_node_thresh": args.gat_node_thresh,
         }
         if args.no_isolate:
             res = _extract_parquet_unit(uid, recs, **kw)

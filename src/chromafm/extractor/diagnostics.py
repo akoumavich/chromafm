@@ -319,6 +319,38 @@ def _select_audit_features(features: list[ConsensusFeature], max_features: int) 
     return panel
 
 
+def _compute_feature_qc_cvs(result: ConsensusResult) -> np.ndarray:
+    """Compute per-feature Pooled-QC CV (NaN if <3 Pooled QCs detected)."""
+    n_f = len(result.features)
+    cvs = np.full(n_f, np.nan, dtype=np.float64)
+    if n_f == 0 or not result.sample_roles:
+        return cvs
+    qc_idx = [i for i, r in enumerate(result.sample_roles) if r == InjectionRole.POOLED_QC]
+    if len(qc_idx) < 3:
+        return cvs
+    for i, feat in enumerate(result.features):
+        qa = np.asarray(feat.sample_areas, dtype=np.float64)[qc_idx]
+        vals = qa[qa > 0.0]
+        if vals.size >= max(3, len(qc_idx) // 2):
+            mu = float(np.mean(vals))
+            if mu > 0.0:
+                cvs[i] = float(np.std(vals, ddof=1) / mu)
+    return cvs
+
+
+def _adduct_badge_color(adduct: str) -> str:
+    low = adduct.lower()
+    if "m+1" in low or "m+2" in low or "13c" in low or "34s" in low:
+        return "#16a34a"  # green: isotope
+    if "2m" in low:
+        return "#ea580c"  # orange: dimer
+    if "-h2o" in low or "-nh3" in low or "-co" in low or "-c2h2o" in low or "-hcooh" in low:
+        return "#9333ea"  # purple: in-source loss
+    if low in ("[m+h]+", "[m-h]-"):
+        return "#111827"  # dark: main ion
+    return "#2563eb"  # blue: adduct
+
+
 def export_html_audit(
     result: ConsensusResult,
     output_html: Path | str,
@@ -326,15 +358,247 @@ def export_html_audit(
     *,
     warps: list[RTWarp] | None = None,
     raw_eic_overlays: dict[str, AuditEICOverlay] | None = None,
+    groups: list[PseudospectrumGroup] | None = None,
+    paired_ms2_ids: set[str] | None = None,
     include_plotlyjs: str | bool = "cdn",
 ) -> Path:
-    """Render an interactive HTML diagnostic report with RT warps and consensus EIC overlays."""
+    """Render an MZmine + MassGAT-style interactive HTML visual audit workbench.
+
+    Includes:
+      1. Metrology & Pooled-QC KPI summary cards.
+      2. Interactive MZmine-style searchable/filterable feature table with click-to-inspect
+         multi-sample aligned EIC overlay, shaded consensus bounds, and per-sample area profile.
+      3. Interactive MassGAT Fig. 3-style Pseudo-Spectrum Inspector (stick m/z spectrum +
+         co-eluting EIC profiles + weighted neutral mass & directed adduct/isotope/loss links).
+      4. Global RT warping curves, m/z vs RT feature map, and QC CV / USP asymmetry distributions.
+    """
     out = Path(output_html)
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    sections_html: list[str] = []
+    feat_to_group: dict[str, PseudospectrumGroup] = {}
+    if groups:
+        for grp in groups:
+            for fid in grp.member_feature_ids:
+                feat_to_group[fid] = grp
 
-    # 1. RT Warp plot (if available).
+    qc_cvs = _compute_feature_qc_cvs(result)
+    feat_idx_map = {f.feature_id: i for i, f in enumerate(result.features)}
+    roles = (
+        result.sample_roles
+        if len(result.sample_roles) == len(result.sample_ids)
+        else [InjectionRole.BIOLOGICAL] * len(result.sample_ids)
+    )
+    max_traces = min(len(result.sample_ids), 18)
+    trace_indices = (
+        np.linspace(0, len(result.sample_ids) - 1, max_traces, dtype=int).tolist()
+        if len(result.sample_ids) > 0
+        else []
+    )
+    sample_names_sub = [result.sample_ids[i] for i in trace_indices]
+    sample_roles_sub = [roles[i].value for i in trace_indices]
+    sample_colors_sub = [_ROLE_COLORS.get(roles[i], "#64748b") for i in trace_indices]
+
+    # Build compact JSON payload for MZmine click-to-inspect feature table (up to 120 diverse features)
+    browser_feats: list[ConsensusFeature] = []
+    seen_bf: set[str] = set()
+    if raw_eic_overlays:
+        # Include all features with cached raw overlays first (sorted by DQS * log1p(SNR))
+        ov_feats = [f for f in result.features if f.feature_id in raw_eic_overlays]
+        ov_feats.sort(key=lambda f: f.dqs_score * np.log1p(max(f.snr, 0.0)), reverse=True)
+        for f in ov_feats[:120]:
+            seen_bf.add(f.feature_id)
+            browser_feats.append(f)
+    for f in _select_audit_features(result.features, max_features=max(max_features, 60)):
+        if f.feature_id not in seen_bf and len(browser_feats) < 120:
+            seen_bf.add(f.feature_id)
+            browser_feats.append(f)
+
+    browser_payload: list[dict[str, object]] = []
+    for feat in browser_feats:
+        f_i = feat_idx_map.get(feat.feature_id, -1)
+        cv_val = float(qc_cvs[f_i]) if (f_i >= 0 and np.isfinite(qc_cvs[f_i])) else None
+        grp = feat_to_group.get(feat.feature_id)
+        adduct_lbl = grp.inferred_adducts.get(feat.feature_id, "") if grp else ""
+        ov = raw_eic_overlays.get(feat.feature_id) if raw_eic_overlays else None
+
+        if ov is not None and ov.rt_sec.size >= 2:
+            rt_arr = np.round(ov.rt_sec, 2).tolist()
+            traces_y = [np.round(ov.intensities[s_i], 1).tolist() for s_i in trace_indices]
+            max_y = max((float(np.max(ov.intensities[s_i])) for s_i in trace_indices), default=1.0)
+        elif feat.eic_patches is not None and feat.eic_patches.size > 0:
+            rt_arr = np.round(np.linspace(feat.rt_start_sec, feat.rt_end_sec, feat.eic_patches.shape[1]), 2).tolist()
+            traces_y = [np.round(feat.eic_patches[s_i], 1).tolist() for s_i in trace_indices]
+            max_y = max((float(np.max(feat.eic_patches[s_i])) for s_i in trace_indices), default=1.0)
+        else:
+            rt_arr = [round(feat.rt_start_sec, 2), round(feat.apex_rt_sec, 2), round(feat.rt_end_sec, 2)]
+            traces_y = [[0.0, 0.0, 0.0] for _ in trace_indices]
+            max_y = 1.0
+
+        prof_rt: list[float] = []
+        prof_y: list[float] = []
+        if feat.consensus_profile is not None and feat.consensus_profile.size > 1:
+            prt = (
+                feat.profile_rt_sec
+                if feat.profile_rt_sec is not None and feat.profile_rt_sec.size == feat.consensus_profile.size
+                else np.linspace(feat.rt_start_sec, feat.rt_end_sec, feat.consensus_profile.size)
+            )
+            pmax = float(np.max(feat.consensus_profile))
+            prof_rt = np.round(prt, 2).tolist()
+            prof_y = np.round(feat.consensus_profile * (max(max_y, 1.0) / max(pmax, 1e-12)), 1).tolist()
+
+        areas_sub = [round(float(feat.sample_areas[s_i]), 1) for s_i in trace_indices] if feat.sample_areas.size else []
+        browser_payload.append(
+            {
+                "id": feat.feature_id,
+                "mz": round(float(feat.consensus_mz), 5),
+                "rt": round(float(feat.apex_rt_sec), 2),
+                "rt_start": round(float(feat.rt_start_sec), 2),
+                "rt_end": round(float(feat.rt_end_sec), 2),
+                "dqs": round(float(feat.dqs_score), 3),
+                "snr": round(float(feat.snr), 1),
+                "asym": round(float(feat.asymmetry_factor), 2),
+                "qc_cv": round(cv_val * 100.0, 1) if cv_val is not None else None,
+                "group": grp.group_id if grp else "",
+                "group_size": len(grp.member_feature_ids) if grp else 1,
+                "adduct": adduct_lbl,
+                "neutral_mass": round(float(grp.estimated_neutral_mass), 4)
+                if (grp and grp.estimated_neutral_mass is not None)
+                else None,
+                "ms2": bool(paired_ms2_ids and feat.feature_id in paired_ms2_ids),
+                "rt_grid": rt_arr,
+                "traces_y": traces_y,
+                "prof_rt": prof_rt,
+                "prof_y": prof_y,
+                "areas": areas_sub,
+            }
+        )
+
+    # Build MassGAT Fig. 3-style Pseudo-Spectrum Inspector payload (top 16 multi-ion components)
+    pseudo_payload: list[dict[str, object]] = []
+    if groups:
+        feat_by_id = {f.feature_id: f for f in result.features}
+        rich_groups = [g for g in groups if len(g.member_feature_ids) >= 2]
+        rich_groups.sort(
+            key=lambda g: (
+                len(g.member_feature_ids),
+                sum(float(np.mean(feat_by_id[fid].sample_areas)) for fid in g.member_feature_ids if fid in feat_by_id),
+            ),
+            reverse=True,
+        )
+        for grp in rich_groups[:16]:
+            ions = []
+            for fid in grp.member_feature_ids[:12]:
+                f = feat_by_id.get(fid)
+                if f is None:
+                    continue
+                add_lbl = grp.inferred_adducts.get(fid, "")
+                prt = (
+                    f.profile_rt_sec
+                    if f.profile_rt_sec is not None and f.profile_rt_sec.size == f.consensus_profile.size
+                    else np.linspace(f.rt_start_sec, f.rt_end_sec, max(f.consensus_profile.size, 2))
+                )
+                py = f.consensus_profile if f.consensus_profile.size > 1 else np.array([0.0, 1.0])
+                pmax = float(np.max(py))
+                py_norm = (py / max(pmax, 1e-12)) if pmax > 0 else py
+                ions.append(
+                    {
+                        "id": fid,
+                        "mz": round(float(f.consensus_mz), 5),
+                        "area": round(float(np.mean(np.maximum(f.sample_areas, 0.0))), 1),
+                        "dqs": round(float(f.dqs_score), 3),
+                        "adduct": add_lbl or "ion",
+                        "is_main": fid == grp.main_ion_feature_id,
+                        "color": _adduct_badge_color(add_lbl),
+                        "prof_rt": np.round(prt, 2).tolist(),
+                        "prof_y": np.round(py_norm, 3).tolist(),
+                    }
+                )
+            if len(ions) >= 2:
+                pseudo_payload.append(
+                    {
+                        "group_id": grp.group_id,
+                        "neutral_mass": round(float(grp.estimated_neutral_mass), 4)
+                        if grp.estimated_neutral_mass is not None
+                        else None,
+                        "rt": round(float(grp.apex_rt_sec), 2),
+                        "n_ions": len(grp.member_feature_ids),
+                        "confidence": round(float(grp.main_ion_confidence), 3),
+                        "iso_ratios": {k: round(float(v), 3) for k, v in grp.isotope_ratios.items()},
+                        "ions": ions,
+                    }
+                )
+
+    sections_html: list[str] = []
+    plotly_loaded = False
+
+    def _plotly_tag() -> str | bool:
+        nonlocal plotly_loaded
+        if not plotly_loaded:
+            plotly_loaded = True
+            return include_plotlyjs
+        return False
+
+    # 1. Global Feature Map + QC CV & Asymmetry Distribution
+    if result.features:
+        fin_cvs = qc_cvs[np.isfinite(qc_cvs)] * 100.0
+        has_qc_hist = fin_cvs.size >= 5
+        fig_land = make_subplots(
+            rows=1,
+            cols=2,
+            subplot_titles=(
+                "Feature Map (Aligned RT vs m/z, colored by GAT/DQS)",
+                "Pooled-QC CV% Distribution" if has_qc_hist else "USP Peak Asymmetry Factor Distribution",
+            ),
+            column_widths=[0.62, 0.38],
+        )
+        feats_plot = result.features
+        if len(feats_plot) > 5000:
+            order = np.argsort([f.snr for f in feats_plot])[::-1][:5000]
+            feats_plot = [feats_plot[int(i)] for i in order]
+        mzs = [round(f.consensus_mz, 4) for f in feats_plot]
+        rts = [round(f.apex_rt_sec, 1) for f in feats_plot]
+        dqss = [round(f.dqs_score, 3) for f in feats_plot]
+        hover = [
+            f"{f.feature_id}<br>m/z={f.consensus_mz:.4f}<br>RT={f.apex_rt_sec:.1f}s"
+            f"<br>DQS={f.dqs_score:.2f} | As={f.asymmetry_factor:.2f} | SNR={f.snr:.1f}"
+            for f in feats_plot
+        ]
+        fig_land.add_trace(
+            go.Scattergl(
+                x=rts,
+                y=mzs,
+                mode="markers",
+                marker=dict(size=6, color=dqss, colorscale="Viridis", cmin=0, cmax=1, showscale=True),
+                text=hover,
+                hoverinfo="text",
+                showlegend=False,
+            ),
+            row=1,
+            col=1,
+        )
+        if has_qc_hist:
+            fig_land.add_trace(
+                go.Histogram(x=np.clip(fin_cvs, 0.0, 100.0), nbinsx=35, marker_color="#2563eb", showlegend=False),
+                row=1,
+                col=2,
+            )
+            fig_land.add_vline(x=20.0, line_dash="dash", line_color="#16a34a", row=1, col=2)
+            fig_land.update_xaxes(title_text="Pooled-QC CV (%) — dashed = 20% FDA threshold", row=1, col=2)
+        else:
+            asyms = [round(f.asymmetry_factor, 2) for f in feats_plot]
+            fig_land.add_trace(
+                go.Histogram(x=asyms, nbinsx=30, marker_color="#2563eb", showlegend=False),
+                row=1,
+                col=2,
+            )
+            fig_land.update_xaxes(title_text="Asymmetry Factor A_s (1.0 = symmetric, >1 = tailing)", row=1, col=2)
+        fig_land.update_xaxes(title_text="Aligned RT (s)", row=1, col=1)
+        fig_land.update_yaxes(title_text="Consensus m/z", row=1, col=1)
+        fig_land.update_yaxes(title_text="Count", row=1, col=2)
+        fig_land.update_layout(height=360, template="plotly_white", margin=dict(l=55, r=25, t=45, b=45))
+        sections_html.append(fig_land.to_html(full_html=False, include_plotlyjs=_plotly_tag()))
+
+    # 2. RT Warp plot (if available).
     if warps:
         fig_warp = go.Figure()
         for w in warps[:40]:
@@ -352,184 +616,241 @@ def export_html_audit(
             title="Global Nonlinear Monotonic RT Warping Curves (Aligned - Raw RT)",
             xaxis_title="Raw Retention Time (s)",
             yaxis_title="RT Shift ΔRT (s)",
-            height=360,
+            height=320,
             template="plotly_white",
             margin=dict(l=55, r=25, t=45, b=45),
         )
-        sections_html.append(fig_warp.to_html(full_html=False, include_plotlyjs=include_plotlyjs))
-        include_plotlyjs = False
+        sections_html.append(fig_warp.to_html(full_html=False, include_plotlyjs=_plotly_tag()))
 
-    # 2. Feature landscape (m/z vs RT colored by DQS, downsampled to <= 5000 pts so audit.html stays <1 MB).
-    if result.features:
-        fig_land = make_subplots(
-            rows=1,
-            cols=2,
-            subplot_titles=("Feature Map (RT vs m/z, colored by DQS)", "USP Peak Asymmetry Factor Distribution"),
-            column_widths=[0.62, 0.38],
-        )
-        feats_plot = result.features
-        if len(feats_plot) > 5000:
-            # Keep top 5000 by SNR/area for crisp, lightweight interactive scatter plots.
-            order = np.argsort([f.snr for f in feats_plot])[::-1][:5000]
-            feats_plot = [feats_plot[int(i)] for i in order]
-        mzs = [round(f.consensus_mz, 4) for f in feats_plot]
-        rts = [round(f.apex_rt_sec, 1) for f in feats_plot]
-        dqss = [round(f.dqs_score, 3) for f in feats_plot]
-        asyms = [round(f.asymmetry_factor, 2) for f in feats_plot]
-        hover = [
-            f"{f.feature_id}<br>m/z={f.consensus_mz:.4f}<br>RT={f.apex_rt_sec:.1f}s"
-            f"<br>DQS={f.dqs_score:.2f} | As={f.asymmetry_factor:.2f}"
-            for f in feats_plot
-        ]
-        fig_land.add_trace(
-            go.Scattergl(
-                x=rts,
-                y=mzs,
-                mode="markers",
-                marker=dict(size=6, color=dqss, colorscale="Viridis", cmin=0, cmax=1, showscale=True),
-                text=hover,
-                hoverinfo="text",
-                showlegend=False,
-            ),
-            row=1,
-            col=1,
-        )
-        fig_land.add_trace(
-            go.Histogram(x=asyms, nbinsx=30, marker_color="#2563eb", showlegend=False),
-            row=1,
-            col=2,
-        )
-        fig_land.update_xaxes(title_text="Aligned RT (s)", row=1, col=1)
-        fig_land.update_yaxes(title_text="Consensus m/z", row=1, col=1)
-        fig_land.update_xaxes(title_text="Asymmetry Factor A_s (1.0 = symmetric, >1 = tailing)", row=1, col=2)
-        fig_land.update_yaxes(title_text="Count", row=1, col=2)
-        fig_land.update_layout(height=380, template="plotly_white", margin=dict(l=55, r=25, t=45, b=45))
-        sections_html.append(fig_land.to_html(full_html=False, include_plotlyjs=include_plotlyjs))
-        include_plotlyjs = False
+    # Build interactive MZmine Feature Workbench + MassGAT Pseudo-Spectrum HTML sections
+    workbench_html = ""
+    if browser_payload:
+        plotly_script_head = ""
+        if not plotly_loaded and include_plotlyjs == "cdn":
+            plotly_script_head = '<script src="https://cdn.plot.ly/plotly-2.32.0.min.js"></script>'
+            plotly_loaded = True
+        pseudo_block = ""
+        if pseudo_payload:
+            pseudo_block = """
+  <div class="panel">
+    <div class="panel-hdr">
+      <div>
+        <h2 style="margin:0;font-size:17px;">MassGAT Pseudo-Spectrum &amp; Neutral-Mass Inspector</h2>
+        <div class="sub" style="margin:2px 0 0 0;">Directed chemical componentization (isotopes, adducts, in-source losses, dimers) with aligned co-eluting EIC profiles.</div>
+      </div>
+      <select id="pseudoSelect" class="ctrl" style="min-width:340px;"></select>
+    </div>
+    <div id="pseudoMeta" class="meta-bar"></div>
+    <div class="grid2">
+      <div id="pseudoSpecPlot" style="height:340px;"></div>
+      <div id="pseudoEicPlot" style="height:340px;"></div>
+    </div>
+  </div>"""
 
-    # 3. Side-by-side Consensus EIC Overlay Grid.
-    panel = _select_audit_features(result.features, max_features=max_features)
-    if panel:
-        n_cols = 3
-        n_rows = int(np.ceil(len(panel) / n_cols))
-        titles = [
-            f"{f.feature_id} | m/z {f.consensus_mz:.4f} | RT {f.apex_rt_sec:.1f}s<br>"
-            f"DQS={f.dqs_score:.2f}, As={f.asymmetry_factor:.2f}"
-            + (" [MCR-ALS]" if f.is_deconvolved else "")
-            for f in panel
-        ]
-        fig_eics = make_subplots(
-            rows=n_rows,
-            cols=n_cols,
-            subplot_titles=titles,
-            vertical_spacing=min(0.08, 0.45 / max(n_rows, 1)),
-            horizontal_spacing=0.06,
-        )
+        workbench_html = f"""{plotly_script_head}
+  <div class="panel">
+    <div class="panel-hdr">
+      <div>
+        <h2 style="margin:0;font-size:17px;">MZmine-Style Interactive Feature &amp; EIC Workbench</h2>
+        <div class="sub" style="margin:2px 0 0 0;">Filter or click any feature row to inspect raw multi-sample EIC overlays, consensus boundaries, and per-run area reproducibility.</div>
+      </div>
+      <div class="controls">
+        <input id="featSearch" class="ctrl" type="text" placeholder="Search ID, m/z, adduct, group..." />
+        <label class="ctrl-lbl">Min DQS <input id="minDqs" type="range" min="0" max="1" step="0.05" value="0" /> <span id="minDqsVal">0.00</span></label>
+        <label class="ctrl-lbl"><input id="ms2Only" type="checkbox" /> MS2 only</label>
+        <label class="ctrl-lbl"><input id="multiIonOnly" type="checkbox" /> Multi-ion groups</label>
+      </div>
+    </div>
+    <div class="workbench">
+      <div class="tbl-wrap">
+        <table id="featTable">
+          <thead>
+            <tr>
+              <th>ID</th><th>m/z</th><th>RT(s)</th><th>DQS</th><th>QC CV%</th><th>SNR</th><th>Adduct</th><th>M_neut</th><th>MS2</th>
+            </tr>
+          </thead>
+          <tbody id="featTbody"></tbody>
+        </table>
+      </div>
+      <div class="inspector">
+        <div id="eicTitle" class="meta-bar">Click a feature row to inspect its aligned EICs.</div>
+        <div id="eicPlot" style="height:300px;"></div>
+        <div id="areaPlot" style="height:170px;"></div>
+      </div>
+    </div>
+  </div>
+  {pseudo_block}
+  <script>
+    const SAMPLES = {json.dumps({"names": sample_names_sub, "roles": sample_roles_sub, "colors": sample_colors_sub})};
+    const FEATURES = {json.dumps(browser_payload)};
+    const PSEUDOS = {json.dumps(pseudo_payload)};
+    let activeId = FEATURES.length ? FEATURES[0].id : null;
 
-        roles = (
-            result.sample_roles
-            if len(result.sample_roles) == len(result.sample_ids)
-            else [InjectionRole.BIOLOGICAL] * len(result.sample_ids)
-        )
-        max_traces_per_plot = min(len(result.sample_ids), 16)
-        trace_indices = np.linspace(0, len(result.sample_ids) - 1, max_traces_per_plot, dtype=int)
+    function renderFeature(f) {{
+      activeId = f.id;
+      document.querySelectorAll('#featTbody tr').forEach(tr => tr.classList.toggle('active', tr.dataset.id === f.id));
+      const cvTxt = f.qc_cv !== null ? f.qc_cv.toFixed(1) + '%' : 'N/A';
+      const nmTxt = f.neutral_mass !== null ? f.neutral_mass.toFixed(4) + ' Da' : '—';
+      document.getElementById('eicTitle').innerHTML =
+        `<b>${{f.id}}</b> | m/z <b>${{f.mz.toFixed(5)}}</b> | RT <b>${{f.rt.toFixed(2)}}s</b> [${{f.rt_start}}–${{f.rt_end}}s] | ` +
+        `DQS=<b>${{f.dqs.toFixed(3)}}</b> | QC CV=<b>${{cvTxt}}</b> | As=${{f.asym}} | ` +
+        `Group=<b>${{f.group || '—'}}</b> (${{f.adduct || 'ion'}}, M=${{nmTxt}})` + (f.ms2 ? ' | <span class="badge">DDA MS2</span>' : '');
+      const traces = f.traces_y.map((ys, idx) => ({{
+        x: f.rt_grid, y: ys, mode: 'lines', name: `${{SAMPLES.names[idx]}} (${{SAMPLES.roles[idx]}})`,
+        line: {{ width: SAMPLES.roles[idx] === 'pooled_qc' ? 2.0 : 1.2, color: SAMPLES.colors[idx] }},
+        opacity: SAMPLES.roles[idx] === 'pooled_qc' ? 0.9 : 0.55
+      }}));
+      if (f.prof_rt.length > 1) {{
+        traces.push({{
+          x: f.prof_rt, y: f.prof_y, mode: 'lines', name: 'Consensus h(t)',
+          line: {{ width: 2.6, color: '#111827', dash: 'dash' }}
+        }});
+      }}
+      Plotly.newPlot('eicPlot', traces, {{
+        margin: {{ l: 55, r: 15, t: 18, b: 38 }},
+        xaxis: {{ title: 'Aligned RT (s)' }},
+        yaxis: {{ title: 'Intensity' }},
+        showlegend: false,
+        template: 'plotly_white',
+        shapes: [{{
+          type: 'rect', xref: 'x', yref: 'paper', x0: f.rt_start, x1: f.rt_end, y0: 0, y1: 1,
+          fillcolor: 'rgba(37,99,235,0.09)', line: {{ color: '#2563eb', width: 1, dash: 'dot' }}
+        }}]
+      }}, {{ responsive: true }});
 
-        for idx, feat in enumerate(panel):
-            r = idx // n_cols + 1
-            c = idx % n_cols + 1
-            overlay = raw_eic_overlays.get(feat.feature_id) if raw_eic_overlays else None
+      Plotly.newPlot('areaPlot', [{{
+        x: SAMPLES.names, y: f.areas, type: 'bar',
+        marker: {{ color: SAMPLES.colors }},
+        text: SAMPLES.roles, hovertemplate: '%{{x}} (%{{text}})<br>Area: %{{y:.1f}}<extra></extra>'
+      }}], {{
+        margin: {{ l: 55, r: 15, t: 16, b: 42 }},
+        yaxis: {{ title: 'Peak Area' }},
+        xaxis: {{ showticklabels: false, title: 'Sample Runs (Blue = Pooled QC, Gray = Bio, Red = Blank)' }},
+        template: 'plotly_white'
+      }}, {{ responsive: true }});
+    }}
 
-            max_y = 1.0
-            if overlay is not None:
-                for s_i in trace_indices:
-                    y_s = overlay.intensities[s_i]
-                    max_y = max(max_y, float(np.max(y_s)))
-                    fig_eics.add_trace(
-                        go.Scatter(
-                            x=overlay.rt_sec,
-                            y=y_s,
-                            mode="lines",
-                            line=dict(width=1.2, color=_ROLE_COLORS.get(roles[s_i], "#64748b")),
-                            opacity=0.65,
-                            name=result.sample_ids[s_i],
-                            showlegend=False,
-                        ),
-                        row=r,
-                        col=c,
-                    )
-            elif feat.eic_patches is not None:
-                patch_rt = np.linspace(feat.rt_start_sec, feat.rt_end_sec, feat.eic_patches.shape[1])
-                for s_i in trace_indices:
-                    y_s = feat.eic_patches[s_i]
-                    max_y = max(max_y, float(np.max(y_s)))
-                    fig_eics.add_trace(
-                        go.Scatter(
-                            x=patch_rt,
-                            y=y_s,
-                            mode="lines",
-                            line=dict(width=1.2, color=_ROLE_COLORS.get(roles[s_i], "#64748b")),
-                            opacity=0.65,
-                            name=result.sample_ids[s_i],
-                            showlegend=False,
-                        ),
-                        row=r,
-                        col=c,
-                    )
+    function refreshTable() {{
+      const q = (document.getElementById('featSearch').value || '').toLowerCase();
+      const minD = parseFloat(document.getElementById('minDqs').value || '0');
+      const ms2Only = document.getElementById('ms2Only').checked;
+      const multiOnly = document.getElementById('multiIonOnly').checked;
+      document.getElementById('minDqsVal').textContent = minD.toFixed(2);
+      const tbody = document.getElementById('featTbody');
+      tbody.innerHTML = '';
+      const filtered = FEATURES.filter(f => {{
+        if (f.dqs < minD) return false;
+        if (ms2Only && !f.ms2) return false;
+        if (multiOnly && f.group_size < 2) return false;
+        if (q) {{
+          const hay = `${{f.id}} ${{f.mz}} ${{f.adduct}} ${{f.group}} ${{f.neutral_mass || ''}}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }}
+        return true;
+      }});
+      filtered.forEach(f => {{
+        const tr = document.createElement('tr');
+        tr.dataset.id = f.id;
+        if (f.id === activeId) tr.classList.add('active');
+        tr.innerHTML = `<td>${{f.id}}</td><td>${{f.mz.toFixed(4)}}</td><td>${{f.rt.toFixed(1)}}</td>` +
+          `<td>${{f.dqs.toFixed(2)}}</td><td>${{f.qc_cv !== null ? f.qc_cv.toFixed(1) : '—'}}</td>` +
+          `<td>${{f.snr.toFixed(0)}}</td><td>${{f.adduct || '—'}}</td>` +
+          `<td>${{f.neutral_mass !== null ? f.neutral_mass.toFixed(3) : '—'}}</td><td>${{f.ms2 ? '✓' : ''}}</td>`;
+        tr.onclick = () => renderFeature(f);
+        tbody.appendChild(tr);
+      }});
+    }}
 
-            # Overlay scaled non-parametric consensus profile h_k(t).
-            if feat.consensus_profile.size > 1:
-                prof_rt = (
-                    feat.profile_rt_sec
-                    if feat.profile_rt_sec is not None and feat.profile_rt_sec.size == feat.consensus_profile.size
-                    else np.linspace(feat.rt_start_sec, feat.rt_end_sec, feat.consensus_profile.size)
-                )
-                p_max = float(np.max(feat.consensus_profile))
-                scaled_h = feat.consensus_profile * (max_y / max(p_max, 1e-12))
-                fig_eics.add_trace(
-                    go.Scatter(
-                        x=prof_rt,
-                        y=scaled_h,
-                        mode="lines",
-                        line=dict(width=2.3, color="#111827", dash="dash"),
-                        name="Consensus h(t)",
-                        showlegend=False,
-                    ),
-                    row=r,
-                    col=c,
-                )
+    function renderPseudo(idx) {{
+      const g = PSEUDOS[idx];
+      if (!g) return;
+      const isoStr = Object.entries(g.iso_ratios || {{}}).map(([k,v]) => `${{k}}=${{v}}`).join(', ') || 'none';
+      document.getElementById('pseudoMeta').innerHTML =
+        `<b>${{g.group_id}}</b> | Neutral Mass <b>${{g.neutral_mass !== null ? g.neutral_mass.toFixed(4) + ' Da' : '—'}}</b> | ` +
+        `Apex RT=<b>${{g.rt.toFixed(2)}}s</b> | Ions=<b>${{g.n_ions}}</b> | Root Conf=<b>${{(g.confidence*100).toFixed(1)}}%</b> | Isotopes: ${{isoStr}}`;
+      const specTraces = g.ions.map(ion => ({{
+        x: [ion.mz, ion.mz], y: [1.0, Math.max(ion.area, 1.0)], mode: 'lines+markers+text',
+        name: `${{ion.adduct}} (${{ion.mz.toFixed(4)}})`,
+        line: {{ width: ion.is_main ? 3.2 : 2.0, color: ion.color }},
+        marker: {{ size: [0, ion.is_main ? 10 : 7], symbol: ion.is_main ? 'star' : 'circle', color: ion.color }},
+        text: ['', `${{ion.adduct}}<br>${{ion.mz.toFixed(4)}}`],
+        textposition: 'top center', textfont: {{ size: 10, color: ion.color }},
+        hovertemplate: `${{ion.id}} ${{ion.adduct}}<br>m/z=${{ion.mz.toFixed(5)}}<br>Area=${{ion.area}}<br>DQS=${{ion.dqs}}<extra></extra>`
+      }}));
+      Plotly.newPlot('pseudoSpecPlot', specTraces, {{
+        title: 'Annotated Pseudo-Spectrum (Star = Main Ion)',
+        margin: {{ l: 55, r: 15, t: 38, b: 40 }},
+        xaxis: {{ title: 'm/z' }},
+        yaxis: {{ title: 'Mean Peak Area (log)', type: 'log' }},
+        showlegend: false,
+        template: 'plotly_white'
+      }}, {{ responsive: true }});
 
-            # Shaded consensus integration boundaries [rt_start, rt_end].
-            fig_eics.add_vrect(
-                x0=feat.rt_start_sec,
-                x1=feat.rt_end_sec,
-                fillcolor="rgba(37, 99, 235, 0.08)",
-                line_width=1,
-                line_dash="dot",
-                line_color="#2563eb",
-                row=r,
-                col=c,
-            )
+      const eicTraces = g.ions.map(ion => ({{
+        x: ion.prof_rt, y: ion.prof_y, mode: 'lines',
+        name: `${{ion.adduct}} (${{ion.mz.toFixed(4)}})`,
+        line: {{ width: ion.is_main ? 2.8 : 1.8, color: ion.color }}
+      }}));
+      Plotly.newPlot('pseudoEicPlot', eicTraces, {{
+        title: 'Co-Eluting Normalized EIC Profiles',
+        margin: {{ l: 50, r: 15, t: 38, b: 40 }},
+        xaxis: {{ title: 'Aligned RT (s)' }},
+        yaxis: {{ title: 'Normalized Intensity' }},
+        legend: {{ font: {{ size: 10 }} }},
+        template: 'plotly_white'
+      }}, {{ responsive: true }});
+    }}
 
-        fig_eics.update_layout(
-            title="Consensus EIC Visual Audit (Dashed = Non-Gaussian h_k(t), Shaded = Consensus Bounds)",
-            height=max(360, 270 * n_rows),
-            template="plotly_white",
-            margin=dict(l=45, r=20, t=65, b=40),
-        )
-        sections_html.append(fig_eics.to_html(full_html=False, include_plotlyjs=include_plotlyjs))
+    document.getElementById('featSearch').addEventListener('input', refreshTable);
+    document.getElementById('minDqs').addEventListener('input', refreshTable);
+    document.getElementById('ms2Only').addEventListener('change', refreshTable);
+    document.getElementById('multiIonOnly').addEventListener('change', refreshTable);
+    refreshTable();
+    if (FEATURES.length) renderFeature(FEATURES[0]);
 
-    # Build clean standalone HTML document with metrology cards.
+    const pSel = document.getElementById('pseudoSelect');
+    if (pSel && PSEUDOS.length) {{
+      PSEUDOS.forEach((g, idx) => {{
+        const opt = document.createElement('option');
+        opt.value = idx;
+        opt.textContent = `${{g.group_id}} | M=${{g.neutral_mass !== null ? g.neutral_mass.toFixed(4) : '?'}} Da | RT=${{g.rt}}s | ${{g.n_ions}} ions`;
+        pSel.appendChild(opt);
+      }});
+      pSel.addEventListener('change', e => renderPseudo(parseInt(e.target.value, 10)));
+      renderPseudo(0);
+    }}
+  </script>
+"""
+
+    # Build clean standalone HTML document with metrology & QC KPI cards.
     met = result.metrology
+    fin_cvs_all = qc_cvs[np.isfinite(qc_cvs)]
+    qc_card = ""
+    if fin_cvs_all.size > 0:
+        med_cv = float(np.median(fin_cvs_all)) * 100.0
+        pct_20 = float(np.mean(fin_cvs_all <= 0.20)) * 100.0
+        qc_card = f'<div class="card"><div class="label">Pooled-QC CV (med / ≤20%)</div><div class="val">{med_cv:.1f}% / {pct_20:.1f}%</div></div>'
+    grp_card = (
+        f'<div class="card"><div class="label">Neutral-Mass Compounds</div><div class="val">{len(groups):,}</div></div>'
+        if groups
+        else ""
+    )
+    ms2_card = (
+        f'<div class="card"><div class="label">Paired DDA MS2</div><div class="val">{len(paired_ms2_ids):,}</div></div>'
+        if paired_ms2_ids is not None
+        else ""
+    )
     met_cards = ""
     if met is not None:
         met_cards = f"""
         <div class="cards">
           <div class="card"><div class="label">Study</div><div class="val">{result.study_id}</div></div>
-          <div class="card"><div class="label">Runs / Features</div><div class="val">{len(result.sample_ids)} / {len(result.features)}</div></div>
+          <div class="card"><div class="label">Runs / Features</div><div class="val">{len(result.sample_ids)} / {len(result.features):,}</div></div>
+          {grp_card}
+          {qc_card}
+          {ms2_card}
           <div class="card"><div class="label">σ_m/z (med / p95)</div><div class="val">{met.mass_error_ppm_median:.2f} / {met.mass_error_ppm_p95:.2f} ppm</div></div>
-          <div class="card"><div class="label">Analyzer Scaling α</div><div class="val">{met.analyzer_scaling_exponent:.2f}</div></div>
-          <div class="card"><div class="label">Median FWHM₀</div><div class="val">{met.median_fwhm_sec:.2f} s</div></div>
-          <div class="card"><div class="label">Scan Rate / Noise</div><div class="val">{met.scan_rate_hz:.2f} Hz / {met.noise_floor_mad:.1f}</div></div>
+          <div class="card"><div class="label">Median FWHM₀ / Noise</div><div class="val">{met.median_fwhm_sec:.2f}s / {met.noise_floor_mad:.1f}</div></div>
         </div>
         """
 
@@ -539,30 +860,52 @@ def export_html_audit(
   <meta charset="utf-8"/>
   <title>ChromaFM Visual Audit — {result.study_id}</title>
   <style>
-    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 24px; background: #f8fafc; color: #0f172a; }}
-    h1 {{ margin-bottom: 8px; }}
-    .sub {{ color: #475569; margin-bottom: 18px; font-size: 14px; }}
-    .cards {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 20px; }}
-    .card {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px 14px; }}
-    .label {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: #64748b; }}
-    .val {{ font-size: 18px; font-weight: 600; margin-top: 4px; }}
-    .panel {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px; margin-bottom: 18px; }}
+    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 20px; background: #f8fafc; color: #0f172a; }}
+    h1 {{ margin-bottom: 6px; font-size: 22px; }}
+    .sub {{ color: #475569; margin-bottom: 14px; font-size: 13px; }}
+    .cards {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 16px; }}
+    .card {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px; }}
+    .label {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: #64748b; }}
+    .val {{ font-size: 17px; font-weight: 600; margin-top: 4px; }}
+    .panel {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 14px; margin-bottom: 16px; }}
+    .panel-hdr {{ display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 10px; }}
+    .controls {{ display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }}
+    .ctrl {{ padding: 6px 9px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; }}
+    .ctrl-lbl {{ font-size: 12px; color: #334155; display: flex; align-items: center; gap: 4px; }}
+    .workbench {{ display: grid; grid-template-columns: minmax(420px, 1.05fr) minmax(420px, 1.25fr); gap: 14px; }}
+    .tbl-wrap {{ max-height: 500px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 6px; }}
+    table {{ width: 100%; border-collapse: collapse; font-size: 12px; }}
+    th {{ position: sticky; top: 0; background: #f1f5f9; text-align: left; padding: 7px 6px; border-bottom: 1px solid #cbd5e1; font-weight: 600; }}
+    td {{ padding: 6px; border-bottom: 1px solid #f1f5f9; cursor: pointer; }}
+    tr:hover {{ background: #eff6ff; }}
+    tr.active {{ background: #dbeafe; font-weight: 600; }}
+    .meta-bar {{ background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 8px 10px; font-size: 12.5px; margin-bottom: 8px; }}
+    .badge {{ background: #16a34a; color: #fff; border-radius: 4px; padding: 1px 6px; font-size: 11px; font-weight: 600; }}
+    .grid2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }}
     .legend {{ font-size: 12px; color: #475569; margin-bottom: 12px; }}
     .dot {{ display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }}
+    @media (max-width: 1000px) {{ .workbench, .grid2 {{ grid-template-columns: 1fr; }} }}
   </style>
 </head>
 <body>
-  <h1>ChromaFM Phase 1 — Consensus EIC Visual Audit</h1>
-  <div class="sub">Parameter-free, non-Gaussian cohort consensus extraction with micro-shift alignment and MCR-ALS deconvolution.</div>
+  <h1>ChromaFM Phase 1 — Consensus EIC Visual Audit &amp; Pseudo-Spectrum Workbench</h1>
+  <div class="sub">Parameter-free, non-Gaussian cohort consensus extraction (ChromaFM-Peak + Cohort-MassGAT) with interactive MZmine-style EIC &amp; pseudo-spectrum inspection.</div>
   {met_cards}
   <div class="legend">
-    Role colors:
+    Run roles:
     <span class="dot" style="background:#2563eb"></span>Pooled QC &nbsp;
     <span class="dot" style="background:#64748b"></span>Biological &nbsp;
     <span class="dot" style="background:#16a34a"></span>Dilution QC &nbsp;
     <span class="dot" style="background:#dc2626"></span>Blank &nbsp;
     <span class="dot" style="background:#9333ea"></span>Reference Std
+    &nbsp;|&nbsp; Pseudo-spectrum links:
+    <span class="dot" style="background:#111827"></span>Main Ion &nbsp;
+    <span class="dot" style="background:#16a34a"></span>Isotope &nbsp;
+    <span class="dot" style="background:#2563eb"></span>Adduct &nbsp;
+    <span class="dot" style="background:#9333ea"></span>In-source Loss &nbsp;
+    <span class="dot" style="background:#ea580c"></span>Dimer
   </div>
+  {workbench_html}
   {"".join(f'<div class="panel">{s}</div>' for s in sections_html)}
 </body>
 </html>
