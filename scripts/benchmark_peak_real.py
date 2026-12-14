@@ -29,6 +29,7 @@ import torch
 from chromafm.corpus.schema import InjectionRole
 from chromafm.corpus.worker import _parse_s3_uri
 from chromafm.extractor.consensus import extract_features_from_tensor
+from chromafm.extractor.grouping import C13_MASS_DIFF
 from chromafm.extractor.io import MS1Run, read_parquet_run
 from chromafm.extractor.massgrid import (
     build_aligned_rt_grid,
@@ -38,6 +39,11 @@ from chromafm.extractor.massgrid import (
 )
 from chromafm.extractor.metrology import estimate_study_metrology
 from chromafm.model.tokenizer import ANALYZER_VOCAB, CHROMATOGRAPHY_VOCAB, POLARITY_VOCAB
+from chromafm.peak_ssl.gat import (
+    CohortMassGATConfig,
+    CohortMassGATNet,
+    refine_and_annotate_cohort_peaks,
+)
 from chromafm.peak_ssl.model import (
     ChromaFMPeakConfig,
     ChromaFMPeakNet,
@@ -166,14 +172,33 @@ def _score_real_features(
                 if mu > 0.0:
                     qc_cvs.append(float(np.std(vals, ddof=1) / mu))
 
+    # Valid 13C isotope pair count (MassGAT Fig. 4 metric: +1.003355 Da within 10 ppm, 0.6 FWHM, 0.02..0.85 ratio)
+    order = np.argsort(mzs)
+    mzs_s = mzs[order]
+    rts_s = rts[order]
+    mean_a_s = np.mean(np.maximum(areas_mat[order], 0.0), axis=1)
+    c13_rt_tol = max(0.65 * fwhm_sec, 1.8)
+    n_c13_pairs = 0
+    for i_s in range(n_feat):
+        a0 = float(mean_a_s[i_s])
+        if a0 <= 0.0:
+            continue
+        tgt = float(mzs_s[i_s]) + C13_MASS_DIFF
+        dmz = max(0.004, 10e-6 * tgt)
+        lo = int(np.searchsorted(mzs_s, tgt - dmz, side="left"))
+        hi = int(np.searchsorted(mzs_s, tgt + dmz, side="right"))
+        for j_s in range(lo, hi):
+            if abs(float(rts_s[j_s]) - float(rts_s[i_s])) <= c13_rt_tol:
+                r_iso = float(mean_a_s[j_s]) / a0
+                if 0.02 <= r_iso <= 0.85:
+                    n_c13_pairs += 1
+                    break
+
     # DDA-MS2 precursor recall: deduplicate real MS2 triggers into unique (m/z, RT) ions first
     ms2_recall = 0.0
     if ms2_triggers:
         matched = 0
         rt_tol = max(1.5 * fwhm_sec, 4.0)
-        order = np.argsort(mzs)
-        mzs_s = mzs[order]
-        rts_s = rts[order]
         for pmz, prt in ms2_triggers:
             dmz = max(0.005, 10e-6 * pmz)
             lo = int(np.searchsorted(mzs_s, pmz - dmz, side="left"))
@@ -184,6 +209,7 @@ def _score_real_features(
 
     return {
         "n_features": float(n_feat),
+        "n_c13_pairs": float(n_c13_pairs),
         "qc_n_eval": float(len(qc_cvs)),
         "qc_n_under_20": float(int(np.sum(np.asarray(qc_cvs) <= 0.20))) if qc_cvs else 0.0,
         "qc_median_cv": round(float(np.median(qc_cvs)), 4) if qc_cvs else float("nan"),
@@ -297,6 +323,9 @@ def main() -> None:
         help="Used to exclude all SSL-pretraining studies for strictly zero-shot real-data evaluation.",
     )
     parser.add_argument("--checkpoints", nargs="*", default=[], help="label=path.pt checkpoint pairs to compare.")
+    parser.add_argument("--gat-checkpoint", default=None, help="Optional trained CohortMassGAT checkpoint (.pt).")
+    parser.add_argument("--gat-node-thresh", type=float, default=0.50)
+    parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     parser.add_argument("--max-units", type=int, default=6, help="Number of unseen real QC+MS2 cohorts to benchmark.")
     parser.add_argument("--max-bio-runs", type=int, default=12)
     parser.add_argument("--max-qc-runs", type=int, default=8)
@@ -306,7 +335,10 @@ def main() -> None:
     parser.add_argument("--output-json", default=None)
     args = parser.parse_args()
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if args.device == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(args.device)
     seen_studies = _load_seen_ssl_studies(args.ssl_data_dir)
     print(f"[real-bench] Excluding {len(seen_studies)} SSL-pretraining studies | device={device}", flush=True)
 
@@ -328,6 +360,13 @@ def main() -> None:
         m.load_state_dict(ckpt["state_dict"], strict=True)
         loaded_models.append((lbl, m))
 
+    gat_model: CohortMassGATNet | None = None
+    if args.gat_checkpoint:
+        g_ckpt = torch.load(args.gat_checkpoint, map_location="cpu", weights_only=False)
+        gat_model = CohortMassGATNet(CohortMassGATConfig(**g_ckpt["config"])).to(device).eval()
+        gat_model.load_state_dict(g_ckpt["state_dict"], strict=True)
+        print(f"[real-bench] Loaded Cohort-MassGAT checkpoint <- {args.gat_checkpoint}", flush=True)
+
     role_col = "sample_role" if "sample_role" in df.columns else "role"
     s3 = boto3.client("s3")
     per_unit: dict[str, dict[str, Any]] = {}
@@ -339,9 +378,10 @@ def main() -> None:
         bio_df = udf[roles_s == "biological"].head(args.max_bio_runs)
         take_df = pd.concat([bio_df, qc_df], ignore_index=True)
 
+        pol_str = str(take_df["polarity"].iloc[0] if "polarity" in take_df.columns else "positive").lower()
         an_id = int(ANALYZER_VOCAB.get(str(take_df["mass_analyzer"].iloc[0] if "mass_analyzer" in take_df.columns else "unknown").lower(), 0))
         ch_id = int(CHROMATOGRAPHY_VOCAB.get(str(take_df["chromatography"].iloc[0] if "chromatography" in take_df.columns else "unknown").lower(), 0))
-        po_id = int(POLARITY_VOCAB.get(str(take_df["polarity"].iloc[0] if "polarity" in take_df.columns else "unknown").lower(), 0))
+        po_id = int(POLARITY_VOCAB.get(pol_str, 0))
 
         tasks = [
             (
@@ -407,7 +447,7 @@ def main() -> None:
             "tracks_per_sec": round(len(tensors) / max(t_phys, 1e-4), 1),
         }
 
-        # 2. Each ChromaFM-Peak checkpoint
+        # 2. Each ChromaFM-Peak checkpoint (+ optional Cohort-MassGAT collective refinement)
         for lbl, model in loaded_models:
             t0 = time.perf_counter()
             recs = extract_peaks_from_cohort_tensors(
@@ -431,11 +471,52 @@ def main() -> None:
                 "tracks_per_sec": round(len(tensors) / max(t_m, 1e-4), 1),
             }
 
+            if gat_model is not None:
+                t_g0 = time.perf_counter()
+                cands = extract_peaks_from_cohort_tensors(
+                    model,
+                    tensors,
+                    metrology,
+                    device=device,
+                    quality_thresh=0.22,
+                    mask_thresh=0.45,
+                    apex_thresh=0.32,
+                    min_snr=2.0,
+                    analyzer_id=an_id,
+                    chrom_id=ch_id,
+                    polarity_id=po_id,
+                )
+                kept_idx, _, _, groups = refine_and_annotate_cohort_peaks(
+                    gat_model,
+                    cands,
+                    metrology,
+                    polarity=pol_str,
+                    device=device,
+                    node_thresh=args.gat_node_thresh,
+                )
+                t_g = time.perf_counter() - t_g0
+                kept_recs = [cands[i] for i in kept_idx]
+                g_mzs = np.array([r.mz for r in kept_recs], dtype=np.float64)
+                g_rts = np.array([r.apex_rt_sec for r in kept_recs], dtype=np.float64)
+                g_areas = np.stack([r.sample_areas for r in kept_recs], axis=0) if kept_recs else np.zeros((0, len(runs)))
+                unit_res[f"{lbl}+cohort_gat"] = {
+                    **_score_real_features(g_mzs, g_rts, g_areas, qc_idxs, ms2_triggers, metrology.median_fwhm_sec),
+                    **_matched_cv_comparison(
+                        p_mzs, p_rts, p_areas, g_mzs, g_rts, g_areas, qc_idxs, metrology.median_fwhm_sec
+                    ),
+                    "n_compound_groups": float(len(groups)),
+                    "tracks_per_sec": round(len(tensors) / max(t_g, 1e-4), 1),
+                }
+
         per_unit[uid] = unit_res
         print(f"  [done] {uid}: {json.dumps(unit_res)}", flush=True)
 
     # Macro-average summary across unseen real cohorts
-    methods = ["phase1_physics_consensus"] + [lbl for lbl, _ in loaded_models]
+    methods = ["phase1_physics_consensus"]
+    for lbl, _ in loaded_models:
+        methods.append(lbl)
+        if gat_model is not None:
+            methods.append(f"{lbl}+cohort_gat")
     summary: dict[str, dict[str, float]] = {}
     for m_name in methods:
         rows = [u[m_name] for u in per_unit.values() if m_name in u]
@@ -448,6 +529,7 @@ def main() -> None:
         entry: dict[str, float] = {
             "n_units": float(len(rows)),
             "mean_n_features": _nanmean("n_features") or 0.0,
+            "mean_n_c13_pairs": _nanmean("n_c13_pairs") or 0.0,
             "mean_qc_n_under_20": _nanmean("qc_n_under_20") or 0.0,
             "mean_qc_median_cv": _nanmean("qc_median_cv") or 0.0,
             "mean_qc_pct_under_20": _nanmean("qc_pct_under_20") or 0.0,
@@ -455,6 +537,9 @@ def main() -> None:
             "mean_ms2_precursor_recall": _nanmean("ms2_precursor_recall") or 0.0,
             "mean_tracks_per_sec": _nanmean("tracks_per_sec") or 0.0,
         }
+        n_grp = _nanmean("n_compound_groups")
+        if n_grp is not None:
+            entry["mean_n_compound_groups"] = n_grp
         m_ref = _nanmean("matched_ref_cv")
         m_cand = _nanmean("matched_cand_cv")
         if m_ref is not None and m_cand is not None:

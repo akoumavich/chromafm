@@ -205,3 +205,105 @@ def test_track_sliding_pack_matches_single_window_and_covers_full_rt() -> None:
     assert checked >= 1
 
 
+def test_massgat_directed_pseudospectrum_and_cohort_gat_end_to_end() -> None:
+    """Verify MassGAT-inspired directed neutral-mass grouping (losses+adducts+dimers) & CohortMassGATNet."""
+    torch = pytest.importorskip("torch")
+    from chromafm.extractor.consensus import ConsensusFeature
+    from chromafm.extractor.grouping import PROTON_MASS, group_degenerate_features
+    from chromafm.extractor.metrology import StudyMetrology
+    from chromafm.peak_ssl import (
+        CohortMassGATConfig,
+        CohortMassGATNet,
+        cohort_gat_loss,
+        generate_synthetic_cohort_graphs,
+        refine_and_annotate_cohort_peaks,
+    )
+
+    # 1. GABA-like pseudo-spectrum: neutral mass M = 103.063329 -> [M+H]+, [M+Na]+, [M+2Na-H]+, [M+H-H2O]+, [M+H] 13C, [2M+H]+
+    m_neutral = 103.063329
+    rt_grid = np.linspace(55.0, 65.0, 24)
+    prof = np.exp(-0.5 * ((rt_grid - 60.0) / 1.5) ** 2).astype(np.float32)
+    base_bio = np.array([1.0, 1.8, 0.7, 2.3, 1.2, 0.9], dtype=np.float64)
+
+    def _mk(fid: str, mz_val: float, scale: float) -> ConsensusFeature:
+        return ConsensusFeature(
+            feature_id=fid,
+            consensus_mz=mz_val,
+            apex_rt_sec=60.0,
+            rt_start_sec=57.0,
+            rt_end_sec=63.0,
+            dqs_score=0.95,
+            asymmetry_factor=1.1,
+            consensus_profile=prof,
+            sample_areas=base_bio * scale,
+            sample_micro_shifts_sec=np.zeros(6, dtype=np.float32),
+            eic_patches=np.zeros((6, 32), dtype=np.float32),
+            track_id=1,
+            profile_rt_sec=rt_grid,
+        )
+
+    mh = m_neutral + PROTON_MASS
+    feats = [
+        _mk("F_loss_h2o", mh - 18.010565, 2e4),  # in-source -H2O fragment
+        _mk("F_mh", mh, 1e5),  # true root [M+H]+
+        _mk("F_c13", mh + 1.003355, 5e3),  # 13C isotope
+        _mk("F_na", mh + 21.981942, 4e4),  # [M+Na]+
+        _mk("F_2na", mh + 2.0 * 21.981942, 8e3),  # chained 2x(Na-H) adduct!
+        _mk("F_dimer", 2.0 * mh - PROTON_MASS, 1.5e4),  # [2M+H]+ homodimer
+    ]
+    met = StudyMetrology(
+        mass_error_ppm_median=1.5,
+        mass_error_ppm_p95=4.0,
+        noise_floor_mad=100.0,
+        median_fwhm_sec=3.0,
+        scan_rate_hz=2.0,
+        analyzer_scaling_exponent=0.5,
+    )
+    groups = group_degenerate_features(feats, met, polarity="positive")
+    assert len(groups) == 1
+    g = groups[0]
+    assert g.main_ion_feature_id == "F_mh"
+    assert g.estimated_neutral_mass is not None
+    assert abs(g.estimated_neutral_mass - m_neutral) < 0.002
+    assert "M+1/M" in g.isotope_ratios
+    assert len(g.member_feature_ids) == 6
+
+    # 2. CohortMassGATNet parameter budget (~95k), forward/backward semi-supervised loss, and refine API
+    gat = CohortMassGATNet(CohortMassGATConfig())
+    n_params = sum(p.numel() for p in gat.parameters() if p.requires_grad)
+    assert 50_000 < n_params < 200_000
+
+    syn = generate_synthetic_cohort_graphs(120, seed=7)
+    out = gat(
+        torch.from_numpy(syn["node_x"]),
+        torch.from_numpy(syn["edge_u"]),
+        torch.from_numpy(syn["edge_v"]),
+        torch.from_numpy(syn["edge_attr"]),
+        torch.from_numpy(syn["comp_ids"]),
+        n_comps=int(syn["comp_y"].size),
+    )
+    loss, st = cohort_gat_loss(
+        out,
+        torch.from_numpy(syn["node_y"]),
+        torch.from_numpy(syn["node_labeled"]),
+        torch.from_numpy(syn["edge_y"]),
+        torch.from_numpy(syn["edge_labeled"]),
+        torch.from_numpy(syn["edge_u"]),
+        torch.from_numpy(syn["edge_v"]),
+        torch.from_numpy(syn["comp_y"]),
+        torch.from_numpy(syn["comp_labeled"]),
+        torch.from_numpy(syn["comp_ids"]),
+    )
+    assert torch.isfinite(loss) and st["gat_tot"] > 0.0
+    loss.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in gat.gat_layers.parameters())
+
+    kept, n_p, e_p, gat_groups = refine_and_annotate_cohort_peaks(
+        gat, feats, met, polarity="positive", device=torch.device("cpu"), node_thresh=0.0
+    )
+    assert len(kept) == len(feats)
+    assert n_p.shape == (len(feats),)
+    assert len(gat_groups) >= 1
+
+
+

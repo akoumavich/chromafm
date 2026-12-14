@@ -73,6 +73,10 @@ class DecodedPeak:
     quality_score: float
     apex_confidence: float
     areas: np.ndarray  # (N_runs,) float32 exact physics integrated areas
+    snr: float = 0.0
+    presence_frac: float = 1.0
+    consensus_profile: np.ndarray | None = None  # (L_peak,) float32
+    profile_rt_sec: np.ndarray | None = None  # (L_peak,) float64
 
 
 class _MultiScaleConvStem(nn.Module):
@@ -524,14 +528,22 @@ def decode_and_integrate_peaks(
             run_max = np.max(sl_corr, axis=1)
 
             # Per-peak physics validity gate (prevents single-run spikes / SNR<3 bumps inside a real window!)
+            p90_h = float(np.percentile(run_max, 90)) if n_runs >= 2 else float(run_max[0])
             if noise_floor is not None and noise_floor > 0.0:
-                p90_h = float(np.percentile(run_max, 90)) if n_runs >= 2 else float(run_max[0])
                 n_pres = int(np.sum(run_max >= 2.0 * noise_floor))
                 if p90_h < min_snr * noise_floor or n_pres < max(1, int(min_runs_present)):
                     continue
+                snr_val = float(p90_h / noise_floor)
+                pres_frac = float(n_pres / max(n_runs, 1))
+            else:
+                snr_val = float(p90_h)
+                pres_frac = float(np.mean(run_max > 0.0))
 
             rt_sub = rt_grid_sec[s_i : e_i + 1]
             areas = np.trapezoid(sl_corr, rt_sub, axis=1).astype(np.float32)
+            prof_sub = np.percentile(sl_corr, 90, axis=0) if n_runs >= 2 else sl_corr[0]
+            p_mx = float(np.max(prof_sub))
+            prof_norm = (prof_sub / p_mx).astype(np.float32) if p_mx > 0.0 else np.zeros_like(prof_sub, dtype=np.float32)
 
             decoded.append(
                 DecodedPeak(
@@ -544,6 +556,10 @@ def decode_and_integrate_peaks(
                     quality_score=float(quality_score),
                     apex_confidence=float(ap_conf),
                     areas=areas,
+                    snr=snr_val,
+                    presence_frac=pres_frac,
+                    consensus_profile=prof_norm,
+                    profile_rt_sec=rt_sub.astype(np.float64, copy=True),
                 )
             )
     return decoded
@@ -561,6 +577,13 @@ class ExtractedPeakRecord:
     quality_score: float
     apex_confidence: float
     sample_areas: np.ndarray  # (N_runs,) float32
+    snr: float = 0.0
+    presence_frac: float = 1.0
+    mz_stability: float = 1.0
+    peak_embed: np.ndarray | None = None  # (peak_embed_dim,) float32 from ChromaFMPeakNet
+    consensus_profile: np.ndarray | None = None  # (L_peak,) float32
+    profile_rt_sec: np.ndarray | None = None  # (L_peak,) float64
+    feature_id: str = ""
 
 
 @torch.no_grad()
@@ -575,6 +598,7 @@ def extract_peaks_from_cohort_tensors(
     quality_thresh: float = 0.50,
     mask_thresh: float = 0.45,
     apex_thresh: float = 0.35,
+    min_snr: float = 3.0,
     analyzer_id: int = 0,
     chrom_id: int = 0,
     polarity_id: int = 0,
@@ -623,7 +647,7 @@ def extract_peaks_from_cohort_tensors(
         mv_arr = np.concatenate(mv_parts, axis=0)
         n_tot = ch_arr.shape[0]
 
-        pm_parts, pa_parts, pq_parts = [], [], []
+        pm_parts, pa_parts, pq_parts, pe_parts = [], [], [], []
         for s in range(0, n_tot, batch_size):
             ch_t = torch.from_numpy(ch_arr[s : s + batch_size]).to(device)
             mv_t = torch.from_numpy(mv_arr[s : s + batch_size]).to(device)
@@ -636,10 +660,12 @@ def extract_peaks_from_cohort_tensors(
             pm_parts.append(torch.sigmoid(out.peak_mask_logits).float().cpu().numpy())
             pa_parts.append(torch.sigmoid(out.apex_logits).float().cpu().numpy())
             pq_parts.append(torch.sigmoid(out.quality_logit).float().cpu().numpy())
+            pe_parts.append(out.peak_embed.float().cpu().numpy())
 
         pm_all = np.concatenate(pm_parts, axis=0)
         pa_all = np.concatenate(pa_parts, axis=0)
         pq_all = np.concatenate(pq_parts, axis=0)
+        pe_all = np.concatenate(pe_parts, axis=0)
 
         by_track: dict[int, list[tuple[float, ExtractedPeakRecord]]] = {}
         half_l = 0.5 * float(EIC_WINDOW_LEN)
@@ -659,13 +685,18 @@ def extract_peaks_from_cohort_tensors(
                 mask_thresh=mask_thresh,
                 apex_thresh=apex_thresh,
                 noise_floor=float(max(metrology.noise_floor_mad, 1.0)),
-                min_snr=3.0,
+                min_snr=min_snr,
                 min_runs_present=min_pres,
             )
+            win_ch = pk.window_channels[w_i]
             for dp in decoded:
                 # Prefer detections well inside the window interior so peak tails aren't clipped at edges
                 center_weight = 1.0 - 0.5 * abs(float(dp.apex_idx) - half_l) / max(half_l, 1.0)
                 rank_score = dp.quality_score * dp.apex_confidence * center_weight
+                # Local m/z stability proxy from normalized ch5 (|Δppm|/3σ) & ch6 (MAD/3σ) inside peak
+                dmz_err = float(np.mean(np.abs(win_ch[5, dp.start_idx : dp.end_idx + 1])))
+                dmz_mad = float(np.mean(win_ch[6, dp.start_idx : dp.end_idx + 1]))
+                mz_stab = float(np.clip(1.0 - 0.5 * (dmz_err + dmz_mad), 0.0, 1.0))
                 by_track.setdefault(pk.track_id, []).append(
                     (
                         rank_score,
@@ -678,6 +709,12 @@ def extract_peaks_from_cohort_tensors(
                             quality_score=dp.quality_score,
                             apex_confidence=dp.apex_confidence,
                             sample_areas=dp.areas,
+                            snr=dp.snr,
+                            presence_frac=dp.presence_frac,
+                            mz_stability=mz_stab,
+                            peak_embed=pe_all[g_i].copy(),
+                            consensus_profile=dp.consensus_profile,
+                            profile_rt_sec=dp.profile_rt_sec,
                         ),
                     )
                 )
@@ -690,4 +727,6 @@ def extract_peaks_from_cohort_tensors(
                     kept.append(rec)
             kept.sort(key=lambda r: r.apex_rt_sec)
             results.extend(kept)
+    for f_i, rec in enumerate(results):
+        rec.feature_id = f"PF{f_i:06d}"
     return results
