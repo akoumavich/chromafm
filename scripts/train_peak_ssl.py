@@ -129,10 +129,12 @@ def _train_ssl(args: argparse.Namespace, device: torch.device) -> None:
     model = ChromaFMPeakNet(cfg).to(device)
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"[peak-ssl] ChromaFMPeakNet: {n_params / 1e6:.2f}M params | modality={cfg.use_optional_modality}", flush=True)
+    train_model = torch.compile(model) if (args.compile and device.type == "cuda") else model
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs, eta_min=args.lr * 0.05)
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    rng_flip = np.random.default_rng(args.seed + 777)
 
     n_tr = tr_d["half_a"].shape[0]
     n_va = va_d["half_a"].shape[0]
@@ -154,9 +156,12 @@ def _train_ssl(args: argparse.Namespace, device: torch.device) -> None:
 
     for ep in range(1, args.epochs + 1):
         t0 = time.perf_counter()
-        model.train()
+        train_model.train()
         perm = torch.randperm(n_tr, device=device)
-        tr_tot, tr_n2n, tr_inv, steps = 0.0, 0.0, 0.0, 0
+        tr_tot_t = torch.zeros((), device=device)
+        tr_n2n_t = torch.zeros((), device=device)
+        tr_inv_t = torch.zeros((), device=device)
+        steps = 0
         for s in range(0, n_tr, args.batch_size):
             idx = perm[s : s + args.batch_size]
             if idx.numel() < 8:
@@ -168,39 +173,53 @@ def _train_ssl(args: argparse.Namespace, device: torch.device) -> None:
             ch = tr_ch[idx]
             po = tr_po[idx]
 
-            # Per-batch horizontal flip augmentation (reverses tailing <-> fronting cleanly in SSL)
-            if torch.rand(1, device=device).item() < 0.5:
+            # Per-batch horizontal flip augmentation on CPU RNG (zero CUDA sync!)
+            if float(rng_flip.random()) < 0.5:
                 ha = torch.flip(ha, dims=[-1])
                 hb = torch.flip(hb, dims=[-1])
 
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                 loss, st = peak_ssl_loss(
-                    model, ha, hb, mv, mask_ratio=args.mask_ratio, analyzer_id=an, chrom_id=ch, polarity_id=po
+                    train_model,
+                    ha,
+                    hb,
+                    mv,
+                    mask_ratio=args.mask_ratio,
+                    analyzer_id=an,
+                    chrom_id=ch,
+                    polarity_id=po,
+                    return_tensors=True,
                 )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
-            tr_tot += st["ssl_tot"]
-            tr_n2n += st["ssl_n2n"]
-            tr_inv += st["ssl_inv"]
+            tr_tot_t += st["ssl_tot"]
+            tr_n2n_t += st["ssl_n2n"]
+            tr_inv_t += st["ssl_inv"]
             steps += 1
         sched.step()
+        tr_tot = float(tr_tot_t.item())
+        tr_n2n = float(tr_n2n_t.item())
+        tr_inv = float(tr_inv_t.item())
 
         val_n2n = tr_n2n / max(steps, 1)
         if va_ha is not None and va_hb is not None and va_mv is not None:
-            model.eval()
-            v_sum, v_steps = 0.0, 0
+            train_model.eval()
+            v_sum_t = torch.zeros((), device=device)
+            v_steps = 0
             with torch.no_grad():
                 for s in range(0, n_va, args.batch_size * 2):
                     ha = va_ha[s : s + args.batch_size * 2].float()
                     hb = va_hb[s : s + args.batch_size * 2].float()
                     mv = va_mv[s : s + args.batch_size * 2]
                     with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                        _, vst = peak_ssl_loss(model, ha, hb, mv, mask_ratio=args.mask_ratio)
-                    v_sum += vst["ssl_n2n"]
+                        _, vst = peak_ssl_loss(
+                            train_model, ha, hb, mv, mask_ratio=args.mask_ratio, return_tensors=True
+                        )
+                    v_sum_t += vst["ssl_n2n"]
                     v_steps += 1
-            val_n2n = v_sum / max(v_steps, 1)
+            val_n2n = float(v_sum_t.item()) / max(v_steps, 1)
 
         rec = {
             "epoch": ep,
@@ -609,10 +628,13 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--compile", action="store_true", help="Compile ChromaFMPeakNet with torch.compile for ~2-3x faster GPU SSL.")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.set_float32_matmul_precision("high")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[peak-ssl] device={device} | mode={args.mode}", flush=True)
     if args.mode == "ssl":

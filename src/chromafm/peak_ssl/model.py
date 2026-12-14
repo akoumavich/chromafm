@@ -18,6 +18,7 @@ Supports:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import torch
@@ -297,7 +298,8 @@ def peak_ssl_loss(
     analyzer_id: torch.Tensor | None = None,
     chrom_id: torch.Tensor | None = None,
     polarity_id: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, dict[str, float]]:
+    return_tensors: bool = False,
+) -> tuple[torch.Tensor, dict[str, Any]]:
     """Stage 1 SSL loss: Masked Cross-Half Noise2Noise EIC Reconstruction + View Consistency.
 
     Given two disjoint run halves `(half_a, half_b)` of the same cohort EIC track:
@@ -308,25 +310,25 @@ def peak_ssl_loss(
         with ZERO manual labels!
     """
     b, _, l_win = half_a.shape
-    mask_a = sample_contiguous_span_mask(b, l_win, mask_ratio=mask_ratio, device=half_a.device)
-    mask_b = sample_contiguous_span_mask(b, l_win, mask_ratio=mask_ratio, device=half_b.device)
+    mask_ab = sample_contiguous_span_mask(2 * b, l_win, mask_ratio=mask_ratio, device=half_a.device)
+    mask_a, mask_b = mask_ab[:b], mask_ab[b:]
 
-    out_a = model(
-        half_a,
-        metrology,
-        span_mask=mask_a,
-        analyzer_id=analyzer_id,
-        chrom_id=chrom_id,
-        polarity_id=polarity_id,
+    # Single fused 2*B forward pass (halves kernel-launch overhead and doubles Tensor Core occupancy)
+    x_ab = torch.cat([half_a, half_b], dim=0)
+    m_ab = torch.cat([metrology, metrology], dim=0)
+    an_ab = torch.cat([analyzer_id, analyzer_id], dim=0) if analyzer_id is not None else None
+    ch_ab = torch.cat([chrom_id, chrom_id], dim=0) if chrom_id is not None else None
+    po_ab = torch.cat([polarity_id, polarity_id], dim=0) if polarity_id is not None else None
+    out_ab = model(
+        x_ab,
+        m_ab,
+        span_mask=mask_ab,
+        analyzer_id=an_ab,
+        chrom_id=ch_ab,
+        polarity_id=po_ab,
     )
-    out_b = model(
-        half_b,
-        metrology,
-        span_mask=mask_b,
-        analyzer_id=analyzer_id,
-        chrom_id=chrom_id,
-        polarity_id=polarity_id,
-    )
+    recon_a, recon_b = out_ab.ssl_recon[:b], out_ab.ssl_recon[b:]
+    emb_a, emb_b = out_ab.peak_embed[:b], out_ab.peak_embed[b:]
 
     # Up-weight active peak frames (ch1 = P90 shape, ch3 = detection fraction) so model can't cheat with zeros
     def _weighted_recon(pred: torch.Tensor, target: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
@@ -339,23 +341,31 @@ def peak_ssl_loss(
         l_u = (err * w_unmasked).sum() / w_unmasked.sum().clamp_min(1.0)
         return 0.75 * l_m + 0.25 * l_u
 
-    loss_n2n = 0.5 * (_weighted_recon(out_a.ssl_recon, half_b, mask_a) + _weighted_recon(out_b.ssl_recon, half_a, mask_b))
+    loss_n2n = 0.5 * (_weighted_recon(recon_a, half_b, mask_a) + _weighted_recon(recon_b, half_a, mask_b))
 
     # Cross-half global embedding invariance + VICReg-style variance floor against collapse
-    loss_inv = (1.0 - (out_a.peak_embed * out_b.peak_embed.detach()).sum(dim=-1)).mean() * 0.5 + (
-        1.0 - (out_b.peak_embed * out_a.peak_embed.detach()).sum(dim=-1)
+    loss_inv = (1.0 - (emb_a * emb_b.detach()).sum(dim=-1)).mean() * 0.5 + (
+        1.0 - (emb_b * emb_a.detach()).sum(dim=-1)
     ).mean() * 0.5
-    std_a = torch.sqrt(out_a.peak_embed.float().var(dim=0, unbiased=False) + 1e-4)
-    target_std = 1.0 / (float(out_a.peak_embed.shape[-1]) ** 0.5)
+    std_a = torch.sqrt(emb_a.float().var(dim=0, unbiased=False) + 1e-4)
+    target_std = 1.0 / (float(emb_a.shape[-1]) ** 0.5)
     loss_var = F.relu(0.8 * target_std - std_a).mean()
 
     total = loss_n2n + 0.20 * loss_inv + 0.50 * loss_var
-    stats = {
-        "ssl_tot": float(total.item()),
-        "ssl_n2n": float(loss_n2n.item()),
-        "ssl_inv": float(loss_inv.item()),
-        "ssl_var": float(loss_var.item()),
-    }
+    if return_tensors:
+        stats: dict[str, Any] = {
+            "ssl_tot": total.detach(),
+            "ssl_n2n": loss_n2n.detach(),
+            "ssl_inv": loss_inv.detach(),
+            "ssl_var": loss_var.detach(),
+        }
+    else:
+        stats = {
+            "ssl_tot": float(total.item()),
+            "ssl_n2n": float(loss_n2n.item()),
+            "ssl_inv": float(loss_inv.item()),
+            "ssl_var": float(loss_var.item()),
+        }
     return total, stats
 
 
