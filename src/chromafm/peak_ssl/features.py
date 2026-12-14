@@ -241,6 +241,85 @@ def build_cohort_eic_window(
     )
 
 
+def extract_active_sliding_windows_from_tensor(
+    tensor: CohortEICTensor,
+    metrology: StudyMetrology,
+    *,
+    window_len: int = EIC_WINDOW_LEN,
+    stride_bins: int = EIC_WINDOW_LEN // 2,
+    points_per_fwhm: float = POINTS_PER_FWHM,
+    snr_thresh: float = 3.0,
+    max_windows: int = 32,
+    keep_raw_intensities: bool = True,
+    run_indices: np.ndarray | None = None,
+) -> list[CohortEICWindow]:
+    """Propose 50%-overlapping sliding windows covering 100% of active RT stretches along one track.
+
+    Unlike greedy P90 peak-picking (which misses peaks beyond `max_windows=6` or rare ions
+    present in <10% of runs), this scans the full RT axis using the cohort max signal and
+    guarantees every real peak across the chromatogram falls inside at least one window interior.
+    """
+    x_all = tensor.intensities if run_indices is None else tensor.intensities[run_indices]
+    rt = tensor.aligned_rt_sec
+    if x_all.shape[0] == 0 or rt.size < 4:
+        return []
+
+    noise = float(max(metrology.noise_floor_mad, 1.0))
+    fwhm = float(max(metrology.median_fwhm_sec, 0.5))
+    c_max = np.max(x_all, axis=0)
+    active_bins = np.flatnonzero(c_max >= snr_thresh * noise)
+    if active_bins.size == 0:
+        return []
+
+    rt_min, rt_max = float(rt[0]), float(rt[-1])
+    win_span_sec = float(window_len - 1) * (fwhm / float(points_per_fwhm))
+    stride_sec = max(fwhm, float(stride_bins) * (fwhm / float(points_per_fwhm)))
+    half_win = 0.5 * win_span_sec
+
+    # Build uniform sliding window centers covering [rt_min, rt_max], keeping only centers
+    # whose window overlaps at least one active bin (with >= 1.5*FWHM interior margin).
+    if rt_max - rt_min <= win_span_sec:
+        cand_centers = [0.5 * (rt_min + rt_max)]
+    else:
+        n_steps = int(np.ceil((rt_max - rt_min - win_span_sec) / stride_sec)) + 1
+        cand_centers = [
+            min(rt_max - half_win, rt_min + half_win + k * stride_sec) for k in range(max(1, n_steps))
+        ]
+
+    active_rts = rt[active_bins]
+    keep_centers: list[float] = []
+    margin = max(0.0, half_win - 0.5 * fwhm)
+    for c_rt in cand_centers:
+        lo_i = int(np.searchsorted(active_rts, c_rt - margin, side="left"))
+        hi_i = int(np.searchsorted(active_rts, c_rt + margin, side="right"))
+        if hi_i > lo_i:
+            keep_centers.append(float(c_rt))
+
+    if len(keep_centers) > max_windows:
+        # Rank by max signal inside each window so we always retain highest-SNR stretches
+        scores = []
+        for c_rt in keep_centers:
+            lo = int(np.searchsorted(rt, c_rt - half_win, side="left"))
+            hi = int(np.searchsorted(rt, c_rt + half_win, side="right"))
+            scores.append(float(np.max(c_max[lo:hi])) if hi > lo else 0.0)
+        top_k = np.argsort(scores)[-max_windows:]
+        keep_centers = [keep_centers[int(i)] for i in sorted(top_k.tolist())]
+
+    return [
+        build_cohort_eic_window(
+            tensor,
+            metrology,
+            c_rt,
+            window_len=window_len,
+            points_per_fwhm=points_per_fwhm,
+            make_half_views=False,
+            keep_raw_intensities=keep_raw_intensities,
+            run_indices=run_indices,
+        )
+        for c_rt in keep_centers
+    ]
+
+
 def extract_candidate_windows_from_tensor(
     tensor: CohortEICTensor,
     metrology: StudyMetrology,

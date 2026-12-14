@@ -544,17 +544,15 @@ def extract_peaks_from_cohort_tensors(
     decodes non-Gaussian peak boundaries + multi-peak apex splits with exact trapezoidal
     integration on the raw `(N_runs, L)` intensities, and deduplicates peaks within `0.5 * FWHM`.
     """
-    from chromafm.peak_ssl.features import extract_candidate_windows_from_tensor
+    from chromafm.peak_ssl.features import extract_active_sliding_windows_from_tensor
 
     model.eval()
     all_wins = []
     for tensor in tensors:
-        wins = extract_candidate_windows_from_tensor(
+        wins = extract_active_sliding_windows_from_tensor(
             tensor,
             metrology,
-            max_windows=max_windows_per_track,
-            include_noise_windows=False,
-            make_half_views=False,
+            max_windows=max(max_windows_per_track, 24),
             keep_raw_intensities=True,
         )
         all_wins.extend(wins)

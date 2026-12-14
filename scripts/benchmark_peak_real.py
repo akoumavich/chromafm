@@ -194,17 +194,32 @@ def _score_real_features(
     }
 
 
-def _dedup_ms2_triggers(runs: list[MS1Run], warps: list, fwhm_sec: float, max_triggers: int = 1500) -> list[tuple[float, float]]:
-    """Collect unique real DDA-MS2 precursor (m/z, aligned_rt_sec) ions across the cohort."""
+def _dedup_ms2_triggers(
+    runs: list[MS1Run],
+    warps: list,
+    fwhm_sec: float,
+    *,
+    grid_mzs: np.ndarray | None = None,
+    max_triggers: int = 1500,
+) -> list[tuple[float, float]]:
+    """Collect unique real DDA-MS2 precursor (m/z, aligned_rt_sec) ions matching benchmarked tracks."""
     raw_trigs: list[tuple[float, float]] = []
+    gmz_sorted = np.sort(grid_mzs) if (grid_mzs is not None and grid_mzs.size > 0) else None
     for run, warp in zip(runs, warps, strict=True):
         if not run.ms2_spectra:
             continue
         for sp in run.ms2_spectra:
             pmz = float(sp.precursor_mz)
             prt = float(warp.raw_to_aligned(float(sp.rt_sec)))
-            if pmz > 50.0 and np.isfinite(prt):
-                raw_trigs.append((pmz, prt))
+            if pmz <= 50.0 or not np.isfinite(prt):
+                continue
+            if gmz_sorted is not None:
+                dmz_g = max(0.005, 10e-6 * pmz)
+                lo = int(np.searchsorted(gmz_sorted, pmz - dmz_g, side="left"))
+                hi = int(np.searchsorted(gmz_sorted, pmz + dmz_g, side="right"))
+                if lo >= hi:
+                    continue
+            raw_trigs.append((pmz, prt))
     if not raw_trigs:
         return []
     raw_trigs.sort(key=lambda t: (t[0], t[1]))
@@ -311,7 +326,8 @@ def main() -> None:
             for r, w in zip(runs, warps, strict=True)
         ]
         tensors = [materialize_cohort_tensor_fast(row, warped_scan_rts, aligned_rt, metrology) for row in grid]
-        ms2_triggers = _dedup_ms2_triggers(runs, warps, metrology.median_fwhm_sec)
+        grid_mzs = np.array([row.consensus_mz for row in grid], dtype=np.float64)
+        ms2_triggers = _dedup_ms2_triggers(runs, warps, metrology.median_fwhm_sec, grid_mzs=grid_mzs)
         sample_roles = [r.role for r in runs]
 
         unit_res: dict[str, Any] = {
