@@ -185,12 +185,66 @@ def _score_real_features(
     return {
         "n_features": float(n_feat),
         "qc_n_eval": float(len(qc_cvs)),
+        "qc_n_under_20": float(int(np.sum(np.asarray(qc_cvs) <= 0.20))) if qc_cvs else 0.0,
         "qc_median_cv": round(float(np.median(qc_cvs)), 4) if qc_cvs else float("nan"),
         "qc_p75_cv": round(float(np.percentile(qc_cvs, 75)), 4) if qc_cvs else float("nan"),
         "qc_pct_under_20": round(float(np.mean(np.asarray(qc_cvs) <= 0.20)), 4) if qc_cvs else 0.0,
         "qc_completeness": round(float(np.mean(qc_comp)), 4) if qc_comp else 0.0,
         "ms2_n_triggers": float(len(ms2_triggers)),
         "ms2_precursor_recall": round(ms2_recall, 4) if ms2_triggers else float("nan"),
+    }
+
+
+def _matched_cv_comparison(
+    ref_mzs: np.ndarray,
+    ref_rts: np.ndarray,
+    ref_areas: np.ndarray,
+    cand_mzs: np.ndarray,
+    cand_rts: np.ndarray,
+    cand_areas: np.ndarray,
+    qc_idxs: list[int],
+    fwhm_sec: float,
+) -> dict[str, float]:
+    """Apples-to-apples Pooled-QC CV on the EXACT same (m/z, RT) peaks found by both methods."""
+    if ref_mzs.size == 0 or cand_mzs.size == 0 or len(qc_idxs) < 3:
+        return {"matched_n": 0.0, "matched_ref_cv": float("nan"), "matched_cand_cv": float("nan")}
+    order = np.argsort(cand_mzs)
+    cm_s = cand_mzs[order]
+    cr_s = cand_rts[order]
+    rt_tol = max(1.0 * fwhm_sec, 2.5)
+    min_det = max(3, len(qc_idxs) // 2)
+
+    ref_cvs: list[float] = []
+    cand_cvs: list[float] = []
+    for i in range(ref_mzs.size):
+        mz_i = float(ref_mzs[i])
+        rt_i = float(ref_rts[i])
+        dmz = max(0.004, 8e-6 * mz_i)
+        lo = int(np.searchsorted(cm_s, mz_i - dmz, side="left"))
+        hi = int(np.searchsorted(cm_s, mz_i + dmz, side="right"))
+        if lo >= hi:
+            continue
+        dt = np.abs(cr_s[lo:hi] - rt_i)
+        j_rel = int(np.argmin(dt))
+        if float(dt[j_rel]) > rt_tol:
+            continue
+        j = int(order[lo + j_rel])
+        ra = ref_areas[i, qc_idxs]
+        ca = cand_areas[j, qc_idxs]
+        r_det = ra[ra > 0.0]
+        c_det = ca[ca > 0.0]
+        if r_det.size >= min_det and c_det.size >= min_det:
+            rmu = float(np.mean(r_det))
+            cmu = float(np.mean(c_det))
+            if rmu > 0.0 and cmu > 0.0:
+                ref_cvs.append(float(np.std(r_det, ddof=1) / rmu))
+                cand_cvs.append(float(np.std(c_det, ddof=1) / cmu))
+    if not ref_cvs:
+        return {"matched_n": 0.0, "matched_ref_cv": float("nan"), "matched_cand_cv": float("nan")}
+    return {
+        "matched_n": float(len(ref_cvs)),
+        "matched_ref_cv": round(float(np.median(ref_cvs)), 4),
+        "matched_cand_cv": round(float(np.median(cand_cvs)), 4),
     }
 
 
@@ -371,6 +425,9 @@ def main() -> None:
             m_areas = np.stack([r.sample_areas for r in recs], axis=0) if recs else np.zeros((0, len(runs)))
             unit_res[lbl] = {
                 **_score_real_features(m_mzs, m_rts, m_areas, qc_idxs, ms2_triggers, metrology.median_fwhm_sec),
+                **_matched_cv_comparison(
+                    p_mzs, p_rts, p_areas, m_mzs, m_rts, m_areas, qc_idxs, metrology.median_fwhm_sec
+                ),
                 "tracks_per_sec": round(len(tensors) / max(t_m, 1e-4), 1),
             }
 
@@ -388,15 +445,22 @@ def main() -> None:
             vals = [float(r[key]) for r in rows if key in r and np.isfinite(float(r[key]))]
             return round(float(np.mean(vals)), 4) if vals else None
 
-        summary[m_name] = {
+        entry: dict[str, float] = {
             "n_units": float(len(rows)),
             "mean_n_features": _nanmean("n_features") or 0.0,
+            "mean_qc_n_under_20": _nanmean("qc_n_under_20") or 0.0,
             "mean_qc_median_cv": _nanmean("qc_median_cv") or 0.0,
             "mean_qc_pct_under_20": _nanmean("qc_pct_under_20") or 0.0,
             "mean_qc_completeness": _nanmean("qc_completeness") or 0.0,
             "mean_ms2_precursor_recall": _nanmean("ms2_precursor_recall") or 0.0,
             "mean_tracks_per_sec": _nanmean("tracks_per_sec") or 0.0,
         }
+        m_ref = _nanmean("matched_ref_cv")
+        m_cand = _nanmean("matched_cand_cv")
+        if m_ref is not None and m_cand is not None:
+            entry["matched_physics_cv"] = m_ref
+            entry["matched_model_cv"] = m_cand
+        summary[m_name] = entry
 
     report = {"summary": summary, "per_unit": per_unit}
     print("\n=== REAL-DATA PHASE 1 BENCHMARK SUMMARY (UNSEEN PARQUET COHORTS) ===", flush=True)
