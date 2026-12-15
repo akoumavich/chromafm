@@ -603,7 +603,7 @@ def extract_peaks_from_cohort_tensors(
     metrology,
     *,
     device: torch.device,
-    batch_size: int = 512,
+    batch_size: int = 256,
     max_windows_per_track: int = 0,
     quality_thresh: float = 0.50,
     mask_thresh: float = 0.45,
@@ -613,6 +613,7 @@ def extract_peaks_from_cohort_tensors(
     chrom_id: int = 0,
     polarity_id: int = 0,
     track_chunk_size: int = 256,
+    num_threads: int = 1,
 ) -> list[ExtractedPeakRecord]:
     """Run compute-once full-RT sliding ChromaFM-Peak inference across an entire cohort's MassGrid tracks.
 
@@ -621,22 +622,31 @@ def extract_peaks_from_cohort_tensors(
     runs batched GPU inference, integrates exact raw areas inside predicted non-Gaussian boundaries,
     and deduplicates overlapping windows prioritizing interior-centered peaks.
     """
+    from concurrent.futures import ThreadPoolExecutor
+
     from chromafm.peak_ssl.features import EIC_WINDOW_LEN, build_track_sliding_pack
 
     model.eval()
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     dedup_tol = 0.6 * float(max(metrology.median_fwhm_sec, 0.5))
     results: list[ExtractedPeakRecord] = []
+    n_thr = max(1, int(num_threads))
+    pool = ThreadPoolExecutor(max_workers=n_thr) if n_thr > 1 else None
 
-    for c_start in range(0, len(tensors), max(1, int(track_chunk_size))):
+    try:
+      for c_start in range(0, len(tensors), max(1, int(track_chunk_size))):
         chunk_tensors = tensors[c_start : c_start + max(1, int(track_chunk_size))]
         packs = []
         win_refs: list[tuple[int, int]] = []  # (pack_idx, local_win_idx)
         ch_parts: list[np.ndarray] = []
         mv_parts: list[np.ndarray] = []
 
-        for tensor in chunk_tensors:
-            pk = build_track_sliding_pack(tensor, metrology)
+        if pool is not None and len(chunk_tensors) >= 8:
+            raw_packs = list(pool.map(lambda t: build_track_sliding_pack(t, metrology), chunk_tensors))
+        else:
+            raw_packs = [build_track_sliding_pack(t, metrology) for t in chunk_tensors]
+
+        for pk in raw_packs:
             if pk is None:
                 continue
             n_w = pk.window_channels.shape[0]
@@ -751,6 +761,9 @@ def extract_peaks_from_cohort_tensors(
                     kept.append(rec)
             kept.sort(key=lambda r: r.apex_rt_sec)
             results.extend(kept)
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
     for f_i, rec in enumerate(results):
         rec.feature_id = f"PF{f_i:06d}"
     return results

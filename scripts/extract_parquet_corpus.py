@@ -24,10 +24,12 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import threading
 import time
 from typing import Any
 
 import boto3
+from botocore.config import Config
 import numpy as np
 import pandas as pd
 
@@ -44,7 +46,18 @@ from chromafm.extractor.diagnostics import export_feature_outputs
 from chromafm.extractor.io import MS1Run, _parse_iso_timestamp, read_parquet_run
 from chromafm.extractor.massgrid import RunMassTrack, extract_run_mass_tracks
 from chromafm.extractor.metrology import StudyMetrology, estimate_study_metrology
-from chromafm.extractor.pipeline import _build_enriched_run_metadata, extract_study
+from chromafm.extractor.pipeline import _build_enriched_run_metadata, extract_study, load_phase1_neural_models
+
+_S3_LOCAL = threading.local()
+
+
+def _get_s3_client():
+    """Return a thread-local pooled S3 client (eliminates per-file TLS handshake overhead)."""
+    cli = getattr(_S3_LOCAL, "client", None)
+    if cli is None:
+        cli = boto3.client("s3", config=Config(max_pool_connections=64, retries={"max_attempts": 4}))
+        _S3_LOCAL.client = cli
+    return cli
 
 DEFAULT_ENRICHED_MANIFEST = (
     "s3://sagemaker-eu-central-2-302263068870/mohsen_folder/chromafm/"
@@ -169,7 +182,7 @@ def _row_to_run_metadata(rec: dict[str, Any]) -> RunMetadata:
 def _load_one_parquet_raw(args: tuple[dict[str, Any], bool]) -> tuple[MS1Run | None, int]:
     rec, load_ms2 = args
     try:
-        s3 = boto3.client("s3")
+        s3 = _get_s3_client()
         bucket, key = _parse_s3_uri(str(rec["parquet_uri"]))
         raw_bytes = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
         spec_type = str(rec.get("spectrum_type") or "").lower()
@@ -222,6 +235,8 @@ def _extract_parquet_unit(
     gat_model_path: str | None = None,
     peak_device: str = "auto",
     gat_node_thresh: float = 0.30,
+    peak_model: object | None = None,
+    gat_model: object | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     study_id = str(recs[0]["study_id"])
@@ -290,8 +305,15 @@ def _extract_parquet_unit(
 
             rem_idxs = [i for i in range(n_total) if i not in set(cal_idxs)]
             rem_tasks = [(recs[i], i in ms2_keep_set, metrology) for i in rem_idxs]
-            with ProcessPoolExecutor(max_workers=n_w) as pool:
-                for k, (r, trk, nb) in enumerate(pool.map(_stream_track_worker, rem_tasks, chunksize=2)):
+            # Use ThreadPool when models are preloaded on CUDA (100% fork-safe + pooled S3 + Numba/PyArrow release GIL)
+            if peak_model is not None or gat_model is not None:
+                pool_cm = ThreadPoolExecutor(max_workers=n_w)
+                map_iter = lambda p: p.map(_stream_track_worker, rem_tasks)
+            else:
+                pool_cm = ProcessPoolExecutor(max_workers=n_w, mp_context=mp.get_context("spawn"))
+                map_iter = lambda p: p.map(_stream_track_worker, rem_tasks, chunksize=2)
+            with pool_cm as pool:
+                for k, (r, trk, nb) in enumerate(map_iter(pool)):
                     total_bytes += nb
                     if r is not None:
                         orig_i = rem_idxs[k]
@@ -338,8 +360,10 @@ def _extract_parquet_unit(
             release_raw_arrays=True,
             metrology=metrology,
             precomputed_run_tracks=precomp_tracks,
-            peak_model_path=peak_model_path,
-            gat_model_path=gat_model_path,
+            peak_model=peak_model,
+            gat_model=gat_model,
+            peak_model_path=None if peak_model is not None else peak_model_path,
+            gat_model_path=None if gat_model is not None else gat_model_path,
             peak_device=peak_device,
             gat_node_thresh=gat_node_thresh,
         )
@@ -504,6 +528,20 @@ def main() -> None:
     del df, passed
     gc.collect()
 
+    # Preload neural models ONCE per shard so small/medium units (<=150 runs & <=1.5 GB) run in-process
+    # with zero 4-5s Python+CUDA subprocess startup overhead, while megastudies stay OOM-isolated!
+    pre_peak_model = None
+    pre_gat_model = None
+    if args.peak_model or args.gat_model:
+        pre_peak_model, pre_gat_model, pre_dev = load_phase1_neural_models(
+            args.peak_model, args.gat_model, device=args.peak_device
+        )
+        print(
+            f"[shard {args.shard_idx}/{args.num_shards}] Preloaded Phase 1 neural models on {pre_dev} "
+            "(in-process fast path for <=150 runs / <=1.5 GB; OOM-isolated spawn for megastudies)",
+            flush=True,
+        )
+
     ledger_path = work_dir / f"parquet_shard_{args.shard_idx:03d}_ledger.jsonl"
     succeeded = 0
     for u_i, uid in enumerate(shard_units, start=1):
@@ -529,8 +567,10 @@ def main() -> None:
             "peak_device": args.peak_device,
             "gat_node_thresh": args.gat_node_thresh,
         }
-        if args.no_isolate:
-            res = _extract_parquet_unit(uid, recs, **kw)
+        use_fast_inproc = args.no_isolate or (len(recs) <= 150 and gb <= 1.5)
+        if use_fast_inproc:
+            res = _extract_parquet_unit(uid, recs, peak_model=pre_peak_model, gat_model=pre_gat_model, **kw)
+            gc.collect()
         else:
             res = _run_unit_isolated(uid, recs, work_dir=work_dir, kwargs=kw)
 

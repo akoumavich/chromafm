@@ -132,51 +132,66 @@ def _extract_with_peak_and_gat(
     analyzer_id: int = 0,
     chrom_id: int = 0,
     polarity_id: int = 0,
+    num_threads: int = 4,
 ) -> tuple[list[ConsensusFeature], list[PseudospectrumGroup], dict[str, AuditEICOverlay]]:
     """Run ChromaFM-Peak (+ optional Cohort-MassGAT) and convert to full ConsensusFeatures & overlays."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from chromafm.peak_ssl.features import _resample_2d_linear
     from chromafm.peak_ssl.gat import refine_and_annotate_cohort_peaks
     from chromafm.peak_ssl.model import extract_peaks_from_cohort_tensors
 
     n_runs = len(warped_scan_rts)
     use_gat = gat_model is not None
     all_recs = []
-    # Process MassGrid tracks in bounded-RAM chunks for PeakNet inference + 32-pt EIC patch capture
+    # Process MassGrid tracks in bounded-RAM chunks for PeakNet inference + vectorized 32-pt EIC patch capture
     chunk_sz = 512
     rec_patches: list[np.ndarray] = []
-    rec_overlays: dict[int, AuditEICOverlay] = {}
     pad_sec = 1.5 * metrology.median_fwhm_sec
     row_by_tid = {row.track_id: row for row in grid}
+    n_thr = max(1, min(int(num_threads), 8))
+    mat_pool = ThreadPoolExecutor(max_workers=n_thr) if n_thr > 1 else None
 
-    for c_start in range(0, len(grid), chunk_sz):
-        c_rows = grid[c_start : c_start + chunk_sz]
-        tensors = [materialize_cohort_tensor_fast(row, warped_scan_rts, aligned_rt, metrology) for row in c_rows]
-        t_by_id = {t.track_id: t for t in tensors}
-        recs = extract_peaks_from_cohort_tensors(
-            peak_model,  # type: ignore[arg-type]
-            tensors,
-            metrology,
-            device=device,  # type: ignore[arg-type]
-            quality_thresh=0.22 if use_gat else 0.50,
-            mask_thresh=0.45,
-            apex_thresh=0.32 if use_gat else 0.35,
-            min_snr=2.0 if use_gat else 3.0,
-            analyzer_id=analyzer_id,
-            chrom_id=chrom_id,
-            polarity_id=polarity_id,
-            track_chunk_size=256,
-        )
-        for rec in recs:
-            ten = t_by_id.get(rec.track_id)
-            if ten is not None:
-                patch_grid = np.linspace(rec.start_rt_sec, rec.end_rt_sec, 32, dtype=np.float64)
-                patches = np.zeros((n_runs, 32), dtype=np.float32)
-                for s_i in range(n_runs):
-                    y = np.interp(patch_grid, aligned_rt, ten.intensities[s_i], left=0.0, right=0.0)
-                    patches[s_i] = np.maximum(y, 0.0).astype(np.float32)
-                rec_patches.append(patches)
+    try:
+        for c_start in range(0, len(grid), chunk_sz):
+            c_rows = grid[c_start : c_start + chunk_sz]
+            if mat_pool is not None and len(c_rows) >= 8:
+                tensors = list(
+                    mat_pool.map(lambda row: materialize_cohort_tensor_fast(row, warped_scan_rts, aligned_rt, metrology), c_rows)
+                )
             else:
-                rec_patches.append(np.zeros((n_runs, 32), dtype=np.float32))
-            all_recs.append(rec)
+                tensors = [materialize_cohort_tensor_fast(row, warped_scan_rts, aligned_rt, metrology) for row in c_rows]
+            t_by_id = {t.track_id: t for t in tensors}
+            recs = extract_peaks_from_cohort_tensors(
+                peak_model,  # type: ignore[arg-type]
+                tensors,
+                metrology,
+                device=device,  # type: ignore[arg-type]
+                quality_thresh=0.22 if use_gat else 0.50,
+                mask_thresh=0.45,
+                apex_thresh=0.32 if use_gat else 0.35,
+                min_snr=2.0 if use_gat else 3.0,
+                analyzer_id=analyzer_id,
+                chrom_id=chrom_id,
+                polarity_id=polarity_id,
+                track_chunk_size=256,
+                num_threads=n_thr,
+            )
+            for rec in recs:
+                ten = t_by_id.get(rec.track_id)
+                if ten is not None:
+                    patch_grid = np.linspace(rec.start_rt_sec, rec.end_rt_sec, 32, dtype=np.float64)
+                    patches = np.maximum(
+                        _resample_2d_linear(aligned_rt, ten.intensities, patch_grid, fill_value=0.0),
+                        0.0,
+                    ).astype(np.float32, copy=False)
+                    rec_patches.append(patches)
+                else:
+                    rec_patches.append(np.zeros((n_runs, 32), dtype=np.float32))
+                all_recs.append(rec)
+    finally:
+        if mat_pool is not None:
+            mat_pool.shutdown(wait=True)
 
     if not all_recs:
         return [], [], {}
@@ -463,6 +478,7 @@ def extract_study(
             gat_node_thresh=gat_node_thresh,
             keep_audit_overlays=keep_audit_overlays,
             max_overlay_features=max_overlay_features,
+            num_threads=n_workers,
         )
         timings["consensus"] = round(time.perf_counter() - t0, 3)
 
