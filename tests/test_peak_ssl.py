@@ -321,7 +321,13 @@ def test_pipeline_peak_gat_end_to_end_and_interactive_html_audit(tmp_path) -> No
         n_background_peaks=3,
         seed=77,
     )
+    torch.manual_seed(0)
     peak_m = ChromaFMPeakNet(ChromaFMPeakConfig(d_model=64, n_layers=2))
+    # Bias untrained random heads slightly positive so test deterministically decodes peaks on any PyTorch version
+    with torch.no_grad():
+        peak_m.mask_head[-1].bias.fill_(1.2)
+        peak_m.apex_head[-1].bias.fill_(0.8)
+        peak_m.quality_head[-1].bias.fill_(1.5)
     gat_m = CohortMassGATNet(CohortMassGATConfig())
 
     ext = extract_study(
