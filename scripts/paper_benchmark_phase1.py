@@ -212,23 +212,48 @@ def _list_ebi_hrefs(url: str) -> list[str]:
     return re.findall(r'href="([^"]+)"', body)
 
 
-def _fetch_mtbls733(dest_dir: Path, max_per_group: int = 5) -> list[Path]:
-    """Download MTBLS733 SA_1..SA_5 and SB_1..SB_5 centroided .mzML files from EBI MetaboLights HTTPS."""
+def _fetch_mtbls733(
+    dest_dir: Path,
+    *,
+    manifest_df: pd.DataFrame | None = None,
+    max_per_group: int = 5,
+) -> tuple[list[Path], str]:
+    """Fetch MTBLS733 SA/SB runs (checking S3 manifest first, then EBI .mzML/.mzXML), returning (paths, study_label)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
-    existing = sorted(dest_dir.glob("*.mzML")) + sorted(dest_dir.glob("*.mzML.gz"))
+    existing = sorted(
+        p for p in dest_dir.iterdir()
+        if p.is_file() and p.name.lower().endswith((".mzml", ".mzml.gz", ".mzxml", ".mzxml.gz"))
+    )
     if len(existing) >= 6:
-        return existing
+        return existing, "MTBLS733"
 
+    # 1. Check if MTBLS733 is already converted in our S3 Parquet manifest!
+    if manifest_df is not None and "unit_id" in manifest_df.columns:
+        m733 = manifest_df[manifest_df["unit_id"].astype(str).str.startswith("MTBLS733")]
+        if len(m733) >= 6:
+            name_col = next((c for c in ("run_id", "robust_key", "original_path") if c in m733.columns), None)
+            if name_col is not None:
+                sa_df = m733[m733[name_col].astype(str).str.contains(r"(?:^|[_/.-])sa[_-]?\d", case=False, regex=True)].head(max_per_group)
+                sb_df = m733[m733[name_col].astype(str).str.contains(r"(?:^|[_/.-])sb[_-]?\d", case=False, regex=True)].head(max_per_group)
+                sel = pd.concat([sa_df, sb_df], ignore_index=True) if (len(sa_df) >= 3 and len(sb_df) >= 3) else m733.head(2 * max_per_group)
+                uri_col = next((c for c in ("parquet_uri", "s3_uri", "parquet_path", "uri") if c in sel.columns), None)
+                if uri_col is not None:
+                    print(f"[mtbls733] Exporting {len(sel)} MTBLS733 runs directly from S3 Parquet manifest...", flush=True)
+                    paths = _export_manifest_rows_to_mzml(sel, dest_dir, uri_col=uri_col, io_workers=8)
+                    if len(paths) >= 6:
+                        return paths, "MTBLS733"
+
+    # 2. Scan EBI MetaboLights HTTPS for .mzML AND .mzXML files (depth <= 3)
     roots = [
         "https://ftp.ebi.ac.uk/pub/databases/metabolights/studies/public/MTBLS733/FILES/",
         "https://ftp.ebi.ac.uk/pub/databases/metabolights/studies/public/MTBLS733/",
     ]
     found: list[tuple[str, str]] = []
     visited: set[str] = set()
-    queue = list(roots)
+    queue: list[tuple[str, int]] = [(r, 0) for r in roots]
     while queue and not found:
-        cur = queue.pop(0)
-        if cur in visited:
+        cur, depth = queue.pop(0)
+        if cur in visited or depth > 3:
             continue
         visited.add(cur)
         for href in _list_ebi_hrefs(cur):
@@ -236,20 +261,19 @@ def _fetch_mtbls733(dest_dir: Path, max_per_group: int = 5) -> list[Path]:
                 continue
             low = href.lower()
             full = cur.rstrip("/") + "/" + href
-            if low.endswith((".mzml", ".mzml.gz")):
+            if low.endswith((".mzml", ".mzml.gz", ".mzxml", ".mzxml.gz")):
                 found.append((Path(href).name, full))
-            elif href.endswith("/") and any(k in low for k in ("files", "mzml", "derived", "raw", "qe", "sa", "sb", "pos")):
-                queue.append(full)
+            elif href.endswith("/") and depth < 3:
+                queue.append((full, depth + 1))
 
     if not found:
         raise RuntimeError(
-            "Could not locate .mzML files on EBI MetaboLights HTTPS for MTBLS733. "
-            "Pass --mtbls733-dir <local_dir> with SA/SB .mzML files if already downloaded."
+            "MTBLS733 on EBI MetaboLights contains vendor .raw files only (no open .mzML/.mzXML). "
+            "Pass --mtbls733-dir <local_dir> if converted, or let Pillar 1 fall back to an unseen 2-group cohort."
         )
 
     sa_files = sorted([f for f in found if re.search(r"(^|[_-])sa[_-]?\d", f[0], re.IGNORECASE)])
     sb_files = sorted([f for f in found if re.search(r"(^|[_-])sb[_-]?\d", f[0], re.IGNORECASE)])
-    # Prefer QE-HF / Orbitrap positive files if multiple instruments exist in MTBLS733
     qe_sa = [f for f in sa_files if "qe" in f[0].lower() or "orbitrap" in f[0].lower()]
     qe_sb = [f for f in sb_files if "qe" in f[0].lower() or "orbitrap" in f[0].lower()]
     if len(qe_sa) >= 3 and len(qe_sb) >= 3:
@@ -274,7 +298,99 @@ def _fetch_mtbls733(dest_dir: Path, max_per_group: int = 5) -> list[Path]:
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         paths = list(pool.map(_dl, selected))
-    return sorted(paths)
+    # Ensure all files are standardized .mzML (converts .mzXML losslessly if needed)
+    staged = stage_mzml_dir(dest_dir, dest_dir / "_mzml", strip_fractional_ts=True)
+    return sorted(staged.glob("*.mzML")), "MTBLS733"
+
+
+def _export_manifest_rows_to_mzml(
+    sel: pd.DataFrame,
+    dst_dir: Path,
+    *,
+    uri_col: str,
+    io_workers: int = 8,
+    group_prefixes: list[str] | None = None,
+) -> list[Path]:
+    """Download Parquet runs from S3 via boto3 BytesIO and write standardized .mzML files."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    import threading
+    _tls = threading.local()
+
+    def _get_s3():
+        if not hasattr(_tls, "client"):
+            _tls.client = boto3.client("s3")
+        return _tls.client
+
+    def _one(idx: int) -> Path | None:
+        row = sel.iloc[idx]
+        uri = str(row[uri_col])
+        raw_id = str(row.get("run_id", row.get("robust_key", f"r{idx:02d}")))
+        stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(raw_id).stem).strip("_")[:55]
+        if group_prefixes is not None:
+            stem = f"{group_prefixes[idx]}_{idx:02d}_{stem}"
+        out_p = dst_dir / f"{stem}.mzML"
+        if out_p.exists() and out_p.stat().st_size > 0:
+            return out_p
+        try:
+            if uri.startswith("s3://"):
+                bkt, key = _parse_s3_uri(uri)
+                body = _get_s3().get_object(Bucket=bkt, Key=key)["Body"].read()
+                run = read_parquet_run(io.BytesIO(body), run_id=stem, load_ms2=True)
+            else:
+                run = read_parquet_run(uri, run_id=stem, load_ms2=True)
+            run.run_id = stem
+            if run.start_timestamp is not None:
+                run.start_timestamp = run.start_timestamp.replace(microsecond=0)
+            write_mzml(run, out_p, compress=True)
+            return out_p
+        except Exception as exc:
+            print(f"  [export-warn] {uri}: {exc}", flush=True)
+            return None
+
+    with ThreadPoolExecutor(max_workers=io_workers) as pool:
+        res = list(pool.map(_one, range(len(sel))))
+    return [p for p in res if p is not None]
+
+
+def _select_unseen_2group_diff_unit(
+    df: pd.DataFrame,
+    seen_studies: set[str],
+    *,
+    dest_dir: Path,
+    max_per_group: int = 5,
+    io_workers: int = 8,
+) -> tuple[Path, str, list[int], list[int]]:
+    """Fallback Pillar 1: pick a strictly unseen 2-group biological cohort (e.g. Case vs Control) from manifest."""
+    sub = df.copy()
+    if "qc_pass" in sub.columns:
+        sub = sub[sub["qc_pass"].astype(bool)]
+    sub["study_root"] = sub["unit_id"].astype(str).str.split("__", n=1).str[0]
+    if seen_studies:
+        sub = sub[~sub["study_root"].isin(seen_studies)]
+    pheno_col = next((c for c in ("phenotype", "factor_value", "condition", "group", "sample_group") if c in sub.columns), None)
+    uri_col = next((c for c in ("parquet_uri", "s3_uri", "parquet_path", "uri") if c in sub.columns), None)
+    if pheno_col is None or uri_col is None:
+        raise RuntimeError("Manifest lacks phenotype/group column for 2-group fallback.")
+
+    role_col = "sample_role" if "sample_role" in sub.columns else "role"
+    for uid, g in sub.groupby("unit_id"):
+        if role_col in g.columns:
+            g = g[g[role_col].astype(str).str.lower() == "biological"]
+        vals = g[pheno_col].dropna().astype(str).str.strip()
+        vals = vals[(vals != "") & (~vals.str.lower().isin(("unknown", "na", "nan", "none")))]
+        vc = vals.value_counts()
+        good = [k for k, cnt in vc.items() if cnt >= max_per_group]
+        if len(good) >= 2:
+            g_a = g[g[pheno_col].astype(str).str.strip() == good[0]].head(max_per_group)
+            g_b = g[g[pheno_col].astype(str).str.strip() == good[1]].head(max_per_group)
+            sel = pd.concat([g_a, g_b], ignore_index=True)
+            prefixes = [f"SA_{i + 1}" for i in range(len(g_a))] + [f"SB_{i + 1}" for i in range(len(g_b))]
+            paths = _export_manifest_rows_to_mzml(sel, dest_dir, uri_col=uri_col, io_workers=io_workers, group_prefixes=prefixes)
+            if len(paths) >= 6:
+                sa_i = [i for i, p in enumerate(sorted(dest_dir.glob("*.mzML"))) if p.name.startswith("SA_")]
+                sb_i = [i for i, p in enumerate(sorted(dest_dir.glob("*.mzML"))) if p.name.startswith("SB_")]
+                return dest_dir, f"{uid} ({good[0]} vs {good[1]})", sa_i, sb_i
+    raise RuntimeError("No unseen 2-group biological cohort with >=5 replicates/group found in manifest.")
 
 
 def _select_unseen_diverse_units(
@@ -360,17 +476,36 @@ def _export_s3_unit_to_mzml(
     blk_df = df_unit[roles == "blank"].head(max_blank)
     sel = pd.concat([qc_df, bio_df, blk_df], ignore_index=True)
 
-    uri_col = next((c for c in ("s3_uri", "parquet_uri", "parquet_path", "uri") if c in sel.columns), None)
+    uri_col = next((c for c in ("parquet_uri", "s3_uri", "parquet_path", "uri") if c in sel.columns), None)
     if uri_col is None:
         raise RuntimeError(f"Manifest missing S3 parquet URI column (columns={list(sel.columns)})")
+
+    import threading
+    _tls = threading.local()
+
+    def _get_s3():
+        if not hasattr(_tls, "client"):
+            _tls.client = boto3.client("s3")
+        return _tls.client
 
     def _load_one(row_idx: int) -> tuple[int, MS1Run, str]:
         row = sel.iloc[row_idx]
         uri = str(row[uri_col])
         role_s = str(row[role_col]).lower() if role_col in sel.columns else "biological"
-        run = read_parquet_run(uri, load_ms2=True)
+        raw_id = str(row.get("run_id", row.get("robust_key", f"r{row_idx:02d}")))
+        r_enum = (
+            InjectionRole.POOLED_QC
+            if role_s == "pooled_qc"
+            else (InjectionRole.BLANK if role_s == "blank" else InjectionRole.BIOLOGICAL)
+        )
+        if uri.startswith("s3://"):
+            bkt, key = _parse_s3_uri(uri)
+            body = _get_s3().get_object(Bucket=bkt, Key=key)["Body"].read()
+            run = read_parquet_run(io.BytesIO(body), run_id=raw_id, load_ms2=True, role=r_enum)
+        else:
+            run = read_parquet_run(uri, run_id=raw_id, load_ms2=True, role=r_enum)
         # Ensure clean unique filesystem-safe run_id encoding role
-        stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", run.run_id).strip("_")[:60]
+        stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", Path(run.run_id).stem).strip("_")[:55]
         if role_s == "pooled_qc" and "qc" not in stem.lower():
             stem = f"QC_{row_idx:02d}_{stem}"
         elif role_s == "blank" and "blank" not in stem.lower():
@@ -378,6 +513,8 @@ def _export_s3_unit_to_mzml(
         else:
             stem = f"S{row_idx:02d}_{stem}"
         run.run_id = stem
+        if run.start_timestamp is not None:
+            run.start_timestamp = run.start_timestamp.replace(microsecond=0)
         out_p = dst_dir / f"{stem}.mzML"
         if not out_p.exists():
             write_mzml(run, out_p, compress=True)
@@ -395,7 +532,7 @@ def _export_s3_unit_to_mzml(
 
     # Estimate study FWHM & collect unique raw DDA-MS2 precursor triggers
     metro = estimate_study_metrology(runs)
-    fwhm_sec = float(metro.fwhm_sec)
+    fwhm_sec = float(metro.median_fwhm_sec)
     raw_trigs: list[tuple[float, float]] = []
     for run in runs:
         for sp in run.ms2_spectra:
@@ -530,7 +667,7 @@ def _inspect_mzml_dir_meta(mzml_dir: Path) -> tuple[list[str], float, float]:
         sample_ids.append(s)
     probe_runs = [read_mzml(p, load_ms2=False) for p in files[: min(4, len(files))]]
     rt_max = max((float(r.scan_rts_sec[-1]) for r in probe_runs if r.scan_rts_sec.size > 0), default=600.0)
-    fwhm = float(estimate_study_metrology(probe_runs).fwhm_sec) if probe_runs else 4.0
+    fwhm = float(estimate_study_metrology(probe_runs).median_fwhm_sec) if probe_runs else 4.0
     return sample_ids, rt_max, fwhm
 
 
@@ -608,6 +745,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     if p2:
         lines += ["## Pillar 2: Real-World Reproducibility, Serial Dilution & Multi-Platform Generalization", ""]
         for cname, cdata in p2.items():
+            if not isinstance(cdata, dict) or not cdata.get("tools"):
+                continue
             lines += [
                 f"### {cname} (`{cdata.get('analyzer', '')}`, `{cdata.get('polarity', '')}`, `{cdata.get('n_runs', 0)}` runs)",
                 "",
@@ -635,6 +774,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     if p3:
         lines += ["## Pillar 3: Non-Gaussian & Co-Eluting Isomer Ground-Truth Stress Test", ""]
         for sname, sdata in p3.items():
+            if not isinstance(sdata, dict) or not sdata.get("tools"):
+                continue
             lines += [
                 f"### {sname} (`{sdata.get('n_truth', 0)}` ground-truth analytes)",
                 "",
@@ -746,29 +887,55 @@ def main() -> None:
         (out_root / "paper_benchmark_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         (out_root / "paper_benchmark_summary.md").write_text(render_markdown_report(report), encoding="utf-8")
 
+    # Preload manifest once if needed by Pillar 1 or Pillar 2c
+    df_man_cache: pd.DataFrame | None = None
+    if any(p in pillars for p in ("mtbls733", "unseen_real")):
+        try:
+            df_man_cache = _read_parquet_uri(args.manifest)
+        except Exception as exc:
+            print(f"[paper-bench] Manifest preload warning: {exc}", flush=True)
+
     # ------------------------------------------------------------------
     # PILLAR 1: MTBLS733 (SA vs SB Standard Mixture & Differential FC)
     # ------------------------------------------------------------------
     if "mtbls733" in pillars:
-        print("\n=== [Pillar 1] MTBLS733 Standard Mixture & Differential Quantification ===", flush=True)
+        print("\n=== [Pillar 1] MTBLS733 / 2-Group Differential Quantification ===", flush=True)
         try:
+            p1_label = "MTBLS733"
             m_dir = Path(args.mtbls733_dir) if args.mtbls733_dir else (cache_dir / "MTBLS733_mzml")
+            sa_idxs: list[int] = []
+            sb_idxs: list[int] = []
             if not args.mtbls733_dir:
-                _fetch_mtbls733(m_dir)
+                try:
+                    paths, p1_label = _fetch_mtbls733(m_dir, manifest_df=df_man_cache)
+                    if paths:
+                        m_dir = paths[0].parent
+                except Exception as fetch_exc:
+                    print(f"  [Pillar 1] MTBLS733 fetch note: {fetch_exc}", flush=True)
+                    if df_man_cache is not None:
+                        m_dir, p1_label, sa_idxs, sb_idxs = _select_unseen_2group_diff_unit(
+                            df_man_cache, seen_ssl_studies, dest_dir=cache_dir / "Pillar1_2group_mzml", io_workers=args.workers
+                        )
+                        print(f"  [Pillar 1] Using strictly unseen 2-group biological cohort: {p1_label}", flush=True)
+                    else:
+                        raise
             sample_ids, rt_max, fwhm = _inspect_mzml_dir_meta(m_dir)
-            sa_idxs = [i for i, s in enumerate(sample_ids) if re.search(r"(^|[_-])sa[_-]?\d", s, re.IGNORECASE)]
-            sb_idxs = [i for i, s in enumerate(sample_ids) if re.search(r"(^|[_-])sb[_-]?\d", s, re.IGNORECASE)]
+            if not sa_idxs or not sb_idxs:
+                sa_idxs = [i for i, s in enumerate(sample_ids) if re.search(r"(^|[_-])sa[_-]?\d", s, re.IGNORECASE)]
+                sb_idxs = [i for i, s in enumerate(sample_ids) if re.search(r"(^|[_-])sb[_-]?\d", s, re.IGNORECASE)]
             if len(sa_idxs) < 2 or len(sb_idxs) < 2:
                 half = len(sample_ids) // 2
                 sa_idxs, sb_idxs = list(range(half)), list(range(half, len(sample_ids)))
 
             outs = _run_all_tools_on_dir(
-                m_dir, out_root / "work_mtbls733", "MTBLS733", sample_ids,
+                m_dir, out_root / "work_mtbls733", p1_label.split()[0], sample_ids,
                 polarity="positive", analyzer="orbitrap", chromatography="rp_c18",
                 expected_rt_max_sec=rt_max, **common_kw,
             )
             truth_rows = _load_mtbls733_truth_csv(args.mtbls733_truth_csv)
-            report["pillar1_mtbls733"] = score_mtbls733_benchmark(outs, sa_idxs, sb_idxs, truth_table=truth_rows)
+            p1_res = score_mtbls733_benchmark(outs, sa_idxs, sb_idxs, truth_table=truth_rows)
+            p1_res["dataset_label"] = p1_label
+            report["pillar1_mtbls733"] = p1_res
             _save_progress()
         except Exception as exc:
             print(f"[Pillar 1 ERROR] {exc}", flush=True)
@@ -868,7 +1035,7 @@ def main() -> None:
     if "unseen_real" in pillars and args.n_unseen_cohorts > 0:
         print(f"\n=== [Pillar 2c] {args.n_unseen_cohorts} Strictly Unseen Multi-Platform Real Cohorts ===", flush=True)
         try:
-            df_man = _read_parquet_uri(args.manifest)
+            df_man = df_man_cache if df_man_cache is not None else _read_parquet_uri(args.manifest)
             chosen = _select_unseen_diverse_units(df_man, seen_ssl_studies, max_units=args.n_unseen_cohorts, seed=args.seed)
             print(f"[unseen_real] Selected {len(chosen)} unseen cohorts: {[c['unit_id'] for c in chosen]}", flush=True)
             for cmeta in chosen:

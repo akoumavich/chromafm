@@ -736,9 +736,9 @@ def run_chromafm_competitor(
         n_compounds=n_cmpd or None,
         table_path=str(sub_out / "features.parquet"),
         extra={
-            "sigma_mz_ppm": round(float(res.metrology.sigma_mz_ppm_400), 3),
-            "fwhm_sec": round(float(res.metrology.fwhm_sec), 3),
-            "noise_mad": round(float(res.metrology.noise_mad), 1),
+            "sigma_mz_ppm": round(float(res.metrology.mass_error_ppm_median), 3),
+            "fwhm_sec": round(float(res.metrology.median_fwhm_sec), 3),
+            "noise_mad": round(float(res.metrology.noise_floor_mad), 1),
         },
     )
 
