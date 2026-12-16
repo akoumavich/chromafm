@@ -66,7 +66,9 @@ def plot_fig1_mtbls733(report: dict[str, Any], out_dir: Path) -> Path | None:
         return None
 
     ref_prefix = "gt" if any(f"gt_recall" in m for m in tools.values()) else "consensus"
-    fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.4))
+    ds_label = str(p1.get("dataset_label") or "MTBLS733")
+    short_ds = ds_label.split("__")[0]
+    fig, axes = plt.subplots(1, 3, figsize=(16.5, 4.6), constrained_layout=True)
 
     # Panel A: Recall, Diff Marker F1 & Clean Features
     ax = axes[0]
@@ -76,12 +78,13 @@ def plot_fig1_mtbls733(report: dict[str, Any], out_dir: Path) -> Path | None:
     f1s = [float(tools[t].get(f"{ref_prefix}_diff_f1") or 0.0) for t in t_names]
     w = 0.36
     ax.bar(x - w / 2, recalls, w, label="Reference Recall", color="#0072B2", alpha=0.9)
-    ax.bar(x + w / 2, f1s, w, label="Diff Marker F1", color="#009E73", alpha=0.9)
+    if any(v > 0 for v in f1s):
+        ax.bar(x + w / 2, f1s, w, label="Diff Marker F1", color="#009E73", alpha=0.9)
     ax.set_xticks(x)
     ax.set_xticklabels([_style(t)[0] for t in t_names], rotation=32, ha="right", fontsize=8)
     ax.set_ylim(0, 1.08)
     ax.set_ylabel("Score")
-    ax.set_title("A. MTBLS733 Recovery & Diff Marker F1")
+    ax.set_title(f"A. {short_ds} Consensus Recovery")
     ax.legend(fontsize=8)
     ax.grid(axis="y", alpha=0.25)
 
@@ -121,7 +124,7 @@ def plot_fig1_mtbls733(report: dict[str, Any], out_dir: Path) -> Path | None:
     ax.legend(fontsize=7.5, loc="lower right")
     ax.grid(alpha=0.25)
 
-    fig.suptitle("Figure 1: MTBLS733 Standard Mixture & Differential Quantification Benchmark", fontweight="bold", y=1.03)
+    fig.suptitle(f"Figure 1: 2-Group Differential Quantification Benchmark ({ds_label})", fontweight="bold", y=1.03)
     out_p = out_dir / "fig1_mtbls733_differential.png"
     fig.savefig(out_p)
     plt.close(fig)
@@ -141,7 +144,7 @@ def plot_fig2_real_qc(report: dict[str, Any], out_dir: Path) -> Path | None:
     if not all_tools:
         return None
 
-    fig, axes = plt.subplots(1, 3, figsize=(16.0, 4.6))
+    fig, axes = plt.subplots(1, 3, figsize=(17.2, 4.8), constrained_layout=True)
 
     # Panel A: Macro-averaged Pooled-QC CV ECDF across all real cohorts
     ax = axes[0]
@@ -174,7 +177,7 @@ def plot_fig2_real_qc(report: dict[str, Any], out_dir: Path) -> Path | None:
     # Panel B: Pairwise Matched-Peak CV (ChromaFM-Peak+GAT vs each competitor on exact shared peaks)
     ax = axes[1]
     ref_tool = "chromafm_peak_gat" if "chromafm_peak_gat" in all_tools else all_tools[0]
-    others = [t for t in all_tools if t != ref_tool and t != "chromafm_peak_gat_cpu"]
+    others = [t for t in all_tools if t not in (ref_tool, "chromafm_peak_gat_cpu", "chromafm_peak")]
     self_cvs: list[float] = []
     other_cvs: list[float] = []
     win_rates: list[float] = []

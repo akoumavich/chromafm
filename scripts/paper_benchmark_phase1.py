@@ -897,7 +897,17 @@ def main() -> None:
             return new_block
         merged = dict(existing)
         merged_tools = dict(existing.get("tools", {}))
-        merged_tools.update(new_block.get("tools", {}))
+        for tname, new_m in new_block.get("tools", {}).items():
+            old_m = merged_tools.get(tname)
+            if isinstance(old_m, dict) and isinstance(new_m, dict):
+                comb = dict(new_m)
+                # Preserve multi-tool consensus fields if single-tool merge didn't recompute them
+                for k, v in old_m.items():
+                    if k.startswith(("consensus_", "gt_")) and k not in comb:
+                        comb[k] = v
+                merged_tools[tname] = comb
+            else:
+                merged_tools[tname] = new_m
         merged["tools"] = merged_tools
         for pw_key in ("pairwise_matched_qc", "pairwise_matched_sa"):
             if new_block.get(pw_key):

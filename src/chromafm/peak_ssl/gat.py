@@ -448,8 +448,8 @@ def refine_and_annotate_cohort_peaks(
     for i, f in enumerate(features):
         if float(eff_node_probs[i]) >= node_thresh:
             continue
-        q_sc = float(getattr(f, "dqs", 0.0))
-        pres = float(getattr(f, "presence_fraction", 0.0))
+        q_sc = float(getattr(f, "quality_score", getattr(f, "dqs_score", getattr(f, "dqs", 0.0))))
+        pres = float(getattr(f, "presence_frac", getattr(f, "presence_fraction", 0.0)))
         snr = float(getattr(f, "snr", 0.0))
         if q_sc >= 0.85 and pres >= 0.50 and snr >= 6.0:
             eff_node_probs[i] = max(
