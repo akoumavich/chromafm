@@ -392,7 +392,15 @@ def _select_unseen_2group_diff_unit(
             if len(paths) >= 6:
                 sa_i = [i for i, p in enumerate(sorted(dest_dir.glob("*.mzML"))) if p.name.startswith("SA_")]
                 sb_i = [i for i, p in enumerate(sorted(dest_dir.glob("*.mzML"))) if p.name.startswith("SB_")]
-                return dest_dir, f"{uid} ({good[0]} vs {good[1]})", sa_i, sb_i
+                an = str(sel["mass_analyzer"].iloc[0] if "mass_analyzer" in sel.columns else "orbitrap").lower()
+                pol = str(sel["polarity"].iloc[0] if "polarity" in sel.columns else "positive").lower()
+                ch = str(sel["chromatography"].iloc[0] if "chromatography" in sel.columns else "rp_c18").lower()
+                meta = {
+                    "analyzer": "qtof" if "tof" in an else "orbitrap",
+                    "polarity": "negative" if pol.startswith("neg") else "positive",
+                    "chromatography": ch,
+                }
+                return dest_dir, f"{uid} ({good[0]} vs {good[1]})", sa_i, sb_i, meta
     raise RuntimeError("No unseen 2-group biological cohort with >=5 replicates/group found in manifest.")
 
 
@@ -620,12 +628,12 @@ def _run_all_tools_on_dir(
         elif t == "asari":
             out = run_asari_competitor(
                 mzml_dir, work_out_dir, polarity, sample_ids,
-                expected_rt_max_sec=expected_rt_max_sec, workers=1, timeout_sec=timeout_sec,
+                analyzer=analyzer, expected_rt_max_sec=expected_rt_max_sec, workers=1, timeout_sec=timeout_sec,
             )
         elif t == "masscube":
             out = run_masscube_competitor(
                 mzml_dir, work_out_dir, polarity, sample_ids,
-                expected_rt_max_sec=expected_rt_max_sec, timeout_sec=timeout_sec,
+                analyzer=analyzer, expected_rt_max_sec=expected_rt_max_sec, timeout_sec=timeout_sec,
             )
         elif t == "mzmine":
             out = run_mzmine_competitor(
@@ -831,6 +839,8 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--timeout-sec", type=int, default=900)
     parser.add_argument("--seed", type=int, default=777)
+    parser.add_argument("--merge-into", default=None, help="Existing paper_benchmark_report.json to merge newly run tools into.")
+    parser.add_argument("--only-qtof", action="store_true", help="When merging/re-running, only execute on Q-TOF cohorts.")
     parser.add_argument("--output-dir", default="/tmp/chromafm_phase1_paper_bench")
     parser.add_argument("--s3-upload-prefix", default=None)
     args = parser.parse_args()
@@ -858,19 +868,44 @@ def main() -> None:
     if leakage_detected:
         print("  [WARN] MTBLS733 found in SSL-pretraining studies! Recording leakage flag in report.", flush=True)
 
-    report: dict[str, Any] = {
-        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "pillars": pillars,
-        "tools_requested": tools,
-        "peak_model": args.peak_model,
-        "gat_model": args.gat_model,
-        "gat_node_thresh": args.gat_node_thresh,
-        "n_excluded_ssl_studies": len(seen_ssl_studies),
-        "leakage_detected": leakage_detected,
-        "pillar1_mtbls733": None,
-        "pillar2_real": {},
-        "pillar3_synthetic": {},
-    }
+    if args.merge_into and Path(args.merge_into).exists():
+        report = json.loads(Path(args.merge_into).read_text(encoding="utf-8"))
+        report["timestamp_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        prev_tools = list(report.get("tools_requested", []))
+        for t in tools:
+            if t not in prev_tools:
+                prev_tools.append(t)
+        report["tools_requested"] = prev_tools
+        print(f"[paper-bench] Merging new tool runs ({tools}) into {args.merge_into}", flush=True)
+    else:
+        report = {
+            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "pillars": pillars,
+            "tools_requested": tools,
+            "peak_model": args.peak_model,
+            "gat_model": args.gat_model,
+            "gat_node_thresh": args.gat_node_thresh,
+            "n_excluded_ssl_studies": len(seen_ssl_studies),
+            "leakage_detected": leakage_detected,
+            "pillar1_mtbls733": None,
+            "pillar2_real": {},
+            "pillar3_synthetic": {},
+        }
+
+    def _merge_cohort_block(existing: dict[str, Any] | None, new_block: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(existing, dict) or not existing.get("tools"):
+            return new_block
+        merged = dict(existing)
+        merged_tools = dict(existing.get("tools", {}))
+        merged_tools.update(new_block.get("tools", {}))
+        merged["tools"] = merged_tools
+        for pw_key in ("pairwise_matched_qc", "pairwise_matched_sa"):
+            if new_block.get(pw_key):
+                pw_m = dict(existing.get(pw_key, {}))
+                for ka, vb in new_block[pw_key].items():
+                    pw_m.setdefault(ka, {}).update(vb)
+                merged[pw_key] = pw_m
+        return merged
 
     common_kw = dict(
         tools=tools,
@@ -905,6 +940,7 @@ def main() -> None:
         print("\n=== [Pillar 1] MTBLS733 / 2-Group Differential Quantification ===", flush=True)
         try:
             p1_label = "MTBLS733"
+            p1_meta = {"analyzer": "orbitrap", "polarity": "positive", "chromatography": "rp_c18"}
             m_dir = Path(args.mtbls733_dir) if args.mtbls733_dir else (cache_dir / "MTBLS733_mzml")
             sa_idxs: list[int] = []
             sb_idxs: list[int] = []
@@ -916,39 +952,42 @@ def main() -> None:
                 except Exception as fetch_exc:
                     print(f"  [Pillar 1] MTBLS733 fetch note: {fetch_exc}", flush=True)
                     if df_man_cache is not None:
-                        m_dir, p1_label, sa_idxs, sb_idxs = _select_unseen_2group_diff_unit(
+                        m_dir, p1_label, sa_idxs, sb_idxs, p1_meta = _select_unseen_2group_diff_unit(
                             df_man_cache, seen_ssl_studies, dest_dir=cache_dir / "Pillar1_2group_mzml", io_workers=args.workers
                         )
-                        print(f"  [Pillar 1] Using strictly unseen 2-group biological cohort: {p1_label}", flush=True)
+                        print(f"  [Pillar 1] Using strictly unseen 2-group biological cohort: {p1_label} ({p1_meta['analyzer']})", flush=True)
                     else:
                         raise
-            sample_ids, rt_max, fwhm = _inspect_mzml_dir_meta(m_dir)
-            if not sa_idxs or not sb_idxs:
-                sa_idxs = [i for i, s in enumerate(sample_ids) if re.search(r"(^|[_-])sa[_-]?\d", s, re.IGNORECASE)]
-                sb_idxs = [i for i, s in enumerate(sample_ids) if re.search(r"(^|[_-])sb[_-]?\d", s, re.IGNORECASE)]
-            if len(sa_idxs) < 2 or len(sb_idxs) < 2:
-                half = len(sample_ids) // 2
-                sa_idxs, sb_idxs = list(range(half)), list(range(half, len(sample_ids)))
+            if not args.only_qtof or "tof" in p1_meta["analyzer"]:
+                sample_ids, rt_max, fwhm = _inspect_mzml_dir_meta(m_dir)
+                if not sa_idxs or not sb_idxs:
+                    sa_idxs = [i for i, s in enumerate(sample_ids) if re.search(r"(^|[_-])sa[_-]?\d", s, re.IGNORECASE)]
+                    sb_idxs = [i for i, s in enumerate(sample_ids) if re.search(r"(^|[_-])sb[_-]?\d", s, re.IGNORECASE)]
+                if len(sa_idxs) < 2 or len(sb_idxs) < 2:
+                    half = len(sample_ids) // 2
+                    sa_idxs, sb_idxs = list(range(half)), list(range(half, len(sample_ids)))
 
-            outs = _run_all_tools_on_dir(
-                m_dir, out_root / "work_mtbls733", p1_label.split()[0], sample_ids,
-                polarity="positive", analyzer="orbitrap", chromatography="rp_c18",
-                expected_rt_max_sec=rt_max, **common_kw,
-            )
-            truth_rows = _load_mtbls733_truth_csv(args.mtbls733_truth_csv)
-            p1_res = score_mtbls733_benchmark(outs, sa_idxs, sb_idxs, truth_table=truth_rows)
-            p1_res["dataset_label"] = p1_label
-            report["pillar1_mtbls733"] = p1_res
-            _save_progress()
+                outs = _run_all_tools_on_dir(
+                    m_dir, out_root / "work_mtbls733", p1_label.split()[0], sample_ids,
+                    polarity=p1_meta["polarity"], analyzer=p1_meta["analyzer"], chromatography=p1_meta["chromatography"],
+                    expected_rt_max_sec=rt_max, **common_kw,
+                )
+                truth_rows = _load_mtbls733_truth_csv(args.mtbls733_truth_csv)
+                p1_res = score_mtbls733_benchmark(outs, sa_idxs, sb_idxs, truth_table=truth_rows)
+                p1_res["dataset_label"] = p1_label
+                p1_res["analyzer"] = p1_meta["analyzer"]
+                report["pillar1_mtbls733"] = _merge_cohort_block(report.get("pillar1_mtbls733"), p1_res)
+                _save_progress()
         except Exception as exc:
             print(f"[Pillar 1 ERROR] {exc}", flush=True)
-            report["pillar1_mtbls733"] = {"status": "failed", "error": str(exc)}
+            if not report.get("pillar1_mtbls733"):
+                report["pillar1_mtbls733"] = {"status": "failed", "error": str(exc)}
             _save_progress()
 
     # ------------------------------------------------------------------
     # PILLAR 2a: MT02 Orbitrap HILIC+ (asari Home Benchmark)
     # ------------------------------------------------------------------
-    if "mt02" in pillars:
+    if "mt02" in pillars and not args.only_qtof:
         print("\n=== [Pillar 2a] MT02 Orbitrap HILIC+ Plasma QCs ===", flush=True)
         try:
             mt02_dir = Path(args.mt02_dir) if args.mt02_dir else (cache_dir / "MT02_mzml")
@@ -962,7 +1001,7 @@ def main() -> None:
                 expected_rt_max_sec=rt_max, **common_kw,
             )
             scored = {t: score_real_cohort(o, qc_idxs=qc_idxs, fwhm_sec=fwhm) for t, o in outs.items()}
-            report["pillar2_real"]["MT02_HILIC_POS"] = {
+            block = {
                 "analyzer": "orbitrap",
                 "polarity": "positive",
                 "chromatography": "hilic",
@@ -972,10 +1011,12 @@ def main() -> None:
                 "tools": scored,
                 "pairwise_matched_qc": compute_pairwise_matched_cv_matrix(outs, qc_idxs, fwhm_sec=fwhm),
             }
+            report["pillar2_real"]["MT02_HILIC_POS"] = _merge_cohort_block(report["pillar2_real"].get("MT02_HILIC_POS"), block)
             _save_progress()
         except Exception as exc:
             print(f"[Pillar 2a ERROR] {exc}", flush=True)
-            report["pillar2_real"]["MT02_HILIC_POS"] = {"status": "failed", "error": str(exc)}
+            if "MT02_HILIC_POS" not in report["pillar2_real"]:
+                report["pillar2_real"]["MT02_HILIC_POS"] = {"status": "failed", "error": str(exc)}
             _save_progress()
 
     # ------------------------------------------------------------------
@@ -1042,6 +1083,8 @@ def main() -> None:
             chosen = _select_unseen_diverse_units(df_man, seen_ssl_studies, max_units=args.n_unseen_cohorts, seed=args.seed)
             print(f"[unseen_real] Selected {len(chosen)} unseen cohorts: {[c['unit_id'] for c in chosen]}", flush=True)
             for cmeta in chosen:
+                if args.only_qtof and "tof" not in cmeta["analyzer"]:
+                    continue
                 uid = cmeta["unit_id"]
                 assert cmeta["study"] not in seen_ssl_studies, f"Leakage check failed for {uid}!"
                 u_dir = cache_dir / "unseen_mzml" / uid
@@ -1060,7 +1103,7 @@ def main() -> None:
                     )
                     for t, o in outs.items()
                 }
-                report["pillar2_real"][uid] = {
+                block = {
                     "analyzer": cmeta["analyzer"],
                     "polarity": cmeta["polarity"],
                     "chromatography": cmeta["chromatography"],
@@ -1071,6 +1114,7 @@ def main() -> None:
                     "tools": scored,
                     "pairwise_matched_qc": compute_pairwise_matched_cv_matrix(outs, qc_idxs, fwhm_sec=fwhm),
                 }
+                report["pillar2_real"][uid] = _merge_cohort_block(report["pillar2_real"].get(uid), block)
                 _save_progress()
         except Exception as exc:
             print(f"[Pillar 2c ERROR] {exc}", flush=True)
@@ -1083,6 +1127,8 @@ def main() -> None:
     if "synthetic" in pillars:
         print("\n=== [Pillar 3] Synthetic Non-Gaussian & Co-Eluting Isomer Stress Test ===", flush=True)
         for idx_s, (analyzer, sigma_ppm, seed_off) in enumerate([("orbitrap", 2.0, 0), ("qtof", 8.0, 100)]):
+            if args.only_qtof and analyzer != "qtof":
+                continue
             sname = f"Synthetic_{analyzer.upper()}"
             mzml_dir = cache_dir / f"synth_{analyzer}_mzml"
             if mzml_dir.exists():
@@ -1109,12 +1155,13 @@ def main() -> None:
                 polarity="positive", analyzer=analyzer, chromatography="hilic",
                 expected_rt_max_sec=240.0, **common_kw,
             )
-            report["pillar3_synthetic"][sname] = {
+            block = {
                 "analyzer": analyzer,
                 "n_runs": len(cohort.runs),
                 "n_truth": len(cohort.truths),
                 "tools": {t: score_synthetic_cohort(o, cohort) for t, o in outs.items()},
             }
+            report["pillar3_synthetic"][sname] = _merge_cohort_block(report["pillar3_synthetic"].get(sname), block)
             _save_progress()
 
     # Auto-generate publication figures if plotter script is present

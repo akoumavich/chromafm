@@ -751,14 +751,16 @@ def run_asari_competitor(
     polarity: str,
     sample_ids: list[str],
     *,
+    analyzer: str = "orbitrap",
     expected_rt_max_sec: float | None = None,
     workers: int = 1,
     timeout_sec: int = 900,
 ) -> CompetitorOutput:
-    """Run asari-metabolomics in an isolated monitored subprocess."""
+    """Run asari-metabolomics in an isolated monitored subprocess (with fair Q-TOF preset when analyzer=qtof)."""
     if shutil.which("asari") is None:
         return CompetitorOutput(tool="asari", status="not_installed", sample_ids=sample_ids)
     mode = "neg" if polarity.lower().startswith("neg") else "pos"
+    is_tof = "tof" in analyzer.lower()
     asari_out = out_dir / "asari_baseline"
     if asari_out.exists():
         shutil.rmtree(asari_out)
@@ -777,6 +779,27 @@ def run_asari_competitor(
         pass
 
     cmd = ["asari", "process", "-i", str(run_in), "-o", str(asari_out), "--mode", mode, "-c", str(max(1, workers))]
+    n_params = 1  # --mode
+    if is_tof:
+        # Fair documented asari Q-TOF settings (default 5 ppm / 100k height is Orbitrap-only)
+        try:
+            h_proc = subprocess.run(["asari", "process", "-h"], capture_output=True, text=True, timeout=10)
+            h_txt = (h_proc.stdout or "") + (h_proc.stderr or "")
+        except Exception:
+            h_txt = ""
+        if "--mass_accuracy" in h_txt:
+            cmd.extend(["--mass_accuracy", "20"])
+            n_params += 1
+        elif "--ppm" in h_txt:
+            cmd.extend(["--ppm", "20"])
+            n_params += 1
+        if "--min_peak_height" in h_txt:
+            cmd.extend(["--min_peak_height", "1000"])
+            n_params += 1
+        if "--min_intensity_threshold" in h_txt:
+            cmd.extend(["--min_intensity_threshold", "200"])
+            n_params += 1
+
     rc, wall, peak_rss, out, err = run_monitored_subprocess(cmd, timeout_sec=timeout_sec)
     if rc == -9:
         return CompetitorOutput(tool="asari", status="timeout", version=ver, wall_sec=round(wall, 2), peak_rss_mb=round(peak_rss, 1), error=err[-400:], sample_ids=sample_ids)
@@ -800,7 +823,7 @@ def run_asari_competitor(
         version=ver,
         wall_sec=round(wall, 2),
         peak_rss_mb=round(peak_rss, 1),
-        n_manual_params=1,  # --mode pos/neg
+        n_manual_params=n_params,
         mzs=mzs,
         rts_sec=rts,
         areas=areas,
@@ -816,10 +839,11 @@ def run_masscube_competitor(
     polarity: str,
     sample_ids: list[str],
     *,
+    analyzer: str = "orbitrap",
     expected_rt_max_sec: float | None = None,
     timeout_sec: int = 900,
 ) -> CompetitorOutput:
-    """Run MassCube in an isolated monitored subprocess (for true peak RSS & crash isolation)."""
+    """Run MassCube in an isolated monitored subprocess (with fair Q-TOF preset when analyzer=qtof)."""
     check = subprocess.run([sys.executable, "-c", "import masscube; print(getattr(masscube, '__version__', 'installed'))"], capture_output=True, text=True)
     if check.returncode != 0:
         return CompetitorOutput(tool="masscube", status="not_installed", sample_ids=sample_ids)
@@ -832,16 +856,45 @@ def run_masscube_competitor(
     stage_mzml_dir(input_dir, data_dir, strip_fractional_ts=True)
 
     ion_mode = "negative" if polarity.lower().startswith("neg") else "positive"
+    is_tof = "tof" in analyzer.lower()
     runner_code = (
-        "import sys\n"
+        "import inspect, sys\n"
         "from masscube.workflows import untargeted_metabolomics_workflow\n"
-        "d, mode = sys.argv[1], sys.argv[2]\n"
+        "d, mode, is_tof = sys.argv[1], sys.argv[2], sys.argv[3] == '1'\n"
+        "sig = inspect.signature(untargeted_metabolomics_workflow)\n"
+        "kw = {}\n"
+        "if 'ion_mode' in sig.parameters:\n"
+        "    kw['ion_mode'] = mode\n"
+        "if is_tof:\n"
+        "    for k in ('ms_type', 'instrument_type', 'instrument'):\n"
+        "        if k in sig.parameters:\n"
+        "            kw[k] = 'tof'\n"
+        "            break\n"
+        "    if 'int_tol' in sig.parameters:\n"
+        "        kw['int_tol'] = 1000\n"
+        "    if 'mz_tol_ms1' in sig.parameters:\n"
+        "        kw['mz_tol_ms1'] = 0.015\n"
+        "    if 'params' in sig.parameters:\n"
+        "        try:\n"
+        "            from masscube.params import Params\n"
+        "            p = Params()\n"
+        "            if hasattr(p, 'set_default'):\n"
+        "                p.set_default(ms_type='tof', ion_mode=mode)\n"
+        "            for attr, val in (('int_tol', 1000), ('mz_tol_ms1', 0.015), ('ms1_tol', 0.015)):\n"
+        "                if hasattr(p, attr):\n"
+        "                    setattr(p, attr, val)\n"
+        "            kw['params'] = p\n"
+        "        except Exception:\n"
+        "            pass\n"
         "try:\n"
-        "    untargeted_metabolomics_workflow(d, ion_mode=mode)\n"
+        "    untargeted_metabolomics_workflow(d, **kw)\n"
         "except TypeError:\n"
-        "    untargeted_metabolomics_workflow(d)\n"
+        "    try:\n"
+        "        untargeted_metabolomics_workflow(d, ion_mode=mode)\n"
+        "    except TypeError:\n"
+        "        untargeted_metabolomics_workflow(d)\n"
     )
-    cmd = [sys.executable, "-c", runner_code, str(mc_dir), ion_mode]
+    cmd = [sys.executable, "-c", runner_code, str(mc_dir), ion_mode, "1" if is_tof else "0"]
     rc, wall, peak_rss, out, err = run_monitored_subprocess(cmd, timeout_sec=timeout_sec)
     if rc == -9:
         return CompetitorOutput(tool="masscube", status="timeout", version=ver, wall_sec=round(wall, 2), peak_rss_mb=round(peak_rss, 1), error=err[-400:], sample_ids=sample_ids)
@@ -867,7 +920,7 @@ def run_masscube_competitor(
         version=ver,
         wall_sec=round(wall, 2),
         peak_rss_mb=round(peak_rss, 1),
-        n_manual_params=1,  # ion_mode
+        n_manual_params=2 if is_tof else 1,  # ion_mode (+ Q-TOF preset)
         mzs=mzs,
         rts_sec=rts,
         areas=areas,
@@ -875,6 +928,38 @@ def run_masscube_competitor(
         n_compounds=n_cmpd,
         table_path=str(table),
     )
+
+
+def _write_mzmine_fontconfig(dst_dir: Path) -> Path | None:
+    """Create a minimal fontconfig XML pointing at real .ttf directories (fixes JavaFX PrismFontLoader NPE)."""
+    font_dirs: list[Path] = []
+    for cand in (
+        Path.home() / "xcms_env" / "fonts",
+        Path.home() / "xcms_env" / "share" / "fonts",
+        Path("/opt/conda/fonts"),
+        Path("/opt/conda/share/fonts"),
+        Path("/usr/share/fonts"),
+    ):
+        if cand.exists() and any(cand.rglob("*.ttf")):
+            font_dirs.append(cand.resolve())
+    if not font_dirs:
+        return None
+    fc_cache = dst_dir / "_fc_cache"
+    fc_cache.mkdir(parents=True, exist_ok=True)
+    dir_tags = "\n".join(f"  <dir>{xml_escape(str(d))}</dir>" for d in font_dirs)
+    xml = (
+        '<?xml version="1.0"?>\n'
+        '<!DOCTYPE fontconfig SYSTEM "fonts.dtd">\n'
+        "<fontconfig>\n"
+        f"{dir_tags}\n"
+        f"  <cachedir>{xml_escape(str(fc_cache.resolve()))}</cachedir>\n"
+        '  <alias><family>sans-serif</family><prefer><family>DejaVu Sans</family></prefer></alias>\n'
+        '  <alias><family>monospace</family><prefer><family>DejaVu Sans Mono</family></prefer></alias>\n'
+        "</fontconfig>\n"
+    )
+    fc_path = dst_dir / "mzmine_fonts.conf"
+    fc_path.write_text(xml, encoding="utf-8")
+    return fc_path
 
 
 def run_mzmine_competitor(
@@ -912,17 +997,10 @@ def run_mzmine_competitor(
     java_flags = f"-Djava.awt.headless=true -Dprism.order=sw -XX:ActiveProcessorCount={max(1, workers)}"
     env["JAVA_OPTS"] = f"{env.get('JAVA_OPTS', '')} {java_flags}".strip()
     env["_JAVA_OPTIONS"] = f"{env.get('_JAVA_OPTIONS', '')} {java_flags}".strip()
-    # Provide fontconfig from local conda/xcms env if system container lacks fonts (prevents JavaFX PrismFontLoader NPE)
-    for fc_dir in (
-        Path.home() / "xcms_env" / "etc" / "fonts",
-        Path("/opt/conda/etc/fonts"),
-        Path("/etc/fonts"),
-    ):
-        fc_file = fc_dir / "fonts.conf"
-        if fc_file.exists():
-            env.setdefault("FONTCONFIG_PATH", str(fc_dir))
-            env.setdefault("FONTCONFIG_FILE", str(fc_file))
-            break
+    fc_path = _write_mzmine_fontconfig(mz_dir)
+    if fc_path is not None:
+        env["FONTCONFIG_FILE"] = str(fc_path.resolve())
+        env["FONTCONFIG_PATH"] = str(mz_dir.resolve())
     cmd = [str(bin_path), "--batch", str(batch_file)]
     if shutil.which("xvfb-run"):
         cmd = ["xvfb-run", "-a", *cmd]
