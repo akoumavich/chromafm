@@ -367,7 +367,10 @@ def _select_unseen_2group_diff_unit(
     sub["study_root"] = sub["unit_id"].astype(str).str.split("__", n=1).str[0]
     if seen_studies:
         sub = sub[~sub["study_root"].isin(seen_studies)]
-    pheno_col = next((c for c in ("phenotype", "factor_value", "condition", "group", "sample_group") if c in sub.columns), None)
+    pheno_col = next(
+        (c for c in ("phenotype_label", "disease", "phenotype", "factor_value", "condition", "group", "sample_group") if c in sub.columns),
+        None,
+    )
     uri_col = next((c for c in ("parquet_uri", "s3_uri", "parquet_path", "uri") if c in sub.columns), None)
     if pheno_col is None or uri_col is None:
         raise RuntimeError("Manifest lacks phenotype/group column for 2-group fallback.")

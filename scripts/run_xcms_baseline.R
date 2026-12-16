@@ -34,11 +34,11 @@ if (length(mzml_files) == 0) {
   stop(sprintf("No mzML/mzXML files found in %s", input_dir))
 }
 
-# Configure BiocParallel safely (SerialParam for 1 worker, MulticoreParam otherwise on Linux)
+# Configure BiocParallel safely: SnowParam avoids Linux fork()/mzR C++ mutex deadlocks!
 if (workers <= 1L || .Platform$OS.type == "windows") {
   register(SerialParam())
 } else {
-  register(MulticoreParam(workers = workers))
+  register(SnowParam(workers = workers, progressbar = FALSE))
 }
 
 sample_names <- sub("\\.(mzML|mzml|mzXML|mzxml)(\\.gz)?$", "", basename(mzml_files))
@@ -48,6 +48,7 @@ pd <- data.frame(
   stringsAsFactors = FALSE
 )
 
+cat(sprintf("[xcms] Reading %d mzML files...\n", length(mzml_files))); flush.console()
 raw_data <- readMSData(files = mzml_files, pdata = new("NAnnotatedDataFrame", pd),
                        mode = "onDisk", msLevel. = 1L)
 
@@ -74,10 +75,12 @@ if (grepl("tof|qtof", analyzer)) {
   bin_size <- 0.005
 }
 
+cat("[xcms] Running findChromPeaks (centWave)...\n"); flush.console()
 xdata <- findChromPeaks(raw_data, param = cwp)
 
 # RT alignment via obiwarp (with clean fallback if cohort has <3 runs or obiwarp fails)
 if (length(mzml_files) >= 3L) {
+  cat("[xcms] Running adjustRtime (obiwarp)...\n"); flush.console()
   xdata <- tryCatch(
     adjustRtime(xdata, param = ObiwarpParam(binSize = 0.6)),
     error = function(e) {
@@ -88,6 +91,7 @@ if (length(mzml_files) >= 3L) {
 }
 
 # Correspondence (PeakDensity) + gap-filling (ChromPeakAreaParam)
+cat("[xcms] Running groupChromPeaks + fillChromPeaks...\n"); flush.console()
 pdp <- PeakDensityParam(
   sampleGroups = pd$sample_group,
   minFraction = 0.1,

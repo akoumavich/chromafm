@@ -690,7 +690,8 @@ def run_chromafm_competitor(
             study_id=study_id,
             max_workers=workers,
             min_dqs=min_dqs,
-            chromatography=chromatography,
+            write_csv=False,
+            write_html=False,
             peak_model_path=use_peak,
             gat_model_path=use_gat,
             peak_device=device,
@@ -831,8 +832,9 @@ def run_masscube_competitor(
 
     ion_mode = "negative" if polarity.lower().startswith("neg") else "positive"
     runner_code = (
-        "import sys; from masscube.workflows import untargeted_metabolomics_workflow; "
-        "d, mode = sys.argv[1], sys.argv[2]; "
+        "import sys\n"
+        "from masscube.workflows import untargeted_metabolomics_workflow\n"
+        "d, mode = sys.argv[1], sys.argv[2]\n"
         "try:\n"
         "    untargeted_metabolomics_workflow(d, ion_mode=mode)\n"
         "except TypeError:\n"
@@ -906,8 +908,23 @@ def run_mzmine_competitor(
     batch_file.write_text(batch_xml, encoding="utf-8")
 
     env = os.environ.copy()
-    env.setdefault("JAVA_OPTS", f"-XX:ActiveProcessorCount={max(1, workers)}")
+    java_flags = f"-Djava.awt.headless=true -Dprism.order=sw -XX:ActiveProcessorCount={max(1, workers)}"
+    env["JAVA_OPTS"] = f"{env.get('JAVA_OPTS', '')} {java_flags}".strip()
+    env["_JAVA_OPTIONS"] = f"{env.get('_JAVA_OPTIONS', '')} {java_flags}".strip()
+    # Provide fontconfig from local conda/xcms env if system container lacks fonts (prevents JavaFX PrismFontLoader NPE)
+    for fc_dir in (
+        Path.home() / "xcms_env" / "etc" / "fonts",
+        Path("/opt/conda/etc/fonts"),
+        Path("/etc/fonts"),
+    ):
+        fc_file = fc_dir / "fonts.conf"
+        if fc_file.exists():
+            env.setdefault("FONTCONFIG_PATH", str(fc_dir))
+            env.setdefault("FONTCONFIG_FILE", str(fc_file))
+            break
     cmd = [str(bin_path), "--batch", str(batch_file)]
+    if shutil.which("xvfb-run"):
+        cmd = ["xvfb-run", "-a", *cmd]
     rc, wall, peak_rss, out, err = run_monitored_subprocess(cmd, timeout_sec=timeout_sec, env=env)
     ver = bin_path.parent.parent.name
     if rc == -9:
