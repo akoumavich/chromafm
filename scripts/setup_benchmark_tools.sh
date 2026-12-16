@@ -97,8 +97,9 @@ PY
 fi
 
 echo ""
-echo "=== [3/4] Bioconductor XCMS (isolated conda env: $ENVS_DIR/xcms) ==="
-XCMS_ENV="$ENVS_DIR/xcms"
+echo "=== [3/4] Bioconductor XCMS (isolated conda env on local EBS: $HOME/xcms_env) ==="
+# Note: AWS EFS breaks conda sysroot_linux-64 linking; local home EBS ($HOME/xcms_env) is persistent & 50x faster.
+XCMS_ENV="${XCMS_ENV:-$HOME/xcms_env}"
 if [ -x "$XCMS_ENV/bin/Rscript" ] && "$XCMS_ENV/bin/Rscript" -e "suppressPackageStartupMessages(library(xcms)); cat('xcms', as.character(packageVersion('xcms')), '\n')" >/dev/null 2>&1; then
   echo "  XCMS already installed: $("$XCMS_ENV/bin/Rscript" -e "cat(as.character(packageVersion('xcms')))")"
 else

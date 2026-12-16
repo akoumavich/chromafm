@@ -622,9 +622,13 @@ def discover_xcms_rscript(explicit: str | None = None) -> Path | None:
     if explicit:
         p = Path(explicit)
         return p if p.exists() else None
-    efs_r = Path.home() / "user-default-efs" / "envs" / "xcms" / "bin" / "Rscript"
-    if efs_r.exists():
-        return efs_r
+    for cand in (
+        Path.home() / "xcms_env" / "bin" / "Rscript",
+        Path("/tmp/xcms_env/bin/Rscript"),
+        Path.home() / "user-default-efs" / "envs" / "xcms" / "bin" / "Rscript",
+    ):
+        if cand.exists():
+            return cand
     w = shutil.which("Rscript")
     return Path(w) if w else None
 
