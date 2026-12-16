@@ -994,10 +994,20 @@ def run_mzmine_competitor(
     batch_file.write_text(batch_xml, encoding="utf-8")
 
     env = os.environ.copy()
-    java_flags = f"-Djava.awt.headless=true -Dprism.order=sw -XX:ActiveProcessorCount={max(1, workers)}"
+    fc_path = _write_mzmine_fontconfig(mz_dir)
+    font_dir_prop = ""
+    for cand_f in (
+        Path.home() / "xcms_env" / "fonts",
+        Path.home() / "xcms_env" / "share" / "fonts",
+        Path("/opt/conda/fonts"),
+        Path("/usr/share/fonts"),
+    ):
+        if cand_f.exists() and any(cand_f.rglob("*.ttf")):
+            font_dir_prop = f" -Dprism.fontdir={cand_f.resolve()}"
+            break
+    java_flags = f"-Djava.awt.headless=true -Dprism.order=sw{font_dir_prop} -XX:ActiveProcessorCount={max(1, workers)}"
     env["JAVA_OPTS"] = f"{env.get('JAVA_OPTS', '')} {java_flags}".strip()
     env["_JAVA_OPTIONS"] = f"{env.get('_JAVA_OPTIONS', '')} {java_flags}".strip()
-    fc_path = _write_mzmine_fontconfig(mz_dir)
     if fc_path is not None:
         env["FONTCONFIG_FILE"] = str(fc_path.resolve())
         env["FONTCONFIG_PATH"] = str(mz_dir.resolve())

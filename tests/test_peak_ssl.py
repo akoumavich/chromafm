@@ -399,5 +399,57 @@ def test_pipeline_peak_gat_end_to_end_and_interactive_html_audit(tmp_path) -> No
     assert "Plotly.newPlot" in html
 
 
+def test_gat_standalone_high_confidence_singleton_safeguard() -> None:
+    """High-confidence isolated singletons (dqs>=0.85, pres>=0.5, snr>=6) must not be dropped for degree 0."""
+    from types import SimpleNamespace
+
+    torch = pytest.importorskip("torch")
+    from chromafm.extractor.metrology import StudyMetrology
+    from chromafm.peak_ssl.gat import CohortMassGATConfig, CohortMassGATNet, refine_and_annotate_cohort_peaks
+
+    torch.manual_seed(0)
+    gat = CohortMassGATNet(CohortMassGATConfig()).eval()
+    with torch.no_grad():
+        gat.node_head.bias.fill_(-4.0)
+
+    prof = np.exp(-0.5 * ((np.linspace(-2, 2, 16)) ** 2)).astype(np.float32)
+    strong_singleton = SimpleNamespace(
+        feature_id="F1",
+        consensus_mz=300.1234,
+        apex_rt_sec=100.0,
+        rt_start_sec=95.0,
+        rt_end_sec=105.0,
+        dqs=0.95,
+        snr=40.0,
+        presence_fraction=0.90,
+        mz_consistency=0.95,
+        sample_areas=np.full(8, 50_000.0, dtype=np.float64),
+        consensus_profile=prof,
+        peak_embedding=np.zeros(64, dtype=np.float32),
+    )
+    noisy_blip = SimpleNamespace(
+        feature_id="F2",
+        consensus_mz=412.5678,
+        apex_rt_sec=140.0,
+        rt_start_sec=139.0,
+        rt_end_sec=141.0,
+        dqs=0.35,
+        snr=3.0,
+        presence_fraction=0.25,
+        mz_consistency=0.40,
+        sample_areas=np.array([100.0, 0.0, 0.0, 0.0, 80.0, 0.0, 0.0, 0.0], dtype=np.float64),
+        consensus_profile=prof,
+        peak_embedding=np.zeros(64, dtype=np.float32),
+    )
+    met = StudyMetrology(1.0, 2.0, 50.0, 4.0, 2.5, 0.5)
+    kept, probs, _, _ = refine_and_annotate_cohort_peaks(
+        gat, [strong_singleton, noisy_blip], met, node_thresh=0.35
+    )
+    assert 0 in kept, "High-confidence standalone singleton should be preserved"
+    assert 1 not in kept, "Low-confidence noisy blip should still be pruned"
+    assert probs[0] >= 0.35 and probs[1] < 0.35
+
+
+
 
 

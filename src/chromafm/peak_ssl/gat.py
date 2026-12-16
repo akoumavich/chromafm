@@ -440,16 +440,33 @@ def refine_and_annotate_cohort_peaks(
     )
     node_probs = torch.sigmoid(out.node_logits).float().cpu().numpy()
     edge_probs = torch.sigmoid(out.edge_logits).float().cpu().numpy()
-    kept_indices = [i for i in range(n) if float(node_probs[i]) >= node_thresh]
+
+    # Standalone high-confidence safeguard: Cohort-MassGAT should rescue borderline chemical
+    # partners and prune noisy/sporadic blips, never discard rock-solid isolated singletons
+    # solely because their 13C isotope or adduct fell below the MS1 noise floor.
+    eff_node_probs = node_probs.copy()
+    for i, f in enumerate(features):
+        if float(eff_node_probs[i]) >= node_thresh:
+            continue
+        q_sc = float(getattr(f, "dqs", 0.0))
+        pres = float(getattr(f, "presence_fraction", 0.0))
+        snr = float(getattr(f, "snr", 0.0))
+        if q_sc >= 0.85 and pres >= 0.50 and snr >= 6.0:
+            eff_node_probs[i] = max(
+                float(eff_node_probs[i]),
+                min(0.95, max(float(node_thresh) + 0.05, 0.85 * q_sc)),
+            )
+
+    kept_indices = [i for i in range(n) if float(eff_node_probs[i]) >= node_thresh]
     groups = annotate_pseudospectrum_graph(
         features,
         graph,
-        node_probs=node_probs,
+        node_probs=eff_node_probs,
         edge_probs=edge_probs,
         node_thresh=node_thresh,
         edge_thresh=edge_thresh,
     )
-    return kept_indices, node_probs, edge_probs, groups
+    return kept_indices, eff_node_probs, edge_probs, groups
 
 
 def generate_synthetic_cohort_graphs(
