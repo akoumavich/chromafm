@@ -710,18 +710,19 @@ def run_chromafm_competitor(
 
     res = ext.result
     feats = res.features
-    # Map extracted run_ids -> canonical sample_ids order
-    run_idx = {r.run_id: i for i, r in enumerate(res.runs)}
+    # Map extracted sample_ids -> canonical sample_ids order
+    run_idx = {sid: i for i, sid in enumerate(res.sample_ids)}
     order_map = [run_idx.get(sid, -1) for sid in sample_ids]
     n_f = len(feats)
     mzs = np.array([f.consensus_mz for f in feats], dtype=np.float64)
     rts = np.array([f.apex_rt_sec for f in feats], dtype=np.float64)
-    raw_areas = np.stack([f.sample_areas for f in feats], axis=1) if n_f > 0 else np.zeros((len(res.runs), 0))
+    raw_areas = np.stack([f.sample_areas for f in feats], axis=1) if n_f > 0 else np.zeros((len(res.sample_ids), 0))
     areas = np.zeros((len(sample_ids), n_f), dtype=np.float64)
     for out_i, src_i in enumerate(order_map):
         if src_i >= 0 and n_f > 0:
             areas[out_i] = np.maximum(raw_areas[src_i], 0.0)
 
+    metro = res.metrology or ext.metrology
     n_cmpd = len({f.compound_id for f in feats if getattr(f, "compound_id", None)}) if n_f > 0 else 0
     return CompetitorOutput(
         tool=label,
@@ -737,9 +738,9 @@ def run_chromafm_competitor(
         n_compounds=n_cmpd or None,
         table_path=str(sub_out / "features.parquet"),
         extra={
-            "sigma_mz_ppm": round(float(res.metrology.mass_error_ppm_median), 3),
-            "fwhm_sec": round(float(res.metrology.median_fwhm_sec), 3),
-            "noise_mad": round(float(res.metrology.noise_floor_mad), 1),
+            "sigma_mz_ppm": round(float(metro.mass_error_ppm_median), 3),
+            "fwhm_sec": round(float(metro.median_fwhm_sec), 3),
+            "noise_mad": round(float(metro.noise_floor_mad), 1),
         },
     )
 

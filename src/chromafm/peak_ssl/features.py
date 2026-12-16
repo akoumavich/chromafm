@@ -740,7 +740,8 @@ def generate_synthetic_eic_samples(
                 comp = amps[r_i] * p_r
                 sig_total[r_i] += comp
                 dmz_num[r_i] += comp * (mz_offset_k + rng.normal(0.0, sig_ppm * 0.45, size=window_len))
-                sample_true_areas[k_i, r_i] = float(np.trapezoid(comp, rt_sec))
+                _trapz = getattr(np, "trapezoid", getattr(np, "trapz", None))
+                sample_true_areas[k_i, r_i] = float(_trapz(comp, rt_sec))
 
             # Ground-truth consensus peak mask (>5% of peak height) & apex heatmap
             active_bins = np.flatnonzero(prof_ref >= 0.05)

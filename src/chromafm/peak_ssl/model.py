@@ -550,7 +550,8 @@ def decode_and_integrate_peaks(
                 pres_frac = float(np.mean(run_max > 0.0))
 
             rt_sub = rt_grid_sec[s_i : e_i + 1]
-            areas = np.trapezoid(sl_corr, rt_sub, axis=1).astype(np.float32)
+            _trapz = getattr(np, "trapezoid", getattr(np, "trapz", None))
+            areas = _trapz(sl_corr, rt_sub, axis=1).astype(np.float32)
             prof_sub = np.percentile(sl_corr, 90, axis=0) if n_runs >= 2 else sl_corr[0]
             p_mx = float(np.max(prof_sub))
             prof_norm = (prof_sub / p_mx).astype(np.float32) if p_mx > 0.0 else np.zeros_like(prof_sub, dtype=np.float32)

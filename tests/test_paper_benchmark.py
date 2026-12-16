@@ -237,3 +237,20 @@ def test_mtbls733_differential_and_figures(tmp_path: Path) -> None:
     assert len(figs) == 5
     for fp in figs:
         assert fp.exists() and fp.stat().st_size > 10_000
+
+
+def test_run_chromafm_competitor_end_to_end(tmp_path: Path) -> None:
+    from chromafm.benchmarks.competitors import run_chromafm_competitor
+    from chromafm.extractor.io import write_mzml
+
+    cohort = generate_synthetic_cohort(n_bio=3, n_qc=2, n_blank=1, n_background_peaks=4, seed=11)
+    mzml_dir = tmp_path / "mzml"
+    mzml_dir.mkdir()
+    for run in cohort.runs:
+        write_mzml(run, mzml_dir / f"{run.run_id}.mzML", compress=True)
+    sids = [r.run_id for r in cohort.runs]
+    out = run_chromafm_competitor(mzml_dir, tmp_path / "out", "TEST_SYN", sids, mode="physics", workers=1)
+    assert out.status == "ok", out.error
+    assert out.n_features > 0
+    assert out.areas.shape == (len(sids), out.n_features)
+    assert out.extra["fwhm_sec"] > 0.0
