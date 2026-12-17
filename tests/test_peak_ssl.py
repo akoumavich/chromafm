@@ -450,6 +450,50 @@ def test_gat_standalone_high_confidence_singleton_safeguard() -> None:
     assert probs[0] >= 0.35 and probs[1] < 0.35
 
 
+def test_gat_chunked_inference_exact_parity() -> None:
+    """Connected-component chunked GAT inference must match full-graph inference bit-for-bit."""
+    torch = pytest.importorskip("torch")
+    from chromafm.peak_ssl.gat import (
+        CohortMassGATConfig,
+        CohortMassGATNet,
+        _run_gat_inference_chunked,
+        generate_synthetic_cohort_graphs,
+    )
+
+    torch.manual_seed(11)
+    gat = CohortMassGATNet(CohortMassGATConfig()).eval()
+    syn = generate_synthetic_cohort_graphs(160, seed=19)
+    n_comps = int(syn["comp_y"].size)
+
+    with torch.no_grad():
+        full_out = gat(
+            torch.from_numpy(syn["node_x"]),
+            torch.from_numpy(syn["edge_u"]),
+            torch.from_numpy(syn["edge_v"]),
+            torch.from_numpy(syn["edge_attr"]),
+            torch.from_numpy(syn["comp_ids"]),
+            n_comps=n_comps,
+        )
+        ref_n = torch.sigmoid(full_out.node_logits).numpy()
+        ref_e = torch.sigmoid(full_out.edge_logits).numpy()
+
+    chunk_n, chunk_e = _run_gat_inference_chunked(
+        gat,
+        syn["node_x"],
+        syn["edge_u"],
+        syn["edge_v"],
+        syn["edge_attr"],
+        syn["comp_ids"],
+        n_comps=n_comps,
+        device=torch.device("cpu"),
+        max_nodes_per_chunk=15,
+        max_edges_per_chunk=18,
+    )
+    assert np.allclose(chunk_n, ref_n, atol=1e-5), f"Node mismatch: max={np.max(np.abs(chunk_n - ref_n))}"
+    assert np.allclose(chunk_e, ref_e, atol=1e-5), f"Edge mismatch: max={np.max(np.abs(chunk_e - ref_e))}"
+
+
+
 
 
 

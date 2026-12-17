@@ -409,6 +409,13 @@ def _extract_parquet_unit(
         return {"unit_id": unit_id, "status": "error", "error": f"{type(exc).__name__}: {exc}"}
     finally:
         shutil.rmtree(out_dir, ignore_errors=True)
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
 
 def _isolated_unit_worker(

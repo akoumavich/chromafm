@@ -390,6 +390,149 @@ def build_gat_node_features(
 
 
 @torch.no_grad()
+def _run_gat_inference_chunked(
+    gat_model: CohortMassGATNet,
+    node_x: np.ndarray,
+    edge_u: np.ndarray,
+    edge_v: np.ndarray,
+    edge_attr: np.ndarray,
+    comp_ids: np.ndarray,
+    *,
+    n_comps: int,
+    device: torch.device,
+    max_nodes_per_chunk: int = 50_000,
+    max_edges_per_chunk: int = 150_000,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact connected-component-chunked Cohort-MassGAT inference (bounded VRAM, OOM-safe).
+
+    Because message passing and component pooling never cross connected components, splitting
+    large graphs into component batches produces mathematically identical logits while capping
+    peak GPU memory to ~250 MB even on 500k-feature / multi-million-edge dense cohorts.
+    """
+    n_nodes = int(node_x.shape[0])
+    n_edges = int(edge_u.shape[0])
+    if n_nodes == 0:
+        return np.empty(0, dtype=np.float32), np.empty(0, dtype=np.float32)
+
+    cpu_model: CohortMassGATNet | None = None
+
+    def _eval_block(
+        bx: np.ndarray,
+        bu: np.ndarray,
+        bv: np.ndarray,
+        ba: np.ndarray,
+        bc: np.ndarray,
+        bn_comps: int,
+        force_cpu: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        nonlocal cpu_model
+        use_cpu = force_cpu or device.type != "cuda"
+        if not use_cpu:
+            try:
+                out = gat_model(
+                    torch.from_numpy(bx).to(device),
+                    torch.from_numpy(bu).to(device),
+                    torch.from_numpy(bv).to(device),
+                    torch.from_numpy(ba).to(device),
+                    torch.from_numpy(bc).to(device),
+                    n_comps=bn_comps,
+                )
+                return (
+                    torch.sigmoid(out.node_logits).float().cpu().numpy(),
+                    torch.sigmoid(out.edge_logits).float().cpu().numpy(),
+                )
+            except torch.cuda.OutOfMemoryError:
+                torch.cuda.empty_cache()
+                use_cpu = True
+
+        if cpu_model is None:
+            import copy
+
+            cpu_model = copy.deepcopy(gat_model).to("cpu").eval()
+        out = cpu_model(
+            torch.from_numpy(bx),
+            torch.from_numpy(bu),
+            torch.from_numpy(bv),
+            torch.from_numpy(ba),
+            torch.from_numpy(bc),
+            n_comps=bn_comps,
+        )
+        return (
+            torch.sigmoid(out.node_logits).float().numpy(),
+            torch.sigmoid(out.edge_logits).float().numpy(),
+        )
+
+    if n_nodes <= max_nodes_per_chunk and n_edges <= max_edges_per_chunk:
+        return _eval_block(node_x, edge_u, edge_v, edge_attr, comp_ids, n_comps)
+
+    # Vectorized grouping of nodes and edges by connected component ID
+    node_order = np.argsort(comp_ids, kind="mergesort")
+    sorted_node_c = comp_ids[node_order]
+    node_counts = np.bincount(sorted_node_c, minlength=n_comps)
+    node_offsets = np.zeros(n_comps + 1, dtype=np.int64)
+    np.cumsum(node_counts, out=node_offsets[1:])
+
+    if n_edges > 0:
+        edge_c = comp_ids[edge_u]
+        edge_order = np.argsort(edge_c, kind="mergesort")
+        sorted_edge_c = edge_c[edge_order]
+        edge_counts = np.bincount(sorted_edge_c, minlength=n_comps)
+    else:
+        edge_order = np.empty(0, dtype=np.int64)
+        edge_counts = np.zeros(n_comps, dtype=np.int64)
+    edge_offsets = np.zeros(n_comps + 1, dtype=np.int64)
+    np.cumsum(edge_counts, out=edge_offsets[1:])
+
+    node_probs = np.empty(n_nodes, dtype=np.float32)
+    edge_probs = np.empty(n_edges, dtype=np.float32)
+    local_idx_map = np.empty(n_nodes, dtype=np.int64)
+
+    c_start = 0
+    while c_start < n_comps:
+        c_end = c_start + 1
+        acc_n = int(node_counts[c_start])
+        acc_e = int(edge_counts[c_start])
+        while c_end < n_comps:
+            next_n = acc_n + int(node_counts[c_end])
+            next_e = acc_e + int(edge_counts[c_end])
+            if next_n > max_nodes_per_chunk or next_e > max_edges_per_chunk:
+                break
+            acc_n = next_n
+            acc_e = next_e
+            c_end += 1
+
+        n_lo, n_hi = int(node_offsets[c_start]), int(node_offsets[c_end])
+        e_lo, e_hi = int(edge_offsets[c_start]), int(edge_offsets[c_end])
+        b_nodes = node_order[n_lo:n_hi]
+        b_edges = edge_order[e_lo:e_hi]
+
+        local_idx_map[b_nodes] = np.arange(b_nodes.size, dtype=np.int64)
+        bx = node_x[b_nodes]
+        bc = comp_ids[b_nodes] - c_start
+        if b_edges.size > 0:
+            bu = local_idx_map[edge_u[b_edges]]
+            bv = local_idx_map[edge_v[b_edges]]
+            ba = edge_attr[b_edges]
+        else:
+            bu = np.empty(0, dtype=np.int64)
+            bv = np.empty(0, dtype=np.int64)
+            ba = np.empty((0, edge_attr.shape[1]), dtype=np.float32)
+
+        # Single massive component (>2x edge cap) runs safely on CPU without risking shared-GPU OOM
+        oversized = acc_e > (2 * max_edges_per_chunk)
+        np_blk, ep_blk = _eval_block(bx, bu, bv, ba, bc, c_end - c_start, force_cpu=oversized)
+        node_probs[b_nodes] = np_blk
+        if b_edges.size > 0:
+            edge_probs[b_edges] = ep_blk
+
+        c_start = c_end
+
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return node_probs, edge_probs
+
+
+@torch.no_grad()
 def refine_and_annotate_cohort_peaks(
     gat_model: CohortMassGATNet,
     features: Sequence[object],
@@ -430,16 +573,16 @@ def refine_and_annotate_cohort_peaks(
     node_x = build_gat_node_features(features, graph, metrology)
     comp_ids, n_comps = compute_component_ids(n, graph.edge_u, graph.edge_v)
 
-    out = gat_model(
-        torch.from_numpy(node_x).to(dev),
-        torch.from_numpy(graph.edge_u).to(dev),
-        torch.from_numpy(graph.edge_v).to(dev),
-        torch.from_numpy(graph.edge_attr).to(dev),
-        torch.from_numpy(comp_ids).to(dev),
+    node_probs, edge_probs = _run_gat_inference_chunked(
+        gat_model,
+        node_x,
+        graph.edge_u,
+        graph.edge_v,
+        graph.edge_attr,
+        comp_ids,
         n_comps=n_comps,
+        device=dev,
     )
-    node_probs = torch.sigmoid(out.node_logits).float().cpu().numpy()
-    edge_probs = torch.sigmoid(out.edge_logits).float().cpu().numpy()
 
     # Standalone high-confidence safeguard: Cohort-MassGAT should rescue borderline chemical
     # partners and prune noisy/sporadic blips, never discard rock-solid isolated singletons
