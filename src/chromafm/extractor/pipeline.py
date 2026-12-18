@@ -174,21 +174,23 @@ def _extract_with_peak_and_gat(
                 analyzer_id=analyzer_id,
                 chrom_id=chrom_id,
                 polarity_id=polarity_id,
-                track_chunk_size=256,
+                track_chunk_size=chunk_sz,
                 num_threads=n_thr,
+                executor=mat_pool,
             )
-            for rec in recs:
+
+            def _build_patch(rec):
                 ten = t_by_id.get(rec.track_id)
-                if ten is not None:
-                    patch_grid = np.linspace(rec.start_rt_sec, rec.end_rt_sec, 32, dtype=np.float64)
-                    patches = np.maximum(
-                        _resample_2d_linear(aligned_rt, ten.intensities, patch_grid, fill_value=0.0),
-                        0.0,
-                    ).astype(np.float32, copy=False)
-                    rec_patches.append(patches)
-                else:
-                    rec_patches.append(np.zeros((n_runs, 32), dtype=np.float32))
-                all_recs.append(rec)
+                if ten is None:
+                    return np.zeros((n_runs, 32), dtype=np.float32)
+                patch_grid = np.linspace(rec.start_rt_sec, rec.end_rt_sec, 32, dtype=np.float64)
+                return _resample_2d_linear(aligned_rt, ten.intensities, patch_grid, fill_value=0.0, clamp_nonneg=True)
+
+            if mat_pool is not None and len(recs) >= 32:
+                rec_patches.extend(mat_pool.map(_build_patch, recs))
+            else:
+                rec_patches.extend(_build_patch(rec) for rec in recs)
+            all_recs.extend(recs)
     finally:
         if mat_pool is not None:
             mat_pool.shutdown(wait=True)

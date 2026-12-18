@@ -25,6 +25,20 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+try:
+    from numba import njit as _numba_njit
+
+    _HAS_NUMBA = True
+except Exception:  # pragma: no cover
+    _HAS_NUMBA = False
+
+    def _numba_njit(*_args, **_kwargs):
+        def _wrap(fn):
+            return fn
+
+        return _wrap
+
+
 from chromafm.peak_ssl.features import EIC_N_CHANNELS, EIC_WINDOW_LEN, METROLOGY_DIM
 
 
@@ -402,6 +416,185 @@ def peak_finetune_loss(
     return total, stats
 
 
+@_numba_njit(nogil=True, cache=True)
+def _compute_window_bg_numba(x_raw: np.ndarray, active: np.ndarray) -> np.ndarray:
+    """Compute per-run window background (P25 over inactive bins or P10 overall) using nonzero-only sort."""
+    n_runs, l_win = x_raw.shape
+    bg_idx = np.empty(l_win, dtype=np.int64)
+    n_bg = 0
+    for j in range(l_win):
+        if not active[j]:
+            bg_idx[n_bg] = j
+            n_bg += 1
+
+    use_bg = n_bg >= 4
+    m = n_bg if use_bg else l_win
+    q = 0.25 if use_bg else 0.10
+    pos = q * (m - 1)
+    p_lo = int(pos)
+    p_hi = min(p_lo + 1, m - 1)
+    p_frac = pos - p_lo
+
+    win_bg = np.zeros(n_runs, dtype=np.float64)
+    buf = np.empty(m, dtype=np.float64)
+    for i in range(n_runs):
+        nz = 0
+        if use_bg:
+            for k in range(n_bg):
+                v = float(x_raw[i, bg_idx[k]])
+                if np.isfinite(v) and v > 0.0:
+                    buf[nz] = v
+                    nz += 1
+        else:
+            for j in range(l_win):
+                v = float(x_raw[i, j])
+                if np.isfinite(v) and v > 0.0:
+                    buf[nz] = v
+                    nz += 1
+        if nz == 0:
+            continue
+        n_zeros = m - nz
+        if p_hi < n_zeros:
+            continue
+        sub = buf[:nz]
+        sub.sort()
+        v_lo = 0.0 if p_lo < n_zeros else sub[p_lo - n_zeros]
+        v_hi = sub[p_hi - n_zeros]
+        win_bg[i] = v_lo + p_frac * (v_hi - v_lo)
+    return win_bg
+
+
+@_numba_njit(nogil=True, cache=True)
+def _integrate_peak_slice_numba(
+    x_raw: np.ndarray,
+    s_i: int,
+    e_i: int,
+    win_bg: np.ndarray,
+    rt_sub: np.ndarray,
+    noise_floor_val: float,
+    min_snr: float,
+    min_runs_present: int,
+) -> tuple[bool, float, float, np.ndarray, np.ndarray]:
+    """GIL-free baseline-capped physics gate, trapezoidal integration, and P90 profile extraction."""
+    n_runs = x_raw.shape[0]
+    w_len = e_i - s_i + 1
+    run_max = np.zeros(n_runs, dtype=np.float64)
+    bg_caps = np.zeros(n_runs, dtype=np.float64)
+
+    # Pass 1: per-run apex & capped baseline (<= 10% of run apex)
+    for i in range(n_runs):
+        rmax = 0.0
+        for k in range(w_len):
+            v = float(x_raw[i, s_i + k])
+            if np.isfinite(v) and v > rmax:
+                rmax = v
+        bc = win_bg[i]
+        cap = 0.10 * rmax
+        if bc > cap:
+            bc = cap
+        bg_caps[i] = bc
+        corr_max = rmax - bc
+        run_max[i] = corr_max if corr_max > 0.0 else 0.0
+
+    # Exact P90 of run_max using nonzero-only sort
+    buf = np.empty(n_runs, dtype=np.float64)
+    nz = 0
+    for i in range(n_runs):
+        v = run_max[i]
+        if v > 0.0:
+            buf[nz] = v
+            nz += 1
+    if n_runs == 1:
+        p90_h = run_max[0]
+    elif nz == 0:
+        p90_h = 0.0
+    else:
+        sub = buf[:nz]
+        sub.sort()
+        n_zeros = n_runs - nz
+        pos = 0.9 * (n_runs - 1)
+        p_lo = int(pos)
+        p_hi = min(p_lo + 1, n_runs - 1)
+        p_frac = pos - p_lo
+        v_lo = 0.0 if p_lo < n_zeros else sub[p_lo - n_zeros]
+        v_hi = 0.0 if p_hi < n_zeros else sub[p_hi - n_zeros]
+        p90_h = v_lo + p_frac * (v_hi - v_lo)
+
+    if noise_floor_val > 0.0:
+        thr2 = 2.0 * noise_floor_val
+        n_pres = 0
+        for i in range(n_runs):
+            if run_max[i] >= thr2:
+                n_pres += 1
+        if p90_h < min_snr * noise_floor_val or n_pres < min_runs_present:
+            return False, 0.0, 0.0, np.empty(0, dtype=np.float32), np.empty(0, dtype=np.float32)
+        snr_val = p90_h / noise_floor_val
+        pres_frac = float(n_pres) / float(max(n_runs, 1))
+    else:
+        snr_val = p90_h
+        pres_frac = float(nz) / float(max(n_runs, 1))
+
+    # Pass 2: exact trapezoidal area integration in float64 -> float32
+    areas = np.zeros(n_runs, dtype=np.float32)
+    for i in range(n_runs):
+        if run_max[i] <= 0.0:
+            continue
+        bc = bg_caps[i]
+        v0 = float(x_raw[i, s_i])
+        prev = (v0 - bc) if (np.isfinite(v0) and v0 > bc) else 0.0
+        acc = 0.0
+        for k in range(1, w_len):
+            vk = float(x_raw[i, s_i + k])
+            cur = (vk - bc) if (np.isfinite(vk) and vk > bc) else 0.0
+            acc += 0.5 * (prev + cur) * (rt_sub[k] - rt_sub[k - 1])
+            prev = cur
+        areas[i] = np.float32(acc)
+
+    # Pass 3: exact P90 normalized consensus profile across runs
+    prof_sub = np.zeros(w_len, dtype=np.float64)
+    p_mx = 0.0
+    pos = 0.9 * (n_runs - 1) if n_runs >= 2 else 0.0
+    p_lo = int(pos)
+    p_hi = min(p_lo + 1, n_runs - 1)
+    p_frac = pos - p_lo
+    for k in range(w_len):
+        if n_runs == 1:
+            vk = float(x_raw[0, s_i + k])
+            val = (vk - bg_caps[0]) if (np.isfinite(vk) and vk > bg_caps[0]) else 0.0
+        else:
+            knz = 0
+            for i in range(n_runs):
+                if run_max[i] <= 0.0:
+                    continue
+                vk = float(x_raw[i, s_i + k])
+                c = vk - bg_caps[i]
+                if np.isfinite(c) and c > 0.0:
+                    buf[knz] = c
+                    knz += 1
+            if knz == 0:
+                val = 0.0
+            else:
+                n_zeros = n_runs - knz
+                if p_hi < n_zeros:
+                    val = 0.0
+                else:
+                    sub = buf[:knz]
+                    sub.sort()
+                    v_lo = 0.0 if p_lo < n_zeros else sub[p_lo - n_zeros]
+                    v_hi = sub[p_hi - n_zeros]
+                    val = v_lo + p_frac * (v_hi - v_lo)
+        prof_sub[k] = val
+        if val > p_mx:
+            p_mx = val
+
+    prof_norm = np.zeros(w_len, dtype=np.float32)
+    if p_mx > 0.0:
+        inv_mx = 1.0 / p_mx
+        for k in range(w_len):
+            prof_norm[k] = np.float32(prof_sub[k] * inv_mx)
+    return True, snr_val, pres_frac, areas, prof_norm
+
+
 def decode_and_integrate_peaks(
     peak_prob: np.ndarray,
     apex_prob: np.ndarray,
@@ -417,6 +610,7 @@ def decode_and_integrate_peaks(
     noise_floor: float | None = None,
     min_snr: float = 3.0,
     min_runs_present: int = 1,
+    precomputed_p90: np.ndarray | None = None,
 ) -> list[DecodedPeak]:
     """Decode dense ChromaFM-Peak probabilities into non-Gaussian consensus peaks & exact physics areas.
 
@@ -451,18 +645,31 @@ def decode_and_integrate_peaks(
     if not regions:
         return []
 
-    x_raw = np.maximum(np.nan_to_num(raw_intensities, nan=0.0, posinf=0.0, neginf=0.0), 0.0).astype(np.float64)
-    n_runs = x_raw.shape[0]
-    consensus_eic = np.percentile(x_raw, 90, axis=0) if n_runs >= 2 else x_raw[0]
-
-    # Low-variance window background estimate from inactive bins outside predicted peaks
-    bg_mask = ~active
-    if int(np.sum(bg_mask)) >= 4:
-        win_bg = np.percentile(x_raw[:, bg_mask], 25, axis=1)
+    n_runs = raw_intensities.shape[0]
+    if _HAS_NUMBA:
+        x_f32 = np.ascontiguousarray(raw_intensities, dtype=np.float32)
+        if precomputed_p90 is not None and precomputed_p90.size == l_win:
+            consensus_eic = precomputed_p90
+        else:
+            x_clean = np.maximum(np.nan_to_num(x_f32, nan=0.0, posinf=0.0, neginf=0.0), 0.0)
+            consensus_eic = np.percentile(x_clean, 90, axis=0) if n_runs >= 2 else x_clean[0]
+        win_bg = _compute_window_bg_numba(x_f32, active)
     else:
-        win_bg = np.percentile(x_raw, 10, axis=1)
+        x_raw = np.maximum(np.nan_to_num(raw_intensities, nan=0.0, posinf=0.0, neginf=0.0), 0.0).astype(np.float64)
+        if precomputed_p90 is not None and precomputed_p90.size == l_win:
+            consensus_eic = precomputed_p90
+        else:
+            consensus_eic = np.percentile(x_raw, 90, axis=0) if n_runs >= 2 else x_raw[0]
+        bg_mask = ~active
+        if int(np.sum(bg_mask)) >= 4:
+            win_bg = np.percentile(x_raw[:, bg_mask], 25, axis=1)
+        else:
+            win_bg = np.percentile(x_raw, 10, axis=1)
 
     decoded: list[DecodedPeak] = []
+    nf_val = float(noise_floor) if (noise_floor is not None and noise_floor > 0.0) else -1.0
+    min_pres_i = max(1, int(min_runs_present))
+
     for reg_st, reg_en in regions:
         # Detect local maxima in apex_prob inside this active region (greedy NMS by confidence)
         cand_apexes: list[tuple[float, int]] = []
@@ -530,31 +737,43 @@ def decode_and_integrate_peaks(
             if e_i - s_i + 1 < 2:
                 continue
 
-            sl_raw = x_raw[:, s_i : e_i + 1]
-            raw_max = np.max(sl_raw, axis=1)
-            # Cap baseline at 10% of each run's peak apex so solvent bleed is removed without chopping peaks
-            bg_cap = np.minimum(win_bg, 0.10 * raw_max)[:, None]
-            sl_corr = np.maximum(sl_raw - bg_cap, 0.0)
-            run_max = np.max(sl_corr, axis=1)
-
-            # Per-peak physics validity gate (prevents single-run spikes / SNR<3 bumps inside a real window!)
-            p90_h = float(np.percentile(run_max, 90)) if n_runs >= 2 else float(run_max[0])
-            if noise_floor is not None and noise_floor > 0.0:
-                n_pres = int(np.sum(run_max >= 2.0 * noise_floor))
-                if p90_h < min_snr * noise_floor or n_pres < max(1, int(min_runs_present)):
-                    continue
-                snr_val = float(p90_h / noise_floor)
-                pres_frac = float(n_pres / max(n_runs, 1))
-            else:
-                snr_val = float(p90_h)
-                pres_frac = float(np.mean(run_max > 0.0))
-
             rt_sub = rt_grid_sec[s_i : e_i + 1]
-            _trapz = getattr(np, "trapezoid", getattr(np, "trapz", None))
-            areas = _trapz(sl_corr, rt_sub, axis=1).astype(np.float32)
-            prof_sub = np.percentile(sl_corr, 90, axis=0) if n_runs >= 2 else sl_corr[0]
-            p_mx = float(np.max(prof_sub))
-            prof_norm = (prof_sub / p_mx).astype(np.float32) if p_mx > 0.0 else np.zeros_like(prof_sub, dtype=np.float32)
+            if _HAS_NUMBA:
+                ok, snr_val, pres_frac, areas, prof_norm = _integrate_peak_slice_numba(
+                    x_f32,
+                    int(s_i),
+                    int(e_i),
+                    win_bg,
+                    rt_sub,
+                    nf_val,
+                    float(min_snr),
+                    min_pres_i,
+                )
+                if not ok:
+                    continue
+            else:
+                sl_raw = x_raw[:, s_i : e_i + 1]
+                raw_max = np.max(sl_raw, axis=1)
+                bg_cap = np.minimum(win_bg, 0.10 * raw_max)[:, None]
+                sl_corr = np.maximum(sl_raw - bg_cap, 0.0)
+                run_max = np.max(sl_corr, axis=1)
+
+                p90_h = float(np.percentile(run_max, 90)) if n_runs >= 2 else float(run_max[0])
+                if noise_floor is not None and noise_floor > 0.0:
+                    n_pres = int(np.sum(run_max >= 2.0 * noise_floor))
+                    if p90_h < min_snr * noise_floor or n_pres < min_pres_i:
+                        continue
+                    snr_val = float(p90_h / noise_floor)
+                    pres_frac = float(n_pres / max(n_runs, 1))
+                else:
+                    snr_val = float(p90_h)
+                    pres_frac = float(np.mean(run_max > 0.0))
+
+                _trapz = getattr(np, "trapezoid", getattr(np, "trapz", None))
+                areas = _trapz(sl_corr, rt_sub, axis=1).astype(np.float32)
+                prof_sub = np.percentile(sl_corr, 90, axis=0) if n_runs >= 2 else sl_corr[0]
+                p_mx = float(np.max(prof_sub))
+                prof_norm = (prof_sub / p_mx).astype(np.float32) if p_mx > 0.0 else np.zeros_like(prof_sub, dtype=np.float32)
 
             decoded.append(
                 DecodedPeak(
@@ -567,8 +786,8 @@ def decode_and_integrate_peaks(
                     quality_score=float(quality_score),
                     apex_confidence=float(ap_conf),
                     areas=areas,
-                    snr=snr_val,
-                    presence_frac=pres_frac,
+                    snr=float(snr_val),
+                    presence_frac=float(pres_frac),
                     consensus_profile=prof_norm,
                     profile_rt_sec=rt_sub.astype(np.float64, copy=True),
                 )
@@ -604,7 +823,7 @@ def extract_peaks_from_cohort_tensors(
     metrology,
     *,
     device: torch.device,
-    batch_size: int = 256,
+    batch_size: int = 512,
     max_windows_per_track: int = 0,
     quality_thresh: float = 0.50,
     mask_thresh: float = 0.45,
@@ -613,15 +832,17 @@ def extract_peaks_from_cohort_tensors(
     analyzer_id: int = 0,
     chrom_id: int = 0,
     polarity_id: int = 0,
-    track_chunk_size: int = 256,
+    track_chunk_size: int = 512,
     num_threads: int = 1,
+    executor: Any | None = None,
 ) -> list[ExtractedPeakRecord]:
     """Run compute-once full-RT sliding ChromaFM-Peak inference across an entire cohort's MassGrid tracks.
 
     Computes the 7-channel track profile ONCE per track, slices 50%-overlapping windows covering
     100% of active RT stretches (no window cap -> full recall even on fast 1.5s FWHM gradients!),
-    runs batched GPU inference, integrates exact raw areas inside predicted non-Gaussian boundaries,
-    and deduplicates overlapping windows prioritizing interior-centered peaks.
+    runs batched GPU inference, integrates exact raw areas inside predicted non-Gaussian boundaries
+    in parallel across threads (GIL-free Numba), and deduplicates overlapping windows prioritizing
+    interior-centered peaks.
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -630,23 +851,29 @@ def extract_peaks_from_cohort_tensors(
     model.eval()
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     dedup_tol = 0.6 * float(max(metrology.median_fwhm_sec, 0.5))
+    noise_val = float(max(metrology.noise_floor_mad, 1.0))
+    half_l = 0.5 * float(EIC_WINDOW_LEN)
     results: list[ExtractedPeakRecord] = []
     n_thr = max(1, int(num_threads))
-    pool = ThreadPoolExecutor(max_workers=n_thr) if n_thr > 1 else None
+    own_pool = executor is None and n_thr > 1
+    pool = ThreadPoolExecutor(max_workers=n_thr) if own_pool else executor
 
     try:
       for c_start in range(0, len(tensors), max(1, int(track_chunk_size))):
         chunk_tensors = tensors[c_start : c_start + max(1, int(track_chunk_size))]
         packs = []
-        win_refs: list[tuple[int, int]] = []  # (pack_idx, local_win_idx)
+        pack_win_slices: list[tuple[int, int]] = []  # (global_start, global_end) per pack
         ch_parts: list[np.ndarray] = []
         mv_parts: list[np.ndarray] = []
 
         if pool is not None and len(chunk_tensors) >= 8:
-            raw_packs = list(pool.map(lambda t: build_track_sliding_pack(t, metrology), chunk_tensors))
+            # Warm up Numba JIT on first track before multithreaded dispatch
+            first_pk = build_track_sliding_pack(chunk_tensors[0], metrology)
+            raw_packs = [first_pk] + list(pool.map(lambda t: build_track_sliding_pack(t, metrology), chunk_tensors[1:]))
         else:
             raw_packs = [build_track_sliding_pack(t, metrology) for t in chunk_tensors]
 
+        g_off = 0
         for pk in raw_packs:
             if pk is None:
                 continue
@@ -655,11 +882,11 @@ def extract_peaks_from_cohort_tensors(
                 n_w = max_windows_per_track
                 pk.window_starts = pk.window_starts[:n_w]
                 pk.window_channels = pk.window_channels[:n_w]
-            p_idx = len(packs)
             packs.append(pk)
+            pack_win_slices.append((g_off, g_off + n_w))
+            g_off += n_w
             ch_parts.append(pk.window_channels)
             mv_parts.append(np.repeat(pk.metrology_vec[None, :], n_w, axis=0))
-            win_refs.extend((p_idx, w_i) for w_i in range(n_w))
 
         if not ch_parts:
             continue
@@ -670,8 +897,8 @@ def extract_peaks_from_cohort_tensors(
 
         pm_parts, pa_parts, pq_parts, pe_parts = [], [], [], []
         for s in range(0, n_tot, batch_size):
-            ch_t = torch.from_numpy(ch_arr[s : s + batch_size]).to(device)
-            mv_t = torch.from_numpy(mv_arr[s : s + batch_size]).to(device)
+            ch_t = torch.from_numpy(ch_arr[s : s + batch_size]).to(device, non_blocking=True)
+            mv_t = torch.from_numpy(mv_arr[s : s + batch_size]).to(device, non_blocking=True)
             bs = ch_t.shape[0]
             an_t = torch.full((bs,), int(analyzer_id), dtype=torch.long, device=device)
             ch_id_t = torch.full((bs,), int(chrom_id), dtype=torch.long, device=device)
@@ -688,60 +915,66 @@ def extract_peaks_from_cohort_tensors(
         pq_all = np.concatenate(pq_parts, axis=0)
         pe_all = np.concatenate(pe_parts, axis=0)
 
-        by_track: dict[int, list[tuple[float, ExtractedPeakRecord]]] = {}
-        half_l = 0.5 * float(EIC_WINDOW_LEN)
-        for g_i, (p_idx, w_i) in enumerate(win_refs):
+        def _decode_one_pack(p_idx: int) -> list[ExtractedPeakRecord]:
             pk = packs[p_idx]
-            st_u = pk.window_starts[w_i]
-            en_u = st_u + EIC_WINDOW_LEN
+            g_lo, g_hi = pack_win_slices[p_idx]
             n_runs_pk = pk.raw_intensities.shape[0]
             min_pres = max(2, int(np.ceil(0.10 * n_runs_pk))) if n_runs_pk >= 4 else 1
-            decoded = decode_and_integrate_peaks(
-                pm_all[g_i],
-                pa_all[g_i],
-                float(pq_all[g_i]),
-                pk.raw_intensities[:, st_u:en_u],
-                pk.rt_grid_sec[st_u:en_u],
-                quality_thresh=quality_thresh,
-                mask_thresh=mask_thresh,
-                apex_thresh=apex_thresh,
-                noise_floor=float(max(metrology.noise_floor_mad, 1.0)),
-                min_snr=min_snr,
-                min_runs_present=min_pres,
-            )
-            win_ch = pk.window_channels[w_i]
-            for dp in decoded:
-                # Prefer detections well inside the window interior so peak tails aren't clipped at edges
-                center_weight = 1.0 - 0.5 * abs(float(dp.apex_idx) - half_l) / max(half_l, 1.0)
-                rank_score = dp.quality_score * dp.apex_confidence * center_weight
-                # Local m/z stability proxy from normalized ch5 (|Δppm|/3σ) & ch6 (MAD/3σ) inside peak
-                dmz_err = float(np.mean(np.abs(win_ch[5, dp.start_idx : dp.end_idx + 1])))
-                dmz_mad = float(np.mean(win_ch[6, dp.start_idx : dp.end_idx + 1]))
-                mz_stab = float(np.clip(1.0 - 0.5 * (dmz_err + dmz_mad), 0.0, 1.0))
-                by_track.setdefault(pk.track_id, []).append(
-                    (
-                        rank_score,
-                        ExtractedPeakRecord(
-                            track_id=pk.track_id,
-                            mz=pk.consensus_mz,
-                            apex_rt_sec=dp.apex_rt_sec,
-                            start_rt_sec=dp.start_rt_sec,
-                            end_rt_sec=dp.end_rt_sec,
-                            quality_score=dp.quality_score,
-                            apex_confidence=dp.apex_confidence,
-                            sample_areas=dp.areas,
-                            snr=dp.snr,
-                            presence_frac=dp.presence_frac,
-                            mz_stability=mz_stab,
-                            peak_embed=pe_all[g_i].copy(),
-                            consensus_profile=dp.consensus_profile,
-                            profile_rt_sec=dp.profile_rt_sec,
-                        ),
-                    )
+            p90_full = pk.p90_full
+            cands: list[tuple[float, ExtractedPeakRecord]] = []
+            for w_i, g_i in enumerate(range(g_lo, g_hi)):
+                q_val = float(pq_all[g_i])
+                if q_val < quality_thresh:
+                    continue
+                st_u = pk.window_starts[w_i]
+                en_u = st_u + EIC_WINDOW_LEN
+                decoded = decode_and_integrate_peaks(
+                    pm_all[g_i],
+                    pa_all[g_i],
+                    q_val,
+                    pk.raw_intensities[:, st_u:en_u],
+                    pk.rt_grid_sec[st_u:en_u],
+                    quality_thresh=quality_thresh,
+                    mask_thresh=mask_thresh,
+                    apex_thresh=apex_thresh,
+                    noise_floor=noise_val,
+                    min_snr=min_snr,
+                    min_runs_present=min_pres,
+                    precomputed_p90=p90_full[st_u:en_u] if p90_full is not None else None,
                 )
-
-        for tid in sorted(by_track.keys()):
-            cands = sorted(by_track[tid], key=lambda t: t[0], reverse=True)
+                if not decoded:
+                    continue
+                win_ch = pk.window_channels[w_i]
+                for dp in decoded:
+                    center_weight = 1.0 - 0.5 * abs(float(dp.apex_idx) - half_l) / max(half_l, 1.0)
+                    rank_score = dp.quality_score * dp.apex_confidence * center_weight
+                    dmz_err = float(np.mean(np.abs(win_ch[5, dp.start_idx : dp.end_idx + 1])))
+                    dmz_mad = float(np.mean(win_ch[6, dp.start_idx : dp.end_idx + 1]))
+                    mz_stab = float(np.clip(1.0 - 0.5 * (dmz_err + dmz_mad), 0.0, 1.0))
+                    cands.append(
+                        (
+                            rank_score,
+                            ExtractedPeakRecord(
+                                track_id=pk.track_id,
+                                mz=pk.consensus_mz,
+                                apex_rt_sec=dp.apex_rt_sec,
+                                start_rt_sec=dp.start_rt_sec,
+                                end_rt_sec=dp.end_rt_sec,
+                                quality_score=dp.quality_score,
+                                apex_confidence=dp.apex_confidence,
+                                sample_areas=dp.areas,
+                                snr=dp.snr,
+                                presence_frac=dp.presence_frac,
+                                mz_stability=mz_stab,
+                                peak_embed=pe_all[g_i].copy(),
+                                consensus_profile=dp.consensus_profile,
+                                profile_rt_sec=dp.profile_rt_sec,
+                            ),
+                        )
+                    )
+            if not cands:
+                return []
+            cands.sort(key=lambda t: t[0], reverse=True)
             kept: list[ExtractedPeakRecord] = []
             for _, rec in cands:
                 w_rec = max(rec.end_rt_sec - rec.start_rt_sec, 1e-6)
@@ -750,8 +983,6 @@ def extract_peaks_from_cohort_tensors(
                     if abs(rec.apex_rt_sec - prev.apex_rt_sec) <= dedup_tol:
                         is_dup = True
                         break
-                    # Suppress nested / heavily overlapping window-edge duplicates on the same track
-                    # (true resolved doublets meet at a valley and have ~0% RT-interval overlap!).
                     ov = min(rec.end_rt_sec, prev.end_rt_sec) - max(rec.start_rt_sec, prev.start_rt_sec)
                     if ov > 0.0:
                         w_prev = max(prev.end_rt_sec - prev.start_rt_sec, 1e-6)
@@ -761,9 +992,20 @@ def extract_peaks_from_cohort_tensors(
                 if not is_dup:
                     kept.append(rec)
             kept.sort(key=lambda r: r.apex_rt_sec)
-            results.extend(kept)
+            return kept
+
+        pack_order = sorted(range(len(packs)), key=lambda i: packs[i].track_id)
+        if pool is not None and len(pack_order) >= 8:
+            # Ensure Numba JIT kernels are compiled before multithreaded dispatch
+            first_res = _decode_one_pack(pack_order[0])
+            results.extend(first_res)
+            for track_kept in pool.map(_decode_one_pack, pack_order[1:]):
+                results.extend(track_kept)
+        else:
+            for p_idx in pack_order:
+                results.extend(_decode_one_pack(p_idx))
     finally:
-        if pool is not None:
+        if own_pool and pool is not None:
             pool.shutdown(wait=True)
     for f_i, rec in enumerate(results):
         rec.feature_id = f"PF{f_i:06d}"

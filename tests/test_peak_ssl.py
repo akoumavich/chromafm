@@ -493,6 +493,66 @@ def test_gat_chunked_inference_exact_parity() -> None:
     assert np.allclose(chunk_e, ref_e, atol=1e-5), f"Edge mismatch: max={np.max(np.abs(chunk_e - ref_e))}"
 
 
+def test_numba_pack_and_decode_exact_parity() -> None:
+    """GIL-free Numba track packing and peak integration must match NumPy reference within 1e-4."""
+    import chromafm.peak_ssl.features as fmod
+    import chromafm.peak_ssl.model as mmod
+    from chromafm.extractor.massgrid import CohortEICTensor
+    from chromafm.extractor.metrology import StudyMetrology
+
+    if not fmod._HAS_NUMBA:
+        pytest.skip("numba not installed")
+
+    rng = np.random.default_rng(7)
+    n_runs, n_rt = 24, 400
+    rt = np.linspace(10.0, 250.0, n_rt)
+    x = np.where(rng.random((n_runs, n_rt)) < 0.25, rng.exponential(45.0, (n_runs, n_rt)), 0.0).astype(np.float32)
+    x[:, 140:170] += 4000.0 * np.exp(-0.5 * ((np.arange(30) - 15) / 4.0) ** 2)[None, :]
+    dmz = np.where(x > 0.0, rng.normal(0.2, 1.1, (n_runs, n_rt)), np.nan).astype(np.float32)
+    ten = CohortEICTensor(
+        track_id=5,
+        consensus_mz=250.1234,
+        aligned_rt_sec=rt,
+        normalized_time_u=np.linspace(0.0, 1.0, n_rt),
+        intensities=x,
+        mz_residuals_ppm=dmz,
+    )
+    met = StudyMetrology(1.5, 3.5, 35.0, 3.0, 2.0, 0.5)
+
+    try:
+        fmod._HAS_NUMBA = False
+        pk_np = fmod.build_track_sliding_pack(ten, met)
+        fmod._HAS_NUMBA = True
+        pk_nb = fmod.build_track_sliding_pack(ten, met)
+        assert pk_np is not None and pk_nb is not None
+        assert pk_np.window_starts == pk_nb.window_starts
+        assert np.allclose(pk_np.window_channels, pk_nb.window_channels, atol=1e-4)
+
+        pm = np.zeros(128, dtype=np.float32)
+        pa = np.zeros(128, dtype=np.float32)
+        pm[35:65] = 0.92
+        pa[50] = 0.95
+        w_st = pk_nb.window_starts[0]
+        raw_sl = pk_nb.raw_intensities[:, w_st : w_st + 128]
+        rt_sl = pk_nb.rt_grid_sec[w_st : w_st + 128]
+        p90_sl = pk_nb.p90_full[w_st : w_st + 128] if pk_nb.p90_full is not None else None
+
+        mmod._HAS_NUMBA = False
+        d_np = mmod.decode_and_integrate_peaks(pm, pa, 0.90, raw_sl, rt_sl, noise_floor=35.0)
+        mmod._HAS_NUMBA = True
+        d_nb = mmod.decode_and_integrate_peaks(pm, pa, 0.90, raw_sl, rt_sl, noise_floor=35.0, precomputed_p90=p90_sl)
+        assert len(d_np) == len(d_nb)
+        for a, b in zip(d_np, d_nb, strict=True):
+            assert a.start_idx == b.start_idx and a.end_idx == b.end_idx and a.apex_idx == b.apex_idx
+            assert np.allclose(a.areas, b.areas, rtol=1e-4, atol=1e-3)
+            assert np.allclose(a.consensus_profile, b.consensus_profile, atol=1e-4)
+            assert abs(a.snr - b.snr) < 1e-3
+    finally:
+        fmod._HAS_NUMBA = True
+        mmod._HAS_NUMBA = True
+
+
+
 
 
 
