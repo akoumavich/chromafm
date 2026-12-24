@@ -144,8 +144,9 @@ def _extract_with_peak_and_gat(
     n_runs = len(warped_scan_rts)
     use_gat = gat_model is not None
     all_recs = []
-    # Process MassGrid tracks in bounded-RAM chunks for PeakNet inference + vectorized 32-pt EIC patch capture
-    chunk_sz = 512
+    # Scale MassGrid chunk size inversely with cohort run count so peak RAM stays ~1-2 GB
+    # even on 500-5,000 run megastudies (512 tracks for <=62 runs; 36 tracks for 873 runs).
+    chunk_sz = max(8, min(512, int(32_000 // max(n_runs, 1))))
     rec_patches: list[np.ndarray] = []
     pad_sec = 1.5 * metrology.median_fwhm_sec
     row_by_tid = {row.track_id: row for row in grid}
@@ -182,15 +183,23 @@ def _extract_with_peak_and_gat(
             def _build_patch(rec):
                 ten = t_by_id.get(rec.track_id)
                 if ten is None:
-                    return np.zeros((n_runs, 32), dtype=np.float32)
+                    return np.zeros((n_runs, 32), dtype=np.float16)
                 patch_grid = np.linspace(rec.start_rt_sec, rec.end_rt_sec, 32, dtype=np.float64)
-                return _resample_2d_linear(aligned_rt, ten.intensities, patch_grid, fill_value=0.0, clamp_nonneg=True)
+                p = _resample_2d_linear(aligned_rt, ten.intensities, patch_grid, fill_value=0.0, clamp_nonneg=True)
+                # Normalize each run's 32-pt patch to [0, 1] in float16 immediately (halves peak RAM on megastudies;
+                # exact absolute scale is preserved in sample_areas).
+                pmax = np.max(p, axis=-1, keepdims=True)
+                nz = pmax > 0.0
+                if np.any(nz):
+                    p = np.where(nz, p / np.maximum(pmax, 1e-12), 0.0)
+                return p.astype(np.float16, copy=False)
 
             if mat_pool is not None and len(recs) >= 32:
                 rec_patches.extend(mat_pool.map(_build_patch, recs))
             else:
                 rec_patches.extend(_build_patch(rec) for rec in recs)
             all_recs.extend(recs)
+            del tensors, t_by_id, recs
     finally:
         if mat_pool is not None:
             mat_pool.shutdown(wait=True)
@@ -216,6 +225,7 @@ def _extract_with_peak_and_gat(
         old_to_score = {all_recs[i].feature_id: float(node_probs[i]) for i in kept_idx}
         kept_recs = [all_recs[i] for i in kept_idx]
         kept_patches = [rec_patches[i] for i in kept_idx]
+        del rec_patches, all_recs
     else:
         kept_recs = all_recs
         kept_patches = rec_patches

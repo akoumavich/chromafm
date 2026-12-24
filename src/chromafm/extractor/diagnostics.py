@@ -165,19 +165,28 @@ def export_feature_outputs(
         csv_path = out / "features_mzmine.csv"
         df.to_csv(csv_path, index=False)
 
-    # Save compact 32-pt EIC patches for Phase 2 tokenization (optionally float16 for S3 corpus scale).
+    # Save compact 32-pt EIC patches for Phase 2 tokenization (streaming float16 avoids 3x RAM spikes on megastudies).
     patches_path = out / "eic_patches.npz"
-    if result.features and result.features[0].eic_patches is not None:
-        patches = np.stack([f.eic_patches for f in result.features], axis=0)  # (F, N, 32)
+    n_f = len(result.features)
+    n_s = len(result.sample_ids)
+    has_patches = n_f > 0 and result.features[0].eic_patches is not None
+    if patch_float16:
+        patches_save = np.zeros((n_f, n_s, 32), dtype=np.float16)
+        if has_patches:
+            for f_i, feat in enumerate(result.features):
+                p = feat.eic_patches
+                if p is None:
+                    continue
+                if p.dtype == np.float16:
+                    patches_save[f_i] = p
+                else:
+                    pmax = np.max(p, axis=-1, keepdims=True)
+                    patches_save[f_i] = np.where(pmax > 0.0, p / np.maximum(pmax, 1e-12), 0.0).astype(np.float16)
     else:
-        patches = np.zeros((len(result.features), len(result.sample_ids), 32), dtype=np.float32)
-
-    if patch_float16 and patches.size > 0:
-        # Normalize each (feature, sample) patch to [0, 1] in float16; exact scale is in sample_areas.
-        pmax = np.max(patches, axis=-1, keepdims=True)
-        patches_save = np.where(pmax > 0.0, patches / np.maximum(pmax, 1e-12), 0.0).astype(np.float16)
-    else:
-        patches_save = patches
+        if has_patches:
+            patches_save = np.stack([f.eic_patches.astype(np.float32, copy=False) for f in result.features], axis=0)
+        else:
+            patches_save = np.zeros((n_f, n_s, 32), dtype=np.float32)
 
     np.savez_compressed(
         patches_path,

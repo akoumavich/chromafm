@@ -445,7 +445,7 @@ def _isolated_unit_worker(
     result_file: str,
 ) -> None:
     try:
-        Path("/proc/self/oom_score_adj").write_text("500", encoding="utf-8")
+        Path("/proc/self/oom_score_adj").write_text("800", encoding="utf-8")
     except OSError:
         pass
     rec = _extract_parquet_unit(unit_id, recs, **kwargs)
@@ -555,27 +555,13 @@ def main() -> None:
     del df, passed
     gc.collect()
 
-    # Preload neural models ONCE per shard so units <=250 runs & <=4.0 GB run in-process
-    # with zero Python+CUDA subprocess startup overhead, while megastudies stay OOM-isolated!
+    # Lazy in-process neural models & persistent spawn I/O pool: only created when a shard
+    # actually processes <=250-run / <=4.0 GB units; when all remaining units are >=4 GB megastudies,
+    # the parent stays a ~50 MB orchestrator with 0 VRAM & 0 idle workers while isolated children run!
     pre_peak_model = None
     pre_gat_model = None
-    if args.peak_model or args.gat_model:
-        pre_peak_model, pre_gat_model, pre_dev = load_phase1_neural_models(
-            args.peak_model, args.gat_model, device=args.peak_device
-        )
-        print(
-            f"[shard {args.shard_idx}/{args.num_shards}] Preloaded Phase 1 neural models on {pre_dev} "
-            "(in-process fast path for <=250 runs / <=4.0 GB + persistent spawn I/O pool)",
-            flush=True,
-        )
-
-    # Persistent non-CUDA `spawn` worker pool for S3 Parquet parsing + extract_run_mass_tracks
-    # (eliminates GIL contention in Stage 1/2 AND avoids per-unit ProcessPool spawn overhead).
-    io_pool = (
-        ProcessPoolExecutor(max_workers=max(1, int(args.workers)), mp_context=mp.get_context("spawn"))
-        if int(args.workers) > 1
-        else None
-    )
+    inproc_loaded = False
+    io_pool: ProcessPoolExecutor | None = None
 
     ledger_path = work_dir / f"parquet_shard_{args.shard_idx:03d}_ledger.jsonl"
     succeeded = 0
@@ -605,6 +591,22 @@ def main() -> None:
         }
         use_fast_inproc = args.no_isolate or (len(recs) <= 250 and gb <= 4.0)
         if use_fast_inproc:
+            if not inproc_loaded:
+                inproc_loaded = True
+                if args.peak_model or args.gat_model:
+                    pre_peak_model, pre_gat_model, pre_dev = load_phase1_neural_models(
+                        args.peak_model, args.gat_model, device=args.peak_device
+                    )
+                    print(
+                        f"[shard {args.shard_idx}/{args.num_shards}] Preloaded Phase 1 neural models on {pre_dev} "
+                        "(in-process fast path for <=250 runs / <=4.0 GB + persistent spawn I/O pool)",
+                        flush=True,
+                    )
+                if int(args.workers) > 1:
+                    io_pool = ProcessPoolExecutor(
+                        max_workers=max(1, int(args.workers)),
+                        mp_context=mp.get_context("spawn"),
+                    )
             res = _extract_parquet_unit(
                 uid,
                 recs,
@@ -615,6 +617,21 @@ def main() -> None:
             )
             gc.collect()
         else:
+            # Release parent idle pool & CUDA models once we enter the >4 GB megastudy tail
+            if gb > 4.0 and io_pool is not None:
+                io_pool.shutdown(wait=True)
+                io_pool = None
+            if gb > 4.0 and (pre_peak_model is not None or pre_gat_model is not None):
+                pre_peak_model = None
+                pre_gat_model = None
+                gc.collect()
+                try:
+                    import torch
+
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
             res = _run_unit_isolated(uid, recs, work_dir=work_dir, kwargs=kw)
 
         st = str(res.get("status") or "")
