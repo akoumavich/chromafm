@@ -10,6 +10,7 @@ Used ONLY during Phase 2 pretraining & evaluation:
 
 from __future__ import annotations
 
+import gc
 import tempfile
 from pathlib import Path
 
@@ -106,7 +107,18 @@ def embed_mgf_with_dreams(mgf_path: Path, *, batch_size: int = 256) -> np.ndarra
     if arr.ndim == 1:
         arr = arr[None, :]
     norms = np.linalg.norm(arr, axis=1, keepdims=True)
-    return arr / np.maximum(norms, 1e-12)
+    out = arr / np.maximum(norms, 1e-12)
+    # Release any cached Lightning/CUDA allocations from per-MGF DreaMS calls so long runs stay at full speed.
+    del embs, arr
+    gc.collect()
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    return out
 
 
 def embed_spectra_highres_projection(
@@ -289,8 +301,8 @@ def embed_paired_ms2_df(
                 "precursor_mz": float(r.precursor_mz),
                 "apex_rt_sec": float(getattr(r, "apex_rt_sec", getattr(r, "ms2_rt_sec", 0.0))),
                 "embed_model": model_name,
-                # Store float16 list for compact S3 Parquet storage (~2 KB/spectrum for 1024-d DreaMS).
-                "embedding": vec.astype(np.float16).tolist(),
+                # Store float32 1D ndarray (PyArrow writes compact list<float> without 36 KB/row Python list overhead).
+                "embedding": vec.astype(np.float32),
             }
         )
     return pd.DataFrame(out_rows), model_name
@@ -300,6 +312,7 @@ def build_cross_study_alignment_pairs(
     embeddings_df: pd.DataFrame,
     spectra_lookup: dict[tuple[str, str], tuple[np.ndarray, np.ndarray, float]] | None = None,
     *,
+    emb_matrix: np.ndarray | None = None,
     precursor_tol_ppm: float = 10.0,
     min_precursor_tol_da: float = 0.005,
     min_embed_cosine: float = 0.85,
@@ -332,7 +345,8 @@ def build_cross_study_alignment_pairs(
     if embeddings_df.empty or len(embeddings_df) < 2:
         return pd.DataFrame(columns=cols)
 
-    df = embeddings_df.sort_values("precursor_mz", kind="mergesort").reset_index(drop=True)
+    sort_order = np.argsort(embeddings_df["precursor_mz"].to_numpy(dtype=np.float64), kind="mergesort")
+    df = embeddings_df.iloc[sort_order].reset_index(drop=True)
     mzs = df["precursor_mz"].to_numpy(dtype=np.float64)
     rts = df["apex_rt_sec"].to_numpy(dtype=np.float64)
     studies = df["study_id"].astype(str).to_numpy()
@@ -341,9 +355,12 @@ def build_cross_study_alignment_pairs(
     pols = df["polarity"].astype(str).to_numpy()
     models = df["embed_model"].astype(str).to_numpy()
 
-    emb_mat = np.stack([np.asarray(v, dtype=np.float32) for v in df["embedding"]], axis=0)
+    if emb_matrix is not None:
+        emb_mat = np.asarray(emb_matrix[sort_order], dtype=np.float32)
+    else:
+        emb_mat = np.stack([np.asarray(v, dtype=np.float32) for v in df["embedding"]], axis=0)
     emb_norms = np.linalg.norm(emb_mat, axis=1, keepdims=True)
-    emb_mat = emb_mat / np.maximum(emb_norms, 1e-12)
+    emb_mat /= np.maximum(emb_norms, 1e-12)
 
     n = len(df)
     tol_da = np.maximum(mzs * (precursor_tol_ppm * 1e-6), min_precursor_tol_da)
@@ -527,39 +544,47 @@ def run_corpus_ms2_pipeline(
     if not units:
         return {"n_units": 0, "n_embedded_spectra": 0, "n_alignment_pairs": 0, "backend": backend}
 
-    all_embs: list[pd.DataFrame] = []
+    all_meta: list[pd.DataFrame] = []
+    emb_blocks: list[np.ndarray] = []
     spectra_lookup: dict[tuple[str, str], tuple[np.ndarray, np.ndarray, float]] = {}
     used_model = backend
+    n_units_with_ms2 = 0
+    n_embedded_total = 0
+
+    # Fast single-pass S3 inventory of already-embedded units when skip_existing=True
+    existing_s3_embs: set[str] = set()
+    if is_s3 and skip_existing:
+        import boto3  # type: ignore[import-not-found]
+
+        bkt, base_k = _parse_s3_uri(corpus_location)
+        pfx = f"{base_k}/" if base_k else ""
+        s3_cli = boto3.client("s3")
+        for page in s3_cli.get_paginator("list_objects_v2").paginate(Bucket=bkt, Prefix=pfx):
+            for obj in page.get("Contents", []):
+                k = str(obj["Key"])
+                if k.endswith("/ms2_embeddings.parquet") and "/_logs/" not in k:
+                    existing_s3_embs.add(k.rsplit("/", 2)[-2])
 
     for idx, (unit_id, ms2_loc) in enumerate(units, start=1):
         study_id = unit_id.split("__", 1)[0]
         unit_work = wroot / unit_id
         unit_work.mkdir(parents=True, exist_ok=True)
 
-        local_ms2 = unit_work / "paired_ms2.parquet"
-        local_meta = unit_work / "runs_metadata.parquet"
-        local_feat = unit_work / "features.parquet"
-        if is_s3:
-            if not local_ms2.exists():
-                s3_download_file(ms2_loc, local_ms2)
-            meta_uri = f"{base}/{unit_id}/runs_metadata.parquet"
-            if not local_meta.exists() and s3_object_exists(meta_uri):
-                s3_download_file(meta_uri, local_meta)
-        else:
-            local_ms2 = Path(ms2_loc)
-            local_meta = local_ms2.parent / "runs_metadata.parquet"
-            local_feat = local_ms2.parent / "features.parquet"
-
-        ms2_df = pd.read_parquet(local_ms2)
-        if ms2_df.empty:
-            continue
-
+        local_ms2 = (unit_work / "paired_ms2.parquet") if is_s3 else Path(ms2_loc)
+        local_meta = (unit_work / "runs_metadata.parquet") if is_s3 else (local_ms2.parent / "runs_metadata.parquet")
+        local_feat = (unit_work / "features.parquet") if is_s3 else (local_ms2.parent / "features.parquet")
         emb_s3_uri = f"{base}/{unit_id}/ms2_embeddings.parquet"
         emb_local = (unit_work / "ms2_embeddings.parquet") if is_s3 else (local_ms2.parent / "ms2_embeddings.parquet")
+        has_cached_emb = skip_existing and (emb_local.exists() or (is_s3 and unit_id in existing_s3_embs))
+
+        # Instant skip in embed_only mode without downloading or loading parquet into RAM!
+        if embed_only and has_cached_emb:
+            n_units_with_ms2 += 1
+            continue
 
         edf: pd.DataFrame | None = None
-        if skip_existing and is_s3 and (emb_local.exists() or s3_object_exists(emb_s3_uri)):
-            if not emb_local.exists():
+        if has_cached_emb:
+            if is_s3 and not emb_local.exists():
                 s3_download_file(emb_s3_uri, emb_local)
             cand_edf = pd.read_parquet(emb_local)
             if not cand_edf.empty:
@@ -569,15 +594,22 @@ def run_corpus_ms2_pipeline(
                     used_model = mname
                     if not embed_only:
                         print(f"[{idx}/{len(units)}] {unit_id}: reused {len(edf)} cached embeddings ({used_model})", flush=True)
-        elif skip_existing and not is_s3 and emb_local.exists():
-            cand_edf = pd.read_parquet(emb_local)
-            if not cand_edf.empty:
-                mname = str(cand_edf["embed_model"].iloc[0])
-                if backend != "dreams" or mname == "dreams":
-                    edf = cand_edf
-                    used_model = mname
+
+        ms2_df: pd.DataFrame | None = None
+        need_ms2_df = (edf is None) or (not embed_only and verify_mod_cosine)
+        if need_ms2_df:
+            if is_s3 and not local_ms2.exists():
+                s3_download_file(ms2_loc, local_ms2)
+            ms2_df = pd.read_parquet(local_ms2)
+            if ms2_df.empty and edf is None:
+                continue
 
         if edf is None:
+            assert ms2_df is not None
+            if is_s3:
+                meta_uri = f"{base}/{unit_id}/runs_metadata.parquet"
+                if not local_meta.exists() and s3_object_exists(meta_uri):
+                    s3_download_file(meta_uri, local_meta)
             if max_spectra_per_unit > 0 and len(ms2_df) > max_spectra_per_unit:
                 if is_s3 and not local_feat.exists():
                     feat_uri = f"{base}/{unit_id}/features.parquet"
@@ -607,41 +639,53 @@ def run_corpus_ms2_pipeline(
                 s3_upload_file(emb_local, emb_s3_uri)
             print(f"[{idx}/{len(units)}] {unit_id}: embedded {len(edf)} MS2 spectra ({used_model})", flush=True)
 
-        all_embs.append(edf)
-        if not embed_only and verify_mod_cosine:
-            kept_fids = set(edf["feature_id"].astype(str))
-            sub_ms2 = ms2_df[ms2_df["feature_id"].astype(str).isin(kept_fids)]
-            for row in sub_ms2.itertuples(index=False):
-                mzs_r = getattr(row, "fragment_mzs", None)
-                ints_r = getattr(row, "fragment_intensities", None)
-                if mzs_r is not None and ints_r is not None:
-                    spectra_lookup[(unit_id, str(row.feature_id))] = (
-                        np.asarray(mzs_r, dtype=np.float64),
-                        np.asarray(ints_r, dtype=np.float32),
-                        float(row.precursor_mz),
-                    )
-
-    if not all_embs:
-        return {"n_units": len(units), "n_embedded_spectra": 0, "n_alignment_pairs": 0, "backend": used_model}
+        n_units_with_ms2 += 1
+        n_embedded_total += len(edf)
+        if not embed_only:
+            # Store embeddings as contiguous float16 blocks (~2 KB/spectrum vs ~36 KB/spectrum as Python lists)
+            emb_blocks.append(np.stack([np.asarray(v, dtype=np.float16) for v in edf["embedding"]], axis=0))
+            all_meta.append(edf.drop(columns=["embedding"]))
+            if verify_mod_cosine and ms2_df is not None and not ms2_df.empty:
+                kept_fids = set(edf["feature_id"].astype(str))
+                sub_ms2 = ms2_df[ms2_df["feature_id"].astype(str).isin(kept_fids)]
+                for row in sub_ms2.itertuples(index=False):
+                    mzs_r = getattr(row, "fragment_mzs", None)
+                    ints_r = getattr(row, "fragment_intensities", None)
+                    if mzs_r is not None and ints_r is not None:
+                        spectra_lookup[(unit_id, str(row.feature_id))] = (
+                            np.asarray(mzs_r, dtype=np.float64),
+                            np.asarray(ints_r, dtype=np.float32),
+                            float(row.precursor_mz),
+                        )
+        del edf, ms2_df
 
     if embed_only:
-        n_tot = sum(len(df_e) for df_e in all_embs)
         return {
             "n_units": len(units),
-            "n_units_with_ms2": len(all_embs),
-            "n_embedded_spectra": n_tot,
+            "n_units_with_ms2": n_units_with_ms2,
+            "n_embedded_spectra": n_embedded_total,
             "shard": f"{shard_idx}/{num_shards}",
             "backend": used_model,
         }
 
-    combined = pd.concat(all_embs, ignore_index=True)
+    if not all_meta:
+        return {"n_units": len(units), "n_embedded_spectra": 0, "n_alignment_pairs": 0, "backend": used_model}
+
+    combined = pd.concat(all_meta, ignore_index=True)
+    del all_meta
+    emb_matrix_f16 = np.concatenate(emb_blocks, axis=0)
+    del emb_blocks
+    gc.collect()
+
     pairs_df = build_cross_study_alignment_pairs(
         combined,
         spectra_lookup if verify_mod_cosine else None,
+        emb_matrix=emb_matrix_f16,
         precursor_tol_ppm=precursor_tol_ppm,
         min_embed_cosine=min_embed_cosine,
         min_mod_cosine=min_mod_cosine,
     )
+    del emb_matrix_f16
 
     pairs_local = (wroot / "cross_study_alignment_pairs.parquet") if is_s3 else (Path(corpus_location) / "cross_study_alignment_pairs.parquet")
     pairs_df.to_parquet(pairs_local, index=False)
@@ -651,7 +695,7 @@ def run_corpus_ms2_pipeline(
 
     return {
         "n_units": len(units),
-        "n_units_with_ms2": len(all_embs),
+        "n_units_with_ms2": n_units_with_ms2,
         "n_embedded_spectra": len(combined),
         "n_alignment_pairs": len(pairs_df),
         "n_distinct_studies": int(combined["study_id"].nunique()),
