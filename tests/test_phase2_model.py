@@ -2217,6 +2217,7 @@ def test_combat_and_qc_rlsc_batch_correction_baselines() -> None:
 
 def test_anticollapse_participation_ratio_blocks_1d_arc_collapse() -> None:
     """Default anticollapse loss must strongly penalize 1D/2D spherical arc collapse (erank ~1.4) even when cone shrinks."""
+    torch = pytest.importorskip("torch")
     from chromafm.model.losses import sample_embedding_anticollapse_loss
 
     torch.manual_seed(0)
