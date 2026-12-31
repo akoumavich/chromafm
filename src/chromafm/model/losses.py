@@ -799,17 +799,19 @@ def sample_embedding_anticollapse_loss(
     sample_repr: torch.Tensor | None = None,
     koleo_weight: float = 0.20,
     cov_weight: float = 0.25,
-    var_weight: float = 0.0,
+    var_weight: float = 0.25,
+    rank_weight: float = 1.5,
+    rank_target: float = 12.0,
     cone_hinge_weight: float = 2.0,
     repr_center_weight: float = 0.0,
     sigreg_weight: float = 0.0,
 ) -> torch.Tensor:
-    """Clean DINOv2 + VICReg sample-space regularizer: covariance + variance floor + 1-NN KoLeo + pre-L2 centering.
+    """Clean DINOv2 + VICReg + Participation-Ratio sample-space regularizer.
 
-    - VICReg diagonal variance floor (`F.relu(0.5 - std_z)`) closes the rank-1 axis-aligned loophole where
-      off-diagonal covariance alone is zero on collapsed 1D embeddings.
-    - Gentle pre-L2 centering on un-normalized `sample_repr` (`mean(h_repr, dim=0)^2`) rigidly translates
-      the sample cloud to the origin without Epoch-1 norm division shocks or antipodal banana tails.
+    - Rotation-invariant Participation Ratio hinge (`log(r_target / PR)` via centered Gram matrix
+      `G = X_c X_c^T`, zero SVD instability) permanently blocks 1D/2D arc collapse while turning
+      completely off (`0.0`) once batch effective rank reaches `r_target` (zero QC/twin conflict).
+    - VICReg diagonal variance floor (`F.relu(0.5 - std_z)`) prevents single-channel norm hogging.
     - Strictly masks out self, same-run crops, multi-method twins, and same-study Pooled-QCs from KoLeo.
     """
     n, d = sample_embeddings.shape
@@ -817,14 +819,25 @@ def sample_embedding_anticollapse_loss(
         return sample_embeddings.sum() * 0.0
 
     h = F.normalize(sample_embeddings.float(), p=2, dim=-1)
-    # 1. VICReg covariance decorrelation + diagonal variance floor (prevents rank-1 collapse permanently!)
+    # 1. VICReg covariance decorrelation + diagonal variance floor + Gram participation-ratio rank floor
     mean_vec = h.mean(dim=0, keepdim=True)
-    z = (h - mean_vec) * (d**0.5)
+    xc = h - mean_vec
+    z = xc * (d**0.5)
     cov = (z.T @ z) / float(max(n - 1, 1))
     off_diag = cov - torch.diag(torch.diag(cov))
     cov_loss = off_diag.pow(2).sum() / float(d)
     std_z = torch.sqrt(z.var(dim=0, unbiased=False) + 1e-4)
     var_loss = F.relu(0.5 - std_z).mean()
+
+    if rank_weight > 0.0:
+        gram = xc @ xc.T  # (n, n) symmetric PSD; same nonzero eigenvalues as X_c^T X_c
+        tr_g = torch.diagonal(gram).sum()
+        frob_sq = (gram * gram).sum()
+        inv_pr = (frob_sq + 1e-8) / (tr_g * tr_g + 1e-8)  # 1 / PR in [1/n, 1.0]
+        eff_target = min(float(rank_target), 0.5 * float(max(n - 1, 2)))
+        rank_loss = F.relu(torch.log(inv_pr.clamp(min=1e-6) * eff_target))
+    else:
+        rank_loss = h.sum() * 0.0
 
     eye = torch.eye(n, dtype=torch.bool, device=h.device)
     same_study = study_int_ids[:, None] == study_int_ids[None, :]
@@ -866,6 +879,7 @@ def sample_embedding_anticollapse_loss(
     return (
         cov_weight * cov_loss
         + var_weight * var_loss
+        + rank_weight * rank_loss
         + koleo_weight * koleo_loss
         + cone_hinge_weight * cone_loss
         + repr_center_weight * repr_center_loss

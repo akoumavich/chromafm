@@ -2215,6 +2215,40 @@ def test_combat_and_qc_rlsc_batch_correction_baselines() -> None:
     assert rlsc_var < 0.20 * raw_var
 
 
+def test_anticollapse_participation_ratio_blocks_1d_arc_collapse() -> None:
+    """Default anticollapse loss must strongly penalize 1D/2D spherical arc collapse (erank ~1.4) even when cone shrinks."""
+    from chromafm.model.losses import sample_embedding_anticollapse_loss
+
+    torch.manual_seed(0)
+    n, d = 32, 256
+    sids = torch.arange(n) // 8
+    bids = torch.full((n,), -1, dtype=torch.long)
+    qcs = torch.zeros(n, dtype=torch.bool)
+
+    # 1. Healthy high-rank cone (mean_cos ~ 0.85, erank >> 12)
+    u0 = torch.nn.functional.normalize(torch.randn(1, d), p=2, dim=-1)
+    noise = torch.randn(n, d)
+    noise = noise - (noise @ u0.T) * u0
+    noise = torch.nn.functional.normalize(noise, p=2, dim=-1)
+    h_healthy = torch.nn.functional.normalize(0.85 * u0 + 0.52 * noise, p=2, dim=-1)
+
+    # 2. Collapsed 1D arc on the sphere (mean_cos ~ 0.70, erank ~ 1.4) — exact cheat that fooled cone_loss + off-diag cov
+    v1 = torch.randn(1, d)
+    v1 = v1 - (v1 @ u0.T) * u0
+    v1 = torch.nn.functional.normalize(v1, p=2, dim=-1)
+    theta = torch.linspace(-0.9, 0.9, n).unsqueeze(-1)
+    h_arc = torch.nn.functional.normalize(torch.cos(theta) * u0 + torch.sin(theta) * v1, p=2, dim=-1)
+    h_arc.requires_grad_(True)
+
+    loss_healthy = sample_embedding_anticollapse_loss(h_healthy, sids, bids, qcs)
+    loss_arc = sample_embedding_anticollapse_loss(h_arc, sids, bids, qcs)
+    # 1D arc must NEVER look cheaper than a healthy high-rank cone!
+    assert float(loss_arc.item()) > float(loss_healthy.item()) + 1.5
+    loss_arc.backward()
+    assert h_arc.grad is not None and torch.isfinite(h_arc.grad).all()
+
+
+
 
 
 
