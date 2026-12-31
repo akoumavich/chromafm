@@ -797,47 +797,30 @@ def sample_embedding_anticollapse_loss(
     is_pooled_qc: torch.Tensor,
     *,
     sample_repr: torch.Tensor | None = None,
-    koleo_weight: float = 0.20,
+    koleo_weight: float = 0.15,
     cov_weight: float = 0.25,
-    var_weight: float = 0.25,
-    rank_weight: float = 1.5,
-    rank_target: float = 12.0,
-    cone_hinge_weight: float = 2.0,
+    var_weight: float = 0.0,
+    rank_weight: float = 0.65,
+    rank_target: float = 10.0,
+    cone_hinge_weight: float = 1.5,
     repr_center_weight: float = 0.0,
     sigreg_weight: float = 0.0,
 ) -> torch.Tensor:
-    """Clean DINOv2 + VICReg + Participation-Ratio sample-space regularizer.
+    """De-bloated, QC/twin-aware sample-space regularizer (Gram Participation Ratio + VICReg cov + KoLeo + cone hinge).
 
-    - Rotation-invariant Participation Ratio hinge (`log(r_target / PR)` via centered Gram matrix
-      `G = X_c X_c^T`, zero SVD instability) permanently blocks 1D/2D arc collapse while turning
-      completely off (`0.0`) once batch effective rank reaches `r_target` (zero QC/twin conflict).
-    - VICReg diagonal variance floor (`F.relu(0.5 - std_z)`) prevents single-channel norm hogging.
-    - Strictly masks out self, same-run crops, multi-method twins, and same-study Pooled-QCs from KoLeo.
+    - Technical replicates (same-study Pooled-QCs and same-study multi-method twins) are collapsed to
+      mean prototypes before computing `cov_loss`, `var_loss`, and `rank_loss`, guaranteeing IDENTICALLY
+      ZERO repulsive gradient (`dL/dh_qc1 == dL/dh_qc2`) between technical replicates!
+    - Rotation-invariant Participation Ratio hinge (`log(r_target / PR)` on prototype Gram matrix
+      `G = X_c X_c^T`, zero SVD instability) blocks 1D/2D arc collapse while turning completely off (`0.0`)
+      once distinct-entity rank reaches `r_target`.
+    - Strictly masks out self, multi-method twins, and same-study Pooled-QCs from KoLeo.
     """
     n, d = sample_embeddings.shape
     if n < 3:
         return sample_embeddings.sum() * 0.0
 
     h = F.normalize(sample_embeddings.float(), p=2, dim=-1)
-    # 1. VICReg covariance decorrelation + diagonal variance floor + Gram participation-ratio rank floor
-    mean_vec = h.mean(dim=0, keepdim=True)
-    xc = h - mean_vec
-    z = xc * (d**0.5)
-    cov = (z.T @ z) / float(max(n - 1, 1))
-    off_diag = cov - torch.diag(torch.diag(cov))
-    cov_loss = off_diag.pow(2).sum() / float(d)
-    std_z = torch.sqrt(z.var(dim=0, unbiased=False) + 1e-4)
-    var_loss = F.relu(0.5 - std_z).mean()
-
-    if rank_weight > 0.0:
-        gram = xc @ xc.T  # (n, n) symmetric PSD; same nonzero eigenvalues as X_c^T X_c
-        tr_g = torch.diagonal(gram).sum()
-        frob_sq = (gram * gram).sum()
-        inv_pr = (frob_sq + 1e-8) / (tr_g * tr_g + 1e-8)  # 1 / PR in [1/n, 1.0]
-        eff_target = min(float(rank_target), 0.5 * float(max(n - 1, 2)))
-        rank_loss = F.relu(torch.log(inv_pr.clamp(min=1e-6) * eff_target))
-    else:
-        rank_loss = h.sum() * 0.0
 
     eye = torch.eye(n, dtype=torch.bool, device=h.device)
     same_study = study_int_ids[:, None] == study_int_ids[None, :]
@@ -845,6 +828,42 @@ def sample_embedding_anticollapse_loss(
     valid_bio = biospecimen_int_ids >= 0
     same_bio = same_study & (biospecimen_int_ids[:, None] == biospecimen_int_ids[None, :]) & valid_bio[:, None] & valid_bio[None, :]
     distinct_pairs = (~eye) & (~both_qc) & (~same_bio)
+
+    # Collapse same-study Pooled-QCs and multi-method twins into mean prototypes so cov/var/rank NEVER push them apart!
+    same_tech = eye | both_qc | same_bio
+    tech_f = same_tech.float()
+    proto_w = tech_f / tech_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+    is_rep = same_tech.int().argmax(dim=1) == torch.arange(n, device=h.device)
+    h_proto = proto_w[is_rep] @ h  # (m, d), m = number of distinct biological entities in batch
+    m = int(h_proto.shape[0])
+
+    # 1. Prototype-level VICReg covariance + optional diagonal variance floor + Gram participation-ratio rank floor
+    if m >= 3:
+        mean_vec = h_proto.mean(dim=0, keepdim=True)
+        xc = h_proto - mean_vec
+        z = xc * (d**0.5)
+        cov = (z.T @ z) / float(max(m - 1, 1))
+        off_diag = cov - torch.diag(torch.diag(cov))
+        cov_loss = off_diag.pow(2).sum() / float(d)
+        if var_weight > 0.0:
+            std_z = torch.sqrt(z.var(dim=0, unbiased=False) + 1e-4)
+            var_loss = F.relu(0.5 - std_z).mean()
+        else:
+            var_loss = h.sum() * 0.0
+
+        if rank_weight > 0.0:
+            gram = xc @ xc.T  # (m, m) symmetric PSD; same nonzero eigenvalues as X_c^T X_c
+            tr_g = torch.diagonal(gram).sum()
+            frob_sq = (gram * gram).sum()
+            inv_pr = (frob_sq + 1e-8) / (tr_g * tr_g + 1e-8)  # 1 / PR in [1/m, 1.0]
+            eff_target = min(float(rank_target), 0.5 * float(max(m - 1, 2)))
+            rank_loss = F.relu(torch.log(inv_pr.clamp(min=1e-6) * eff_target))
+        else:
+            rank_loss = h.sum() * 0.0
+    else:
+        cov_loss = h.sum() * 0.0
+        var_loss = h.sum() * 0.0
+        rank_loss = h.sum() * 0.0
 
     cos = (h @ h.T).clamp(-1.0, 1.0)
     # 2. DINOv2 1-NN KoLeo local spacing (non-vanishing 1/d force at collapse, zero beyond 90 deg)
