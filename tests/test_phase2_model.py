@@ -2248,7 +2248,8 @@ def test_anticollapse_participation_ratio_blocks_1d_arc_collapse() -> None:
     loss_arc.backward()
     assert h_arc.grad is not None and torch.isfinite(h_arc.grad).all()
 
-    # 3. QC/twin-aware invariance: identical Pooled-QCs & twins must receive IDENTICAL gradients (zero mutual repulsion!)
+    # 3. QC/twin-aware invariance: identical Pooled-QCs & twins must receive IDENTICAL gradients from cov+rank+cone
+    #    (tested with koleo_weight=0.0 to avoid arbitrary argmin index tie-breaking on exact-duplicate nearest neighbors)
     h_rep = h_healthy.detach().clone()
     h_rep[1] = h_rep[0]  # Two Pooled-QC replicates in study 0
     h_rep[3] = h_rep[2]  # Two multi-method twins of biospecimen 42 in study 0
@@ -2259,7 +2260,7 @@ def test_anticollapse_participation_ratio_blocks_1d_arc_collapse() -> None:
     bids_rep = torch.full((n,), -1, dtype=torch.long)
     bids_rep[2] = 42
     bids_rep[3] = 42
-    loss_rep = sample_embedding_anticollapse_loss(h_rep, sids, bids_rep, qcs_rep)
+    loss_rep = sample_embedding_anticollapse_loss(h_rep, sids, bids_rep, qcs_rep, koleo_weight=0.0)
     loss_rep.backward()
     assert h_rep.grad is not None
     assert torch.allclose(h_rep.grad[0], h_rep.grad[1], atol=1e-6)
